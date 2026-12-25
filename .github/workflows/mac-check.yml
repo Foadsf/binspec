@@ -1,0 +1,34 @@
+name: mac-check
+
+# Runs the released file on real Macs. Nothing waits for this: GitHub often has no Mac to give.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: 'Take the file from this run of the release workflow instead of the latest release'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          if [ -n "$RUN" ]; then gh run download "$RUN" -n bin-macos-universal -D dist; else gh release download -p binspec-macos-universal -D dist; fi
+          chmod +x dist/binspec-macos-universal
+          codesign --verify --verbose dist/binspec-macos-universal
+          sh scripts/smoke.sh dist/binspec-macos-universal

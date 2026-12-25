@@ -71,35 +71,34 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: 'bin-windows-${{ matrix.name }}', path: dist/* }
 
+  # Cross-built: GitHub often has no Mac to give. The method is that of
+  # https://github.com/Foadsf/floss-macos-gui-mwe; mac-check.yml runs the result on real Macs.
   macos:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
+      RCODESIGN: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+      RCODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: 'aarch64-apple-darwin,x86_64-apple-darwin' }
-      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
-      - run: |
-          mkdir dist
-          lipo -create -output dist/binspec-macos-universal target/{aarch64,x86_64}-apple-darwin/release/binspec
-          codesign --force --sign - dist/binspec-macos-universal
-          file dist/* && otool -L dist/*
-          sh scripts/smoke.sh dist/binspec-macos-universal
+      - run: pip install --user --break-system-packages ziglang==0.15.1 cargo-zigbuild
+      - run: cargo zigbuild --release --locked --target universal2-apple-darwin
+      - name: Sign
+        run: |
+          curl -sSfL "$RCODESIGN" -o "$RUNNER_TEMP/rcodesign.tar.gz"
+          echo "$RCODESIGN_SHA256  $RUNNER_TEMP/rcodesign.tar.gz" | sha256sum -c
+          tar xf "$RUNNER_TEMP/rcodesign.tar.gz" -C "$RUNNER_TEMP" --strip-components 1
+          mkdir dist && cp target/universal2-apple-darwin/release/binspec dist/binspec-macos-universal
+          "$RUNNER_TEMP/rcodesign" sign --binary-identifier io.github.foadsf.binspec dist/binspec-macos-universal
+      - name: Check the executable without a Mac
+        run: |
+          sudo apt-get install -qy llvm-18 > /dev/null
+          sh scripts/check-macho.sh dist/binspec-macos-universal "$RUNNER_TEMP/rcodesign"
       - uses: actions/upload-artifact@v7
         with: { name: bin-macos-universal, path: dist/* }
-
-  macos-intel:
-    needs: macos
-    runs-on: macos-15-intel
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: bin-macos-universal, path: dist }
-      - run: chmod +x dist/* && sh scripts/smoke.sh dist/binspec-macos-universal
-
   freebsd:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -135,7 +134,7 @@ jobs:
           run: chmod +x dist/* && sh scripts/smoke.sh dist/binspec-freebsd-x86_64
 
   publish:
-    needs: [ci, linux, windows, macos, macos-intel, freebsd, freebsd-15]
+    needs: [ci, linux, windows, macos, freebsd, freebsd-15]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
