@@ -139,10 +139,11 @@ fn pack(ghidra: &Path, output: &Path) -> Result<()> {
                 let mut add_text = |file: &str| -> Result<String> {
                     let key = format!("{proc_name}/{file}");
                     if !slices.contains_key(&key) {
-                        let data = std::fs::read(dir.join(file)).with_context(|| key.clone())?;
+                        // Git may have converted the line ends.
+                        let data = std::fs::read_to_string(dir.join(file)).with_context(|| key.clone())?.replace("\r\n", "\n");
                         let blob = texts.entry(proc_name.clone()).or_default();
                         slices.insert(key.clone(), (proc_name.clone(), blob.len(), data.len()));
-                        blob.extend(data);
+                        blob.extend(data.into_bytes());
                     }
                     Ok(key)
                 };

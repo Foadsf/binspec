@@ -33,7 +33,7 @@ jobs:
           cargo build --profile fast --locked
           mkdir -p out && cd tests/bin
           for f in *; do ../../target/fast/binspec "$f" -q --output-dir ../../out/"$f"; done
-          cd ../../out && find . -type f | sort | while read -r f; do printf '%s %s\n' "$(git hash-object --no-filters "$f")" "$f"; done > ../digest.txt
+          cd ../../out && find . -type f | LC_ALL=C sort | while read -r f; do printf '%s %s\n' "$(git hash-object --no-filters "$f")" "$f"; done > ../digest.txt
           wc -l ../digest.txt
       - uses: actions/upload-artifact@v7
         with:

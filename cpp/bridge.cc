@@ -296,7 +296,7 @@ template <typename F> int guard(Session *s, F f)
 }
 
 typedef void (*EmitFn)(void *ctx, int kind, uint64_t value, const char *text, size_t len);
-enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10 };
+enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11 };
 
 } // namespace
 
@@ -445,7 +445,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     std::map<uintb, int4> seen;
     std::vector<uintb> work{entry.getOffset()};
     std::vector<uintb> tails, indirects;
-    std::set<uintb> jumps;
+    std::set<uintb> jumps, forwards;
+    bool plainReturn = false;
     uint64_t decisions = 0;
     bool anyBranch = false;
     while (!work.empty() && seen.size() < max_insns) {
@@ -472,6 +473,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           auto f = s->functions.find(t);
           if (f != s->functions.end() && t != entry.getOffset()) {
             tails.push_back(pc);
+            forwards.insert(t);
           } else {
             anyBranch = true;
             jumps.insert(t);
@@ -483,6 +485,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           if (slot) tails.push_back(pc);
           else indirects.push_back(pc);
         }
+        if (scan.ret) plainReturn = true;
         bool stops = false;
         if (is_stub && scan.callind) {
           indirects.push_back(pc);
@@ -558,6 +561,14 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       end = std::max<uintb>(end, it->first + it->second / spc->getWordSize());
     for (uintb t : jumps)
       if (t < entry.getOffset() || t >= end) emit(ctx, K_JUMP, s->bytes(Address(spc, t)), "", 0);
+    // Where every way out is a jump to another function, the result is that function's result.
+    std::set<uintb> computed(indirects.begin(), indirects.end());
+    for (int4 i = 0; i < fd->numCalls(); ++i) {
+      const FuncCallSpecs *c = fd->getCallSpecs(i);
+      if (!c->getEntryAddress().isInvalid() && computed.erase(c->getOp()->getAddr().getOffset()) != 0) forwards.insert(c->getEntryAddress().getOffset());
+    }
+    if (!plainReturn && computed.empty())
+      for (uintb t : forwards) emit(ctx, K_TAIL, s->bytes(Address(spc, t)), "", 0);
     emit(ctx, K_INSNS, seen.size(), "", 0);
     emit(ctx, K_END, s->bytes(Address(spc, end)), "", 0);
     emit(ctx, K_DECISIONS, decisions, "", 0);

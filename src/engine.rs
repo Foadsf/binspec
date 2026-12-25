@@ -62,6 +62,8 @@ pub struct Output {
     pub calls: Vec<(u64, Option<bool>)>,
     /// Jump targets outside the function's contiguous code.
     pub jumps: Vec<u64>,
+    /// The functions this one ends in, when it has no other way to return.
+    pub tails: Vec<u64>,
     pub indirect: u64,
     pub noreturn: bool,
     pub thunk: bool,
@@ -104,6 +106,7 @@ extern "C" fn collect(ctx: *mut c_void, kind: c_int, value: u64, text: *const c_
         8 => out.thunk = true,
         9 => out.jumps.push(value),
         10 => out.globals = text(),
+        11 => out.tails.push(value),
         _ => {}
     }
 }

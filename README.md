@@ -131,6 +131,7 @@ Still, compiling destroys information that no tool can bring back:
 - Decompilation is a reconstruction. A `partial` function has a reason next to it; `complete` means that nothing suspicious was noticed, not that it was proven right. Check what matters against the program.
 - Packed, encrypted, self-modifying, virtualised (VMProtect and the like) or JIT-compiled code is not unpacked. High entropy and UPX are reported. .NET, Java and Python bytecode is not decompiled; use a decompiler for those.
 - Floating-point arguments of functions like `printf`, all variable arguments on Apple silicon, and vector instructions are often recovered incompletely.
+- Parameters and results are inferred from use. A result that is only passed on from the last call, and that nothing in the file uses, can be missing; an unused parameter can too, or a leftover register can look like one.
 - C++ classes, virtual calls and exceptions appear as the pointer operations they compile to.
 - The time limit per function counts real time. On a much slower computer a huge function may hit it, and the output then differs and says so.
 - A whole large program is a large model: 800 functions make about 10 MB of SysML. Use `--function` and `--detail interface`. There is no XMI output.

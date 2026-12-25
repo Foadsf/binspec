@@ -211,6 +211,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     pool.tell(d.known.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
     let mut limited = false;
     let mut weak_done = false;
+    let mut callees_done = false;
     // The number of rounds is bounded by the call depth of undiscovered code; the cap only
     // guards against pathological input.
     for _ in 0..64 {
@@ -288,6 +289,13 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         if wanted.is_none() && !limited {
             pending.extend(fresh.keys());
         }
+        if let (true, Some(w)) = (!callees_done, &wanted) {
+            // What the selected functions call decides on arguments and results.
+            callees_done = true;
+            let calls = w.iter().filter_map(|a| d.done.get(a)).flat_map(|f| f.out.calls.iter().map(|c| c.0));
+            let calls = calls.map(|t| p.aliases.get(&t).copied().unwrap_or(t));
+            pending.extend(calls.filter(|t| p.is_code(*t) && !d.done.contains_key(t) && !d.thunks.contains_key(t)));
+        }
         if pending.is_empty() {
             if weak_done || limited || wanted.is_some() {
                 break;
@@ -306,12 +314,13 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         m.diagnostics.push("only the functions selected with --function were analysed".into());
     }
 
+    if let Some(w) = &wanted {
+        d.done.retain(|a, _| w.contains(a));
+        return Ok(());
+    }
     // Drop functions that were only called from code that turned out to be unreachable.
     let mut live: BTreeSet<u64> = BTreeSet::new();
-    let mut work: Vec<u64> = match &wanted {
-        Some(w) => w.iter().copied().collect(),
-        None => p.seeds.keys().copied().chain(p.pointers.iter().copied()).collect(),
-    };
+    let mut work: Vec<u64> = p.seeds.keys().copied().chain(p.pointers.iter().copied()).collect();
     while let Some(a) = work.pop() {
         if !live.insert(a) {
             continue;
@@ -329,13 +338,14 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
 }
 
 /// The decompiler reads one function at a time. What it could not know then follows from the
-/// other side of the call: a result that callers use is returned, and a call passes the parameters
-/// the callee reads.
+/// other side of the call: a result that callers use is returned, a call passes the parameters
+/// the callee reads, and a function that ends in a jump to another returns what that one returns.
 fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Discovery) {
-    // Arguments in registers are recognised well at the call. Those on the stack are not when the
-    // compiler reuses a slot that still holds the right value.
-    let on_stack = p.arch == "x86";
-    for _ in 0..2 {
+    let externals: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
+    // Calls that were read again already; whatever they lack now cannot be found.
+    let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // From the bottom of the call graph upwards, one level per round.
+    for _ in 0..12 {
         let mut sites: BTreeMap<u64, Vec<(u64, u64, usize)>> = BTreeMap::new();
         let mut used: BTreeSet<u64> = BTreeSet::new();
         for (&caller, f) in &d.done {
@@ -359,31 +369,60 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 },
             );
         }
+        let short = |callee: u64| -> Vec<u64> {
+            let Some(l) = d.done.get(&callee).and_then(|f| f.lifted.as_ref()).filter(|_| !info.functions.contains_key(&callee)) else { return Vec::new() };
+            let calls = sites.get(&callee).into_iter().flatten();
+            calls.filter(|c| c.2 < l.parameters.len() && c.0 != callee && !tried.contains(&(c.0, callee))).map(|c| c.0).collect()
+        };
+        // A function that is nothing but a jump may get there through a register.
+        let ends = |f: &Found| -> Vec<u64> {
+            if f.out.tails.is_empty() && f.out.thunk { f.out.calls.iter().map(|c| c.0).collect() } else { f.out.tails.clone() }
+        };
+        // The parameters of these are not final: arguments they only pass on are still missing.
+        let open: BTreeSet<u64> = d.done.keys().flat_map(|&a| short(a)).collect();
+        let result = |f: &Found| -> Option<String> {
+            let types: BTreeSet<String> = ends(f)
+                .iter()
+                .map(|t| {
+                    let t = p.aliases.get(t).copied().unwrap_or(*t);
+                    let t = d.thunks.get(&t).copied().unwrap_or(t);
+                    let text = match externals.get(&t) {
+                        Some(n) => crate::libc::prototype(crate::libc::bare(n), t, p.bits, p.format == "PE" || p.format == "COFF"),
+                        None => d.done.get(&t).and_then(|g| header(&g.out.code, t)),
+                    };
+                    text.and_then(|h| result_type(&h)).unwrap_or_default()
+                })
+                .collect();
+            (types.len() == 1).then(|| types.into_iter().next()).flatten().filter(|t| !t.is_empty())
+        };
+        let mut asked = Vec::new();
         let mut declare = Vec::new();
         let mut again: BTreeSet<u64> = BTreeSet::new();
-        for (callee, calls) in &sites {
-            let Some(f) = d.done.get(callee).filter(|_| !info.functions.contains_key(callee)) else { continue };
+        for (callee, f) in d.done.iter().filter(|(a, _)| !info.functions.contains_key(a) && !open.contains(a)) {
+            let calls: &[(u64, u64, usize)] = sites.get(callee).map_or(&[], |v| v);
             let (Some(l), Some(header)) = (&f.lifted, header(&f.out.code, *callee)) else { continue };
-            let returns = l.returns == "void" && used.contains(callee) && !f.out.noreturn;
-            let short: Vec<u64> = calls.iter().filter(|c| on_stack && c.2 < l.parameters.len()).map(|c| c.0).collect();
-            if !returns && short.is_empty() {
+            let returns = (l.returns == "void" && !f.out.noreturn)
+                .then(|| if ends(f).is_empty() { used.contains(callee).then(|| format!("xunknown{}", (p.bits / 8).max(1))) } else { result(f) })
+                .flatten();
+            let short = short(*callee);
+            if returns.is_none() && short.is_empty() {
                 continue;
             }
-            let header = if returns {
-                again.insert(*callee);
-                again.extend(calls.iter().map(|c| c.0));
-                match header.strip_prefix("void ") {
-                    Some(rest) => format!("xunknown{} {rest}", (p.bits / 8).max(1)),
-                    None => continue,
-                }
-            } else {
-                header
-            };
-            again.extend(short);
             let most = calls.iter().map(|c| c.2).max().unwrap_or(0);
             if l.parameters.is_empty() && most > 0 {
                 continue;
             }
+            let header = match (&returns, header.strip_prefix("void ")) {
+                (None, _) => header,
+                (Some(ty), Some(rest)) if !rest.starts_with('*') => {
+                    again.insert(*callee);
+                    again.extend(calls.iter().map(|c| c.0));
+                    format!("{ty} {rest}")
+                }
+                _ => continue,
+            };
+            asked.extend(short.iter().map(|c| (*c, *callee)));
+            again.extend(short);
             let header = wide_parameters(&header, most > l.parameters.len());
             let own = format!("fn_{callee:x}(");
             for at in calls.iter().map(|c| c.1).chain([*callee]).collect::<BTreeSet<u64>>() {
@@ -394,10 +433,12 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         if again.is_empty() {
             return;
         }
+        tried.extend(asked);
         pool.tell(declare.into_iter());
         let again: Vec<u64> = again.into_iter().collect();
         for out in pool.run(&again, false, &|_| ()) {
-            if out.error.is_none() {
+            // More warnings mean that the declarations confused the decompiler.
+            if out.error.is_none() && d.done.get(&out.addr).is_none_or(|f| out.warnings.len() <= f.out.warnings.len()) {
                 let lifted = clift::lift(&out.code).ok();
                 d.done.insert(out.addr, Found { out, lifted });
             }
@@ -405,6 +446,15 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
     }
 }
 
+/// The type in front of a function's name, if it is a value and needs no other declaration.
+fn result_type(header: &str) -> Option<String> {
+    let ty = header.trim_start_matches("extern ").split("fn_").next()?.trim();
+    if ty.ends_with('*') {
+        return Some("void *".into());
+    }
+    let base = ty.trim_end_matches(|c: char| c.is_ascii_digit());
+    ["int", "uint", "xunknown", "float", "bool", "char", "wchar"].contains(&base).then(|| ty.to_string())
+}
 /// How much of a parameter a function looks at says little about what is passed, so small types
 /// become whole words. Some callers may pass more than the callee was found to read.
 fn wide_parameters(header: &str, more: bool) -> String {

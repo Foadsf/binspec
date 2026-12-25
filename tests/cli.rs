@@ -91,6 +91,26 @@ fn unoptimised_switch_is_a_switch() {
     }
 }
 
+/// A wrapper that jumps to another function never touches what it passes on.
+#[test]
+fn forwarded_arguments_and_results_are_kept() {
+    for name in ["x86_64-linux-gnu", "aarch64-linux-gnu", "riscv64-linux-gnu"] {
+        let file = fixture(&format!("forward.{name}"));
+        let m = json(&file, &[]);
+        let functions = m["functions"].as_array().unwrap();
+        for wanted in ["mix", "same", "above", "part"] {
+            let f = functions.iter().find(|f| f["name"] == wanted).unwrap();
+            assert_eq!(f["parameters"].as_array().unwrap().len(), 3, "{wanted} in {name}");
+            assert_ne!(f["returns"], "void", "{wanted} in {name}");
+        }
+        // The same when the function is read on its own.
+        let alone = json(&file, &["--function", "same"]);
+        let whole = functions.iter().find(|f| f["name"] == "same").unwrap();
+        assert_eq!(alone["functions"].as_array().unwrap().len(), 1);
+        assert_eq!(&alone["functions"][0], whole, "{name}");
+    }
+}
+
 #[test]
 fn debug_information_supplies_names_and_types() {
     let m = json(&fixture("unoptimised.x86_64-linux-gnu"), &[]);
