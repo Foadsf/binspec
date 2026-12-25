@@ -1,0 +1,1316 @@
+//! Turns a file into a `Program`: memory, symbols, imports and function seeds, independent of
+//! the container format and processor.
+
+use crate::specs::Specs;
+use anyhow::{anyhow, bail, Context, Result};
+use object::read::macho::{MachHeader, MachOFile};
+use object::read::pe::{ImageNtHeaders, PeFile};
+use object::{
+    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable,
+    RelocationFlags, RelocationKind, RelocationTarget, SectionKind, SymbolKind, SymbolSection,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Segment {
+    pub addr: u64,
+    pub size: u64,
+    pub data: Vec<u8>,
+    pub write: bool,
+    pub exec: bool,
+}
+
+pub struct Section {
+    pub name: String,
+    pub addr: u64,
+    pub size: u64,
+    pub kind: &'static str,
+    pub write: bool,
+    pub exec: bool,
+    pub entropy: f64,
+    /// Part of the program in memory, unlike symbol tables or debug information.
+    pub mapped: bool,
+}
+
+#[derive(Default)]
+pub struct Import {
+    pub library: Option<String>,
+    pub name: String,
+    /// Pointers the OS loader fills with the address of this import.
+    pub slots: Vec<u64>,
+    /// Stand-in address outside the program.
+    pub addr: u64,
+}
+
+#[derive(Clone)]
+pub struct Seed {
+    pub name: Option<String>,
+    pub size: Option<u64>,
+    pub source: &'static str,
+}
+
+pub struct Export {
+    pub name: String,
+    pub addr: u64,
+    pub is_code: bool,
+}
+
+#[derive(Default)]
+pub struct Program {
+    pub format: String,
+    pub kind: &'static str,
+    pub os: String,
+    pub arch: String,
+    pub bits: u32,
+    pub big: bool,
+    /// Ghidra language id; `None` when the code cannot be lifted.
+    pub language: Option<String>,
+    pub compiler: String,
+    pub entries: Vec<u64>,
+    pub segments: Vec<Segment>,
+    pub sections: Vec<Section>,
+    pub libraries: Vec<String>,
+    pub imports: Vec<Import>,
+    pub exports: Vec<Export>,
+    pub seeds: BTreeMap<u64, Seed>,
+    pub objects: BTreeMap<u64, (String, u64)>,
+    /// (address, value) pairs for the ARM/Thumb state.
+    pub thumb: BTreeMap<u64, bool>,
+    /// Registers with a known value on entry to every function.
+    pub registers: Vec<(&'static str, u64)>,
+    /// Register that holds the function's own address on entry.
+    pub self_register: Option<&'static str>,
+    pub stripped: bool,
+    /// Relocated pointers into code: callbacks, method tables, jump tables.
+    pub pointers: BTreeSet<u64>,
+    /// Memory that is only written by the loader.
+    pub constant: Vec<(u64, u64)>,
+    /// Import stubs outside of the usual sections.
+    pub stubs: Vec<u64>,
+    /// Second entry points of functions, for callers that already share the callee's globals.
+    pub aliases: BTreeMap<u64, u64>,
+    pub notes: Vec<String>,
+}
+
+pub struct LoadOptions<'a> {
+    pub arch: Option<&'a str>,
+    pub base: u64,
+    pub entries: &'a [u64],
+    pub slice: Option<&'a str>,
+    pub member: Option<&'a str>,
+}
+
+pub enum Loaded {
+    Program(Box<Program>),
+    /// Container of object files.
+    Archive(Vec<(String, usize)>),
+    Data,
+}
+
+impl Program {
+    pub fn segment_at(&self, a: u64) -> Option<&Segment> {
+        let i = self.segments.partition_point(|s| s.addr <= a);
+        self.segments[..i].iter().rev().take(4).find(|s| a - s.addr < s.size)
+    }
+
+    pub fn is_code(&self, a: u64) -> bool {
+        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.data.len() as u64) && !self.in_data_section(a)
+    }
+
+    /// Is this the address of read-only data in a section of its own?
+    pub fn is_table(&self, a: u64) -> bool {
+        a >= 0x1000
+            && self.format != "raw"
+            && self.sections.iter().any(|s| s.mapped && (matches!(s.kind, "read_only_data" | "strings") || s.name == ".data.rel.ro") && a >= s.addr && a - s.addr < s.size)
+            && !self.is_writable(a)
+    }
+
+    /// The table an address leads to. Compilers fold the lower bound of an index into the address,
+    /// which can then point a little before the section that starts with the table.
+    pub fn table_near(&self, a: u64) -> Option<u64> {
+        if self.is_table(a) {
+            return Some(a);
+        }
+        let gap = self.sections.iter().all(|s| !s.mapped || a < s.addr || a - s.addr >= s.size);
+        self.sections.iter().filter(|s| s.mapped).map(|s| s.addr).find(|&s| gap && s > a && s - a <= 64 && self.is_table(s))
+    }
+
+    /// Can the program itself change this memory?
+    pub fn is_writable(&self, a: u64) -> bool {
+        self.segment_at(a).is_some_and(|s| s.write) && !self.constant.iter().any(|c| a >= c.0 && a - c.0 < c.1)
+    }
+
+    fn in_data_section(&self, a: u64) -> bool {
+        self.sections.iter().any(|s| s.mapped && !s.exec && a >= s.addr && a - s.addr < s.size)
+    }
+
+    pub fn bytes(&self, a: u64, n: usize) -> Option<&[u8]> {
+        let s = self.segment_at(a)?;
+        let o = (a - s.addr) as usize;
+        s.data.get(o..o.checked_add(n)?)
+    }
+
+    fn write(&mut self, a: u64, v: u64, n: usize) {
+        let big = self.big;
+        for s in &mut self.segments {
+            if a >= s.addr && a - s.addr < s.size {
+                let o = (a - s.addr) as usize;
+                if s.data.len() < o + n && (o + n) as u64 <= s.size {
+                    s.data.resize(o + n, 0);
+                }
+                if let Some(d) = s.data.get_mut(o..o + n) {
+                    let le = v.to_le_bytes();
+                    for (i, b) in d.iter_mut().enumerate() {
+                        *b = if big { le[n - 1 - i] } else { le[i] };
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    pub fn read(&self, a: u64, n: usize) -> Option<u64> {
+        let b = self.bytes(a, n)?;
+        let mut v = 0u64;
+        for i in 0..n {
+            v = v << 8 | b[if self.big { i } else { n - 1 - i }] as u64;
+        }
+        Some(v)
+    }
+
+    fn ptr(&self) -> usize {
+        (self.bits / 8) as usize
+    }
+
+    /// A NUL terminated, printable string that starts exactly at `a`.
+    pub fn string_at(&self, a: u64, min: usize) -> Option<String> {
+        let s = self.segment_at(a)?;
+        let o = (a - s.addr) as usize;
+        let d = s.data.get(o..)?;
+        let n = d.iter().take(4096).position(|&c| c == 0)?;
+        let t = std::str::from_utf8(&d[..n]).ok()?;
+        let ok = |c: char| !c.is_control() || matches!(c, '\n' | '\t' | '\r' | '\x1b');
+        (t.chars().count() >= min && t.chars().all(ok)).then(|| t.to_string())
+    }
+
+    pub fn seed(&mut self, addr: u64, name: Option<String>, size: Option<u64>, source: &'static str) {
+        let addr = if self.arch == "arm" {
+            if addr & 1 == 1 {
+                self.thumb.insert(addr & !1, true);
+            }
+            addr & !1
+        } else {
+            addr
+        };
+        let header = self.format == "Mach-O" && name.as_deref().is_some_and(|n| n.contains("_mh_") && n.ends_with("_header"));
+        if !self.is_code(addr) || header {
+            return;
+        }
+        let size = size.filter(|&s| s > 0);
+        let e = self.seeds.entry(addr).or_insert(Seed { name: None, size: None, source });
+        if e.name.is_none() {
+            e.name = name.filter(|n| !n.is_empty());
+        }
+        e.size = e.size.or(size);
+    }
+}
+
+/// (display name, language id, supported)
+fn language(arch: Architecture, big: bool, format: BinaryFormat) -> (&'static str, Option<&'static str>) {
+    use Architecture::*;
+    let pick = |le: &'static str, be: &'static str| Some(if big { be } else { le });
+    match arch {
+        X86_64 => ("x86_64", Some("x86:LE:64:default")),
+        X86_64_X32 => ("x86_64-x32", Some("x86:LE:64:compat32")),
+        I386 => ("x86", Some("x86:LE:32:default")),
+        Aarch64 if format == BinaryFormat::MachO => ("aarch64", Some("AARCH64:LE:64:AppleSilicon")),
+        Aarch64 => ("aarch64", pick("AARCH64:LE:64:v8A", "AARCH64:BE:64:v8A")),
+        Aarch64_Ilp32 => ("aarch64-ilp32", pick("AARCH64:LE:32:ilp32", "AARCH64:BE:32:ilp32")),
+        Arm => ("arm", pick("ARM:LE:32:v8", "ARM:BE:32:v8")),
+        Riscv32 => ("riscv32", Some("RISCV:LE:32:default")),
+        Riscv64 => ("riscv64", Some("RISCV:LE:64:default")),
+        Mips => ("mips", pick("MIPS:LE:32:default", "MIPS:BE:32:default")),
+        Mips64 => ("mips64", pick("MIPS:LE:64:default", "MIPS:BE:64:default")),
+        Mips64_N32 => ("mips64-n32", pick("MIPS:LE:64:64-32addr", "MIPS:BE:64:64-32addr")),
+        PowerPc => ("powerpc", pick("PowerPC:LE:32:default", "PowerPC:BE:32:default")),
+        PowerPc64 => ("powerpc64", pick("PowerPC:LE:64:A2ALT", "PowerPC:BE:64:A2ALT")),
+        Sparc | Sparc32Plus => ("sparc", Some("sparc:BE:32:default")),
+        Sparc64 => ("sparc64", Some("sparc:BE:64:default")),
+        LoongArch32 => ("loongarch32", Some("Loongarch:LE:32:ilp32f")),
+        LoongArch64 => ("loongarch64", Some("Loongarch:LE:64:lp64d")),
+        M68k => ("m68k", Some("68000:BE:32:default")),
+        Avr => ("avr", Some("avr8:LE:16:extended")),
+        Msp430 => ("msp430", Some("TI_MSP430:LE:16:default")),
+        Bpf | Sbf => ("bpf", pick("eBPF:LE:64:default", "eBPF:BE:64:default")),
+        Hexagon => ("hexagon", Some("Hexagon:LE:32:default")),
+        Hppa => ("hppa", Some("pa-risc:BE:32:default")),
+        SuperH => ("superh", pick("SuperH4:LE:32:default", "SuperH4:BE:32:default")),
+        TriCore => ("tricore", Some("tricore:LE:32:default")),
+        Xtensa => ("xtensa", pick("Xtensa:LE:32:default", "Xtensa:BE:32:default")),
+        S390x => ("s390x", None),
+        Wasm32 => ("wasm32", None),
+        Wasm64 => ("wasm64", None),
+        Alpha => ("alpha", None),
+        Ia64 => ("ia64", None),
+        Csky => ("csky", None),
+        _ => ("unknown", None),
+    }
+}
+
+fn section_kind(k: SectionKind) -> &'static str {
+    match k {
+        SectionKind::Text => "code",
+        SectionKind::Data => "data",
+        SectionKind::ReadOnlyData | SectionKind::ReadOnlyDataWithRel => "read_only_data",
+        SectionKind::ReadOnlyString => "strings",
+        SectionKind::UninitializedData => "uninitialized_data",
+        SectionKind::Tls | SectionKind::UninitializedTls | SectionKind::TlsVariables => "thread_local",
+        SectionKind::Debug | SectionKind::DebugString => "debug",
+        SectionKind::Linker => "linker",
+        SectionKind::Note => "note",
+        SectionKind::Metadata => "metadata",
+        _ => "other",
+    }
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+pub fn load(data: &[u8], specs: &Specs, o: &LoadOptions) -> Result<Loaded> {
+    if let Some(slices) = fat_slices(data) {
+        let names: Vec<&str> = slices.iter().map(|s| s.0.as_str()).collect();
+        let Some((name, off, len)) = pick_slice(&slices, o.slice) else { bail!("no such slice; this file has: {}", names.join(", ")) };
+        let inner = data.get(*off..off + len).context("truncated universal binary")?;
+        let mut r = load(inner, specs, &LoadOptions { slice: None, ..*o })?;
+        if let Loaded::Program(p) = &mut r {
+            p.notes.push(format!("universal binary with slices {}; analysed {name}", names.join(", ")));
+        }
+        return Ok(r);
+    }
+    if let Ok(ar) = object::read::archive::ArchiveFile::parse(data) {
+        let mut members = Vec::new();
+        for m in ar.members().flatten() {
+            let (name, d) = (lossy(m.name()), m.data(data).unwrap_or(&[]));
+            if o.member == Some(name.as_str()) {
+                return load(d, specs, &LoadOptions { member: None, ..*o });
+            }
+            members.push((name, d.len()));
+        }
+        if let Some(m) = o.member {
+            bail!("the archive has no member '{m}'");
+        }
+        return Ok(Loaded::Archive(members));
+    }
+    if let Ok(f) = object::File::parse(data) {
+        return Ok(Loaded::Program(Box::new(load_object(&f, data, specs, o)?)));
+    }
+    match o.arch {
+        Some(a) => Ok(Loaded::Program(Box::new(load_raw(data, specs, a, o)?))),
+        None => Ok(Loaded::Data),
+    }
+}
+
+fn pick_slice<'a>(slices: &'a [(String, usize, usize)], want: Option<&str>) -> Option<&'a (String, usize, usize)> {
+    let find = |n: &str| slices.iter().find(|s| s.0 == n);
+    match want {
+        Some("arm64") => find("aarch64"),
+        Some(w) => find(w),
+        None => find("aarch64").or_else(|| find("x86_64")).or(slices.first()),
+    }
+}
+
+/// The object file inside a universal binary or archive, or the file itself.
+pub fn object_bytes<'a>(data: &'a [u8], o: &LoadOptions) -> Option<&'a [u8]> {
+    if let Some(s) = fat_slices(data) {
+        let (_, off, len) = pick_slice(&s, o.slice)?;
+        return data.get(*off..off + len);
+    }
+    if let Ok(ar) = object::read::archive::ArchiveFile::parse(data) {
+        let m = ar.members().flatten().find(|m| Some(lossy(m.name()).as_str()) == o.member)?;
+        return m.data(data).ok();
+    }
+    Some(data)
+}
+
+fn fat_slices(data: &[u8]) -> Option<Vec<(String, usize, usize)>> {
+    use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
+    fn collect<A: FatArch>(arches: &[A]) -> Vec<(String, usize, usize)> {
+        arches
+            .iter()
+            .map(|a| {
+                let (off, len) = a.file_range();
+                (language(a.architecture(), false, BinaryFormat::MachO).0.to_string(), off as usize, len as usize)
+            })
+            .collect()
+    }
+    // Java class files share the magic number; a real universal binary has few slices.
+    let count = u32::from_be_bytes(data.get(4..8)?.try_into().ok()?);
+    if count == 0 || count > 32 {
+        return None;
+    }
+    if let Ok(f) = MachOFatFile32::parse(data) {
+        return Some(collect(f.arches()));
+    }
+    MachOFatFile64::parse(data).ok().map(|f| collect(f.arches()))
+}
+
+fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<Program> {
+    let id = specs.resolve(arch)?;
+    let l = &specs.languages[&id];
+    let mut p = Program {
+        format: "raw".into(),
+        kind: "raw_code",
+        os: "none".into(),
+        arch: id.split(':').next().unwrap_or("").to_ascii_lowercase(),
+        bits: l.size.max(8),
+        big: l.big,
+        compiler: specs.compiler(&id, "default")?.to_string(),
+        segments: vec![Segment { addr: o.base, size: data.len() as u64, data: data.to_vec(), write: false, exec: true }],
+        stripped: true,
+        ..Default::default()
+    };
+    let cortex = id.contains("Cortex") || id.contains("v8-m");
+    p.language = Some(id);
+    for &e in o.entries {
+        p.seed(e, None, None, "user_entry");
+        p.entries.push(e);
+    }
+    if cortex && o.entries.is_empty() {
+        // ARMv7-M vector table: initial stack pointer, then handlers with bit 0 set.
+        let sp = p.read(o.base, 4).unwrap_or(0);
+        if (0x1000_0000..0x4000_0000).contains(&sp) {
+            for i in 1..256u64 {
+                let Some(v) = p.read(o.base + 4 * i, 4) else { break };
+                if v == 0 {
+                    continue;
+                }
+                if v & 1 == 0 || !p.is_code(v & !1) {
+                    break;
+                }
+                p.seed(v, (i == 1).then(|| "reset_handler".to_string()), None, "vector_table");
+                if i == 1 {
+                    p.entries.push(v & !1);
+                }
+            }
+        }
+    }
+    if p.seeds.is_empty() {
+        p.seed(o.base, None, None, "blob_start");
+        p.entries.push(o.base);
+    }
+    Ok(p)
+}
+
+fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) -> Result<Program> {
+    let format = f.format();
+    let big = !f.is_little_endian();
+    let (arch, lang) = language(f.architecture(), big, format);
+    let mut p = Program {
+        format: match format {
+            BinaryFormat::Elf => "ELF",
+            BinaryFormat::Pe => "PE",
+            BinaryFormat::Coff => "COFF",
+            BinaryFormat::MachO => "Mach-O",
+            BinaryFormat::Wasm => "WebAssembly",
+            BinaryFormat::Xcoff => "XCOFF",
+            _ => "unknown",
+        }
+        .into(),
+        kind: match f.kind() {
+            ObjectKind::Executable => "executable",
+            ObjectKind::Dynamic => "shared_library",
+            ObjectKind::Relocatable => "relocatable_object",
+            ObjectKind::Core => "core_dump",
+            _ => "unknown",
+        },
+        arch: arch.into(),
+        bits: if f.is_64() { 64 } else { 32 },
+        big,
+        language: lang.map(String::from),
+        ..Default::default()
+    };
+    p.os = os_name(f, data);
+    if let Some(a) = o.arch {
+        p.language = Some(specs.resolve(a)?);
+    }
+    if arch == "avr" || arch == "msp430" {
+        p.bits = 16;
+    }
+    let want = match (format, arch) {
+        (BinaryFormat::Pe | BinaryFormat::Coff, _) => "windows",
+        _ => "gcc",
+    };
+    if let Some(l) = &p.language {
+        p.compiler = specs.compiler(l, want)?.to_string();
+    }
+
+    let relocatable = f.kind() == ObjectKind::Relocatable && format != BinaryFormat::Wasm;
+    let bases = if relocatable { layout_sections(f, &mut p) } else { load_segments(f, &mut p) };
+    for s in f.sections() {
+        let name = s.name().unwrap_or("?").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let (write, exec) = section_perms(&s);
+        let addr = bases.get(&s.index().0).copied().unwrap_or(s.address());
+        p.sections.push(Section {
+            addr: if s.kind() == SectionKind::Debug { 0 } else { addr },
+            size: s.size(),
+            kind: section_kind(s.kind()),
+            write,
+            exec,
+            entropy: crate::blob::entropy(s.data().unwrap_or(&[])),
+            mapped: match s.flags() {
+                object::SectionFlags::Elf { sh_flags, .. } => sh_flags.0 & object::elf::SHF_ALLOC.0 != 0,
+                _ => s.kind() != SectionKind::Debug,
+            },
+            name,
+        });
+    }
+    p.sections.sort_by(|a, b| (a.addr, &a.name, a.size).cmp(&(b.addr, &b.name, b.size)));
+
+    // Symbols.
+    let macho = format == BinaryFormat::MachO;
+    let clean = |n: &str| if macho { n.strip_prefix('_').unwrap_or(n).to_string() } else { n.to_string() };
+    let sym_addr = |s: &object::Symbol| -> u64 {
+        match (relocatable, s.section_index()) {
+            (true, Some(i)) => {
+                let base = f.section_by_index(i).map_or(0, |x| x.address());
+                bases.get(&i.0).copied().unwrap_or(0) + s.address().wrapping_sub(base)
+            }
+            _ => s.address(),
+        }
+    };
+    let opd = f.section_by_name(".opd").filter(|_| arch == "powerpc64" && big).map(|s| (s.address(), s.size()));
+    let mut text_symbols = 0;
+    let mut toc = None;
+    for s in f.symbols().chain(f.dynamic_symbols()) {
+        let Ok(name) = s.name() else { continue };
+        if arch == "arm" && s.is_definition() {
+            let kind = name.split('.').next().unwrap_or("");
+            if kind == "$t" || kind == "$a" {
+                p.thumb.insert(sym_addr(&s) & !1, kind == "$t");
+                continue;
+            }
+        }
+        if !s.is_definition() || name.is_empty() || name.starts_with('$') {
+            continue;
+        }
+        let mut a = sym_addr(&s);
+        match name {
+            "__global_pointer$" if arch.starts_with("riscv") => p.registers.push(("gp", a)),
+            ".TOC." => toc = Some(a),
+            _ => {}
+        }
+        match s.kind() {
+            SymbolKind::Text => {
+                if let Some((oa, on)) = opd {
+                    if a >= oa && a - oa < on {
+                        toc = p.read(a + 8, 8).or(toc);
+                        a = p.read(a, 8).unwrap_or(a);
+                    }
+                }
+                if name.contains(".cold") {
+                    continue; // out-of-line part of another function
+                }
+                text_symbols += 1;
+                p.seed(a, Some(clean(name)), Some(s.size()), "symbol");
+            }
+            SymbolKind::Data | SymbolKind::Unknown | SymbolKind::Label if a != 0 => {
+                if matches!(s.section(), SymbolSection::Section(_)) && !p.is_code(a) {
+                    p.objects.entry(a).or_insert((clean(name), s.size()));
+                }
+            }
+            _ => {}
+        }
+    }
+    p.stripped = text_symbols == 0 || f.symbols().next().is_none();
+
+    if relocatable {
+        relocate_object(f, &mut p, &bases, &clean);
+        return finish(p, o);
+    }
+
+    // Imports, exports, relocations.
+    if let Ok(libs) = f.import_libraries() {
+        p.libraries = libs.flatten().map(|l| lossy(l.name())).collect();
+    }
+    match f {
+        object::File::Pe32(x) => pe_imports(x, &mut p)?,
+        object::File::Pe64(x) => pe_imports(x, &mut p)?,
+        object::File::MachO32(x) => macho_fixups(x, data, &mut p),
+        object::File::MachO64(x) => macho_fixups(x, data, &mut p),
+        _ => {}
+    }
+    if let Ok(it) = f.imports() {
+        for i in it.flatten() {
+            let name = match i.name() {
+                object::read::NameOrOrdinal::Name(n) => clean(&lossy(n)),
+                object::read::NameOrOrdinal::Ordinal(n) => format!("ordinal_{n}"),
+            };
+            let lib = Some(lossy(i.library())).filter(|l| !l.is_empty());
+            import(&mut p, lib, name);
+        }
+    }
+    if format == BinaryFormat::Elf {
+        elf_relocations(f, &mut p);
+        if arch.starts_with("mips") {
+            mips_got(f, &mut p);
+        }
+        if arch == "powerpc64" {
+            if toc.is_none() {
+                toc = f.section_by_name(".got").map(|s| s.address() + 0x8000);
+            }
+            p.registers.extend(toc.map(|t| ("r2", t)));
+            p.self_register = Some("r12");
+        }
+    }
+    if let Ok(it) = f.exports() {
+        for e in it.flatten() {
+            let name = match e.name() {
+                object::read::NameOrOrdinal::Name(n) => clean(&lossy(n)),
+                object::read::NameOrOrdinal::Ordinal(n) => format!("ordinal_{n}"),
+            };
+            if let object::read::ExportTarget::Address { address } = e.target() {
+                let is_code = p.is_code(address & if arch == "arm" { !1 } else { !0 });
+                if is_code {
+                    p.seed(address, Some(name.clone()), None, "export");
+                }
+                p.exports.push(Export { name, addr: address, is_code });
+            } else {
+                p.exports.push(Export { name, addr: 0, is_code: false });
+            }
+        }
+    }
+    p.exports.sort_by(|a, b| (a.addr, &a.name).cmp(&(b.addr, &b.name)));
+    p.exports.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
+
+    // Function starts recorded for the unwinder or the dynamic linker survive stripping.
+    match format {
+        BinaryFormat::Elf => {
+            eh_frame(f, &mut p);
+            arm_exidx(f, &mut p);
+            init_arrays(f, &mut p);
+        }
+        BinaryFormat::Pe => pdata(f, &mut p),
+        BinaryFormat::MachO => eh_frame(f, &mut p),
+        _ => {}
+    }
+    if f.entry() != 0 {
+        let mut e = f.entry();
+        if let Some((oa, on)) = opd {
+            if e >= oa && e - oa < on {
+                e = p.read(e, 8).unwrap_or(e);
+            }
+        }
+        p.entries.push(if arch == "arm" { e & !1 } else { e });
+        p.seed(e, None, None, "entry_point");
+    }
+    finish(p, o)
+}
+
+/// Processor conventions that have to be known before code can be read function by function.
+fn conventions(p: &mut Program) {
+    match p.arch.as_str() {
+        // `mov reg, [esp]; ret`: how position independent 32-bit code learns its own address.
+        "x86" => {
+            let mut found = Vec::new();
+            for g in p.segments.iter().filter(|g| g.exec) {
+                for (o, w) in g.data.windows(4).enumerate() {
+                    if w[0] == 0x8b && w[2] == 0x24 && w[3] == 0xc3 && w[1] & 0xc7 == 0x04 && w[1] != 0x24 {
+                        let reg = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"][(w[1] >> 3) as usize];
+                        found.push((g.addr + o as u64, format!("__x86.get_pc_thunk.{reg}")));
+                    }
+                }
+            }
+            for (a, n) in found {
+                p.seed(a, Some(n), Some(4), "compiler_helper");
+            }
+        }
+        // `auipc gp, hi; addi gp, gp, lo` in the start-up code.
+        "riscv32" | "riscv64" if p.registers.is_empty() => {
+            let gp = p.segments.iter().filter(|g| g.exec).find_map(|g| {
+                let word = |o: usize| Some(u32::from_le_bytes(g.data.get(o..o + 4)?.try_into().unwrap()));
+                (0..g.data.len()).step_by(2).find_map(|o| {
+                    let (a, b) = (word(o)?, word(o + 4)?);
+                    (a & 0xfff == 0x197 && b & 0xf_ffff == 0x1_8193).then(|| {
+                        let at = g.addr + o as u64;
+                        at.wrapping_add((a & 0xffff_f000) as i32 as i64 as u64).wrapping_add((b as i32 >> 20) as i64 as u64)
+                    })
+                })
+            });
+            p.registers.extend(gp.map(|g| ("gp", g)));
+        }
+        // After a call through a stub, the TOC pointer is reloaded from a stack slot the stub
+        // wrote. It is the same value everywhere in a module, so the reload can be ignored.
+        "powerpc64" => {
+            let big = p.big;
+            let (mut stubs, mut aliases) = (Vec::new(), BTreeMap::new());
+            for g in p.segments.iter_mut().filter(|g| g.exec) {
+                let word = |b: &[u8]| {
+                    let b: [u8; 4] = b.try_into().unwrap();
+                    if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+                };
+                for o in (4..g.data.len() & !3).step_by(4) {
+                    let (call, load) = (word(&g.data[o - 4..o]), word(&g.data[o..o + 4]));
+                    let at = g.addr + o as u64;
+                    // `addis r2, r12, hi; addi r2, r2, lo` sets up the TOC pointer.
+                    if call >> 16 == 0x3c4c && load >> 16 == 0x3842 {
+                        aliases.insert(at + 4, at - 4);
+                    }
+                    // `mtctr r12; bctr` after loading r12 from the TOC.
+                    if call == 0x7d89_03a6 && load == 0x4e80_0420 && o >= 12 {
+                        let start = (o - 16.min(o)..o - 4).step_by(4).find(|&k| {
+                            let w = word(&g.data[k..k + 4]);
+                            matches!(w, 0xf841_0018 | 0xf841_0028) || w >> 16 == 0x3d82 || w >> 16 == 0xe982
+                        });
+                        stubs.extend(start.map(|k| g.addr + k as u64));
+                    }
+                    if matches!(load, 0xe841_0018 | 0xe841_0028) && (call & 0xfc00_0003 == 0x4800_0001 || call == 0x4e80_0421) {
+                        let nop = 0x6000_0000u32;
+                        g.data[o..o + 4].copy_from_slice(&if big { nop.to_be_bytes() } else { nop.to_le_bytes() });
+                    }
+                }
+            }
+            p.stubs = stubs;
+            p.aliases = aliases;
+        }
+        _ => {}
+    }
+}
+
+/// Jumps through import slots in the middle of ordinary code, as Windows linkers place them.
+fn scattered_stubs(p: &mut Program) {
+    let slots: BTreeSet<u64> = p.imports.iter().flat_map(|i| i.slots.iter().copied()).collect();
+    let mut found = Vec::new();
+    for g in p.segments.iter().filter(|g| g.exec) {
+        let word = |o: usize| g.data.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        match p.arch.as_str() {
+            "x86" | "x86_64" => {
+                for o in (0..g.data.len().saturating_sub(5)).filter(|&o| g.data[o] == 0xff && g.data[o + 1] == 0x25) {
+                    let at = g.addr + o as u64;
+                    let v = word(o + 2).unwrap_or(0);
+                    let slot = if p.bits == 64 { (at + 6).wrapping_add(v as i32 as i64 as u64) } else { v as u64 };
+                    found.extend(slots.contains(&slot).then_some(at));
+                }
+            }
+            // adrp x16, page; ldr x16, [x16, offset]; br x16
+            "aarch64" => {
+                for o in (0..g.data.len()).step_by(4).filter(|&o| word(o + 8) == Some(0xd61f_0200)) {
+                    let (Some(a), Some(l)) = (word(o), word(o + 4)) else { continue };
+                    if a & 0x9f00_001f == 0x9000_0010 && l & 0xffc0_03ff == 0xf940_0210 {
+                        found.push(g.addr + o as u64);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    p.stubs.extend(found);
+}
+
+fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
+    conventions(&mut p);
+    scattered_stubs(&mut p);
+    for &e in o.entries {
+        p.seed(e, None, None, "user_entry");
+        p.entries.push(e);
+    }
+    // Give every import a stand-in address in unused space next to the program.
+    p.imports.sort_by(|a, b| (&a.library, &a.name).cmp(&(&b.library, &b.name)));
+    let need = 16 * (p.imports.len() as u64 + 1);
+    let top = p.segments.iter().map(|s| s.addr.saturating_add(s.size)).max().unwrap_or(0);
+    let limit = if p.bits >= 64 { u64::MAX } else { (1u64 << p.bits) - 1 };
+    let mut base = (top | 0xffff).saturating_add(0x10001);
+    if base.checked_add(need).is_none_or(|e| e > limit) {
+        let mut prev = 0x1000;
+        base = 0;
+        for s in &p.segments {
+            if s.addr > prev && s.addr - prev > need + 0x20 {
+                base = (prev + 15) & !15;
+                break;
+            }
+            prev = prev.max(s.addr + s.size);
+        }
+        if base == 0 && !p.imports.is_empty() {
+            bail!("no free address space for {} imports", p.imports.len());
+        }
+    }
+    for (i, imp) in p.imports.iter_mut().enumerate() {
+        imp.addr = base + 16 * i as u64;
+        imp.slots.sort_unstable();
+        imp.slots.dedup();
+    }
+    let slots: Vec<(u64, u64)> = p.imports.iter().flat_map(|i| i.slots.iter().map(|s| (*s, i.addr))).collect();
+    let n = p.ptr();
+    for (s, a) in slots {
+        p.write(s, a, n);
+    }
+    if p.arch == "arm" {
+        p.pointers = p.pointers.iter().map(|a| a & !1).collect();
+    }
+    const LOADER_ONLY: &[&str] = &[".got", ".data.rel.ro", ".init_array", ".fini_array", ".dynamic", ".toc", "__got", "__const", "__auth_got"];
+    let fixed = |s: &&Section| s.size > 0 && s.mapped && (LOADER_ONLY.contains(&s.name.as_str()) || !s.write && s.kind != "debug");
+    p.constant = p.sections.iter().filter(fixed).map(|s| (s.addr, s.size)).collect();
+    if p.arch.starts_with("riscv") {
+        // `jalr` clears bit 0 of its target, which hides that the target is an import.
+        let tables: Vec<(u64, u64)> = p.sections.iter().filter(|s| s.name == ".got.plt" || s.name == ".got").map(|s| (s.addr, s.size)).collect();
+        for i in &p.imports {
+            p.constant.extend(i.slots.iter().filter(|s| tables.iter().any(|t| **s >= t.0 && **s - t.0 < t.1)).map(|s| (*s, n as u64)));
+        }
+    }
+    p.entries.sort_unstable();
+    p.entries.dedup();
+    p.libraries.sort();
+    p.libraries.dedup();
+    Ok(p)
+}
+
+fn os_name(f: &object::File, data: &[u8]) -> String {
+    match f.format() {
+        BinaryFormat::Pe => {
+            let sub = match f {
+                object::File::Pe32(x) => pe_subsystem(x.nt_headers()),
+                object::File::Pe64(x) => pe_subsystem(x.nt_headers()),
+                _ => 0,
+            };
+            if (10..=13).contains(&sub) { "uefi" } else { "windows" }
+        }
+        BinaryFormat::Coff => "windows",
+        BinaryFormat::MachO => "darwin",
+        BinaryFormat::Xcoff => "aix",
+        BinaryFormat::Wasm => "wasm",
+        BinaryFormat::Elf => match data.get(7) {
+            Some(1) => "hpux",
+            Some(2) => "netbsd",
+            Some(6) => "solaris",
+            Some(9) => "freebsd",
+            Some(12) => "openbsd",
+            _ if f.section_by_name(".interp").and_then(|s| s.data().ok()).is_some_and(|d| d.starts_with(b"/libexec/ld-elf.so")) => "freebsd",
+            _ if f.section_by_name(".note.netbsd.ident").is_some() => "netbsd",
+            _ if f.section_by_name(".note.openbsd.ident").is_some() => "openbsd",
+            _ if f.section_by_name(".note.android.ident").is_some() => "android",
+            _ if f.section_by_name(".interp").is_some() || f.section_by_name(".note.ABI-tag").is_some() => "linux",
+            Some(3) => "linux",
+            _ if f.kind() == ObjectKind::Dynamic => "linux",
+            _ => "unspecified",
+        },
+        _ => "unspecified",
+    }
+    .into()
+}
+
+fn pe_subsystem<P: ImageNtHeaders>(h: &P) -> u16 {
+    use object::read::pe::ImageOptionalHeader;
+    h.optional_header().subsystem().0
+}
+
+fn section_perms(s: &object::Section) -> (bool, bool) {
+    let exec = s.kind() == SectionKind::Text;
+    let write = matches!(
+        s.kind(),
+        SectionKind::Data | SectionKind::UninitializedData | SectionKind::Tls | SectionKind::UninitializedTls
+    );
+    (write, exec)
+}
+
+fn load_segments(f: &object::File, p: &mut Program) -> BTreeMap<usize, u64> {
+    for s in f.segments() {
+        let perm = s.permissions();
+        if s.size() == 0 || (!perm.readable() && !perm.writable() && !perm.executable()) {
+            continue;
+        }
+        let data = s.data().unwrap_or(&[]).to_vec();
+        p.segments.push(Segment { addr: s.address(), size: s.size(), data, write: perm.writable(), exec: perm.executable() });
+    }
+    p.segments.sort_by_key(|s| (s.addr, s.size));
+    BTreeMap::new()
+}
+
+/// Object files are not laid out yet: give every loadable section its own address.
+fn layout_sections(f: &object::File, p: &mut Program) -> BTreeMap<usize, u64> {
+    let mut map = BTreeMap::new();
+    let mut next = if p.bits <= 16 { 0x100 } else { 0x10_0000u64 };
+    for s in f.sections() {
+        use SectionKind::*;
+        let loaded = matches!(
+            s.kind(),
+            Text | Data | ReadOnlyData | ReadOnlyDataWithRel | ReadOnlyString | UninitializedData
+        );
+        if !loaded || s.size() == 0 {
+            continue;
+        }
+        let align = s.align().clamp(16, 4096);
+        next = next.div_ceil(align) * align;
+        map.insert(s.index().0, next);
+        let (write, exec) = section_perms(&s);
+        p.segments.push(Segment { addr: next, size: s.size(), data: s.data().unwrap_or(&[]).to_vec(), write, exec });
+        next += s.size() + 16;
+    }
+    map
+}
+
+fn import(p: &mut Program, library: Option<String>, name: String) -> usize {
+    // Imports are few and this keeps a stable order; index by name for larger tables.
+    if let Some(i) = p.imports.iter().position(|i| i.name == name && (library.is_none() || i.library.is_none() || i.library == library)) {
+        if p.imports[i].library.is_none() {
+            p.imports[i].library = library;
+        }
+        return i;
+    }
+    p.imports.push(Import { library, name, ..Default::default() });
+    p.imports.len() - 1
+}
+
+fn relocate_object(
+    f: &object::File,
+    p: &mut Program,
+    bases: &BTreeMap<usize, u64>,
+    clean: &dyn Fn(&str) -> String,
+) {
+    // Slots for undefined symbols and GOT entries, in one synthetic segment.
+    let undefined: BTreeMap<object::SymbolIndex, String> = f
+        .symbols()
+        .filter(|s| s.is_undefined() || s.is_common())
+        .filter_map(|s| s.name().ok().filter(|n| !n.is_empty()).map(|n| (s.index(), clean(n))))
+        .collect();
+    let top = p.segments.iter().map(|s| s.addr + s.size).max().unwrap_or(0x10_0000);
+    let table = (top | 0xfff) + 1;
+    let ptr = p.ptr().max(2) as u64;
+    let mut slots: BTreeMap<object::SymbolIndex, u64> = BTreeMap::new();
+    let mut names: BTreeMap<String, u64> = BTreeMap::new();
+    for (i, n) in &undefined {
+        let next = names.len() as u64;
+        let a = *names.entry(n.clone()).or_insert(table + next * ptr);
+        slots.insert(*i, a);
+    }
+    // Final import addresses must be known before relocating: mirror the scheme of `finish`.
+    let mut got: BTreeMap<object::SymbolIndex, u64> = BTreeMap::new();
+    let mut got_next = table + names.len() as u64 * ptr;
+    let sections: Vec<_> = f.sections().filter(|s| bases.contains_key(&s.index().0)).collect();
+    for s in &sections {
+        for (_, r) in s.relocations() {
+            if let RelocationTarget::Symbol(i) = r.target() {
+                if is_got(&r) && !undefined.contains_key(&i) && !got.contains_key(&i) {
+                    got.insert(i, got_next);
+                    got_next += ptr;
+                }
+            }
+        }
+    }
+    if got_next > table {
+        p.segments.push(Segment { addr: table, size: got_next - table, data: vec![0; (got_next - table) as usize], write: false, exec: false });
+    }
+    let ext_top = p.segments.iter().map(|s| s.addr + s.size).max().unwrap_or(0);
+    let ext_base = (ext_top | 0xffff) + 0x10001;
+    let ext: BTreeMap<&String, u64> = names.keys().enumerate().map(|(i, n)| (n, ext_base + 16 * i as u64)).collect();
+    for (n, slot) in &names {
+        let i = import(p, None, n.clone());
+        p.imports[i].slots.push(*slot);
+    }
+
+    let mut skipped = 0;
+    for s in &sections {
+        let base = bases[&s.index().0];
+        for (off, r) in s.relocations() {
+            let at = base + off;
+            let target = match r.target() {
+                RelocationTarget::Symbol(i) if is_got(&r) => slots.get(&i).or(got.get(&i)).copied(),
+                RelocationTarget::Symbol(i) => match undefined.get(&i) {
+                    Some(n) => ext.get(n).copied(),
+                    None => f.symbol_by_index(i).ok().and_then(|y| {
+                        let si = y.section_index()?;
+                        let sec = f.section_by_index(si).ok()?.address();
+                        Some(bases.get(&si.0)? + y.address().wrapping_sub(sec))
+                    }),
+                },
+                RelocationTarget::Section(i) => bases.get(&i.0).copied(),
+                _ => None,
+            };
+            let done = target.is_some_and(|t| apply(p, at, t, &r));
+            if !done {
+                skipped += 1;
+            }
+        }
+    }
+    for (i, a) in &got {
+        if let Ok(y) = f.symbol_by_index(*i) {
+            if let Some(b) = y.section_index().and_then(|si| bases.get(&si.0)) {
+                p.write(*a, b + y.address(), ptr as usize);
+            }
+        }
+    }
+    p.exports = f
+        .symbols()
+        .filter(|s| s.is_global() && s.is_definition() && !s.is_common())
+        .filter_map(|s| {
+            let a = bases.get(&s.section_index()?.0)? + s.address().wrapping_sub(f.section_by_index(s.section_index()?).ok()?.address());
+            Some(Export { name: clean(s.name().ok()?), addr: a, is_code: s.kind() == SymbolKind::Text })
+        })
+        .collect();
+    p.exports.sort_by(|a, b| (a.addr, &a.name).cmp(&(b.addr, &b.name)));
+    p.notes.push("relocatable object: section addresses were assigned by binspec".into());
+    if skipped > 0 {
+        p.notes.push(format!("{skipped} relocations of unsupported types were not applied"));
+    }
+}
+
+fn elf_type(r: &object::Relocation) -> u32 {
+    match r.flags() {
+        RelocationFlags::Elf { r_type, .. } => {
+            r_type.0
+        }
+        _ => u32::MAX,
+    }
+}
+
+fn is_got(r: &object::Relocation) -> bool {
+    matches!(r.kind(), RelocationKind::GotRelative | RelocationKind::Got) || matches!(elf_type(r), 41 | 42 | 311 | 312)
+}
+
+fn apply(p: &mut Program, at: u64, s: u64, r: &object::Relocation) -> bool {
+    let bytes = (r.size() / 8) as usize;
+    let mut a = r.addend();
+    if p.arch == "aarch64" && matches!(r.flags(), RelocationFlags::Elf { .. }) {
+        let Some(insn) = p.read(at, 4) else { return false };
+        let v = s.wrapping_add(a as u64);
+        let new = match elf_type(r) {
+            282 | 283 => insn & 0xfc00_0000 | (v.wrapping_sub(at) >> 2) & 0x03ff_ffff,
+            275 | 311 => {
+                let d = ((v & !0xfff).wrapping_sub(at & !0xfff) as i64 >> 12) as u64;
+                insn & 0x9f00_001f | (d & 3) << 29 | (d >> 2 & 0x7ffff) << 5
+            }
+            277 | 278 => insn & 0xffc0_03ff | (v & 0xfff) << 10,
+            284 => insn & 0xffc0_03ff | (v & 0xfff) >> 1 << 10,
+            285 => insn & 0xffc0_03ff | (v & 0xfff) >> 2 << 10,
+            286 | 312 => insn & 0xffc0_03ff | (v & 0xfff) >> 3 << 10,
+            299 => insn & 0xffc0_03ff | (v & 0xfff) >> 4 << 10,
+            _ => return absolute(p, at, s, a, r, bytes),
+        };
+        p.write(at, new, 4);
+        return true;
+    }
+    if !matches!(bytes, 1 | 2 | 4 | 8) {
+        return false;
+    }
+    if r.has_implicit_addend() {
+        let v = p.read(at, bytes).unwrap_or(0);
+        let shift = 64 - 8 * bytes as u32;
+        a = a.wrapping_add((v << shift) as i64 >> shift);
+    }
+    absolute(p, at, s, a, r, bytes)
+}
+
+fn absolute(p: &mut Program, at: u64, s: u64, a: i64, r: &object::Relocation, bytes: usize) -> bool {
+    let v = s.wrapping_add(a as u64);
+    let x86 = p.arch.starts_with("x86");
+    let v = match r.kind() {
+        RelocationKind::Absolute | RelocationKind::ImageOffset => v,
+        RelocationKind::Relative | RelocationKind::PltRelative if x86 || bytes == 8 => v.wrapping_sub(at),
+        RelocationKind::GotRelative => v.wrapping_sub(at),
+        RelocationKind::Unknown if x86 && matches!(elf_type(r), 41 | 42) => v.wrapping_sub(at),
+        _ => return false,
+    };
+    if !matches!(bytes, 1 | 2 | 4 | 8) {
+        return false;
+    }
+    p.write(at, v, bytes);
+    true
+}
+
+fn elf_relocations(f: &object::File, p: &mut Program) {
+    let Some(it) = f.dynamic_relocations() else { return };
+    let relative: &[u32] = match p.arch.as_str() {
+        "x86_64" => &[8, 37],
+        "x86" => &[8, 42],
+        "aarch64" => &[1027, 1032],
+        "arm" => &[23, 160],
+        "riscv32" | "riscv64" => &[3, 58],
+        "loongarch32" | "loongarch64" => &[3, 12],
+        _ => &[22, 248],
+    };
+    let table = f.dynamic_symbol_table();
+    let by_name: BTreeMap<String, usize> = p.imports.iter().enumerate().map(|(i, x)| (x.name.clone(), i)).collect();
+    let n = p.ptr();
+    for (at, r) in it {
+        match r.target() {
+            RelocationTarget::Symbol(i) => {
+                let Some(s) = table.as_ref().and_then(|t| t.symbol_by_index(i).ok()) else { continue };
+                if s.kind() == SymbolKind::Tls || s.address() == at {
+                    continue;
+                }
+                if s.is_undefined() {
+                    let Ok(name) = s.name() else { continue };
+                    let k = match by_name.get(name) {
+                        Some(&k) => k,
+                        None => import(p, None, name.to_string()),
+                    };
+                    p.imports[k].slots.push(at);
+                } else {
+                    let v = s.address().wrapping_add(r.addend() as u64);
+                    p.write(at, v, n);
+                    p.pointers.insert(v);
+                }
+            }
+            _ if relative.contains(&elf_type(&r)) => {
+                if !r.has_implicit_addend() {
+                    p.write(at, r.addend() as u64, n);
+                }
+                if let Some(v) = p.read(at, n) {
+                    p.pointers.insert(v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// MIPS binds functions through the global part of the GOT, without relocations.
+fn mips_got(f: &object::File, p: &mut Program) {
+    let Some(d) = f.section_by_name(".dynamic").and_then(|s| Some((s.address(), s.data().ok()?.len() as u64))) else { return };
+    let n = p.ptr() as u64;
+    let mut tag = BTreeMap::new();
+    let mut a = d.0;
+    while a + 2 * n <= d.0 + d.1 {
+        if let (Some(t), Some(v)) = (p.read(a, n as usize), p.read(a + n, n as usize)) {
+            tag.entry(t).or_insert(v);
+        }
+        a += 2 * n;
+    }
+    let Some(&got) = tag.get(&3) else { return };
+    p.registers.push(("gp", got + 0x7ff0));
+    p.self_register = Some("t9");
+    let (Some(&local), Some(&first)) = (tag.get(&0x7000_000a), tag.get(&0x7000_0013)) else { return };
+    let Some(table) = f.dynamic_symbol_table() else { return };
+    for s in table.symbols() {
+        let i = s.index().0 as u64;
+        if i < first {
+            continue;
+        }
+        let slot = got + (local + i - first) * n;
+        if s.is_undefined() {
+            let Ok(name) = s.name() else { continue };
+            let k = import(p, None, name.to_string());
+            p.imports[k].slots.push(slot);
+        } else {
+            p.write(slot, s.address(), n as usize);
+        }
+    }
+}
+
+fn eh_frame(f: &object::File, p: &mut Program) {
+    use gimli::{BaseAddresses, CieOrFde, EhFrame, EndianSlice, RunTimeEndian, UnwindSection};
+    let Some(s) = f.section_by_name(".eh_frame") else { return };
+    let Ok(data) = s.data() else { return };
+    let endian = if p.big { RunTimeEndian::Big } else { RunTimeEndian::Little };
+    let mut eh = EhFrame::from(EndianSlice::new(data, endian));
+    eh.set_address_size((p.bits / 8) as u8);
+    let mut bases = BaseAddresses::default().set_eh_frame(s.address());
+    if let Some(t) = f.section_by_name(".text") {
+        bases = bases.set_text(t.address());
+    }
+    if let Some(t) = f.section_by_name(".got") {
+        bases = bases.set_got(t.address());
+    }
+    let mut found = Vec::new();
+    let mut it = eh.entries(&bases);
+    while let Ok(Some(e)) = it.next() {
+        if let CieOrFde::Fde(part) = e {
+            if let Ok(fde) = part.parse(|_, b, o| eh.cie_from_offset(b, o)) {
+                found.push((fde.initial_address(), fde.len()));
+            }
+        }
+    }
+    // The linker describes the whole PLT with one entry; its stubs are found through calls.
+    let plt: Vec<(u64, u64)> =
+        p.sections.iter().filter(|s| s.name.starts_with(".plt") || s.name == ".iplt").map(|s| (s.addr, s.size)).collect();
+    for (a, n) in found {
+        if a != 0 && !plt.iter().any(|&(b, m)| a >= b && a - b < m) {
+            p.seed(a, None, Some(n), "unwind_table");
+        }
+    }
+}
+
+fn arm_exidx(f: &object::File, p: &mut Program) {
+    if p.arch != "arm" {
+        return;
+    }
+    let Some(s) = f.section_by_name(".ARM.exidx") else { return };
+    let thumb_entry = f.entry() & 1 == 1;
+    for i in 0..s.size() / 8 {
+        let at = s.address() + 8 * i;
+        let Some(w) = p.read(at, 4) else { break };
+        let off = ((w as u32) << 1) as i32 >> 1;
+        let a = at.wrapping_add(off as i64 as u64) & 0xffff_ffff;
+        // Unwind entries do not record the instruction set; trust symbols, else the entry point.
+        let known = p.thumb.range(..=a).next_back().map(|t| *t.1);
+        p.seed(a | known.unwrap_or(thumb_entry) as u64, None, None, "unwind_table");
+    }
+}
+
+fn init_arrays(f: &object::File, p: &mut Program) {
+    let n = p.ptr();
+    for name in [".preinit_array", ".init_array", ".fini_array"] {
+        let Some(s) = f.section_by_name(name) else { continue };
+        for i in 0..s.size() / n as u64 {
+            if let Some(a) = p.read(s.address() + i * n as u64, n) {
+                p.seed(a, None, None, "init_array");
+            }
+        }
+    }
+    for name in [".init", ".fini"] {
+        if let Some(s) = f.section_by_name(name) {
+            p.seed(s.address(), Some(name.trim_start_matches('.').replace("ini", "_ini")), None, "init_section");
+        }
+    }
+}
+
+fn pdata(f: &object::File, p: &mut Program) {
+    let Some(s) = f.section_by_name(".pdata") else { return };
+    let base = f.relative_address_base();
+    let step = match p.arch.as_str() {
+        "x86_64" => 12,
+        "aarch64" | "arm" => 8,
+        _ => return,
+    };
+    for i in 0..s.size() / step {
+        let at = s.address() + i * step;
+        let Some(begin) = p.read(at, 4).filter(|&b| b != 0) else { continue };
+        let mut size = None;
+        if step == 12 {
+            let (end, info) = (p.read(at + 4, 4).unwrap_or(0), p.read(at + 8, 4).unwrap_or(0));
+            // Chained entries continue a function that started elsewhere.
+            if info & 1 == 1 || p.read(base + info, 1).is_some_and(|b| b >> 3 & 4 != 0) {
+                continue;
+            }
+            size = end.checked_sub(begin);
+        }
+        p.seed(base + begin, None, size, "unwind_table");
+    }
+}
+
+fn pe_imports<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) -> Result<()> {
+    use object::LittleEndian as LE;
+    let base = f.relative_address_base();
+    let n = if f.is_64() { 8 } else { 4 };
+    let mut found: Vec<(String, String, u64)> = Vec::new();
+    if let Some(t) = f.import_table().map_err(|e| anyhow!("import table: {e}"))? {
+        let mut it = t.descriptors()?;
+        while let Ok(Some(d)) = it.next() {
+            let lib = t.name(d.name.get(LE)).map(lossy).unwrap_or_default();
+            let (names, iat) = (d.original_first_thunk.get(LE), d.first_thunk.get(LE));
+            let Ok(mut thunks) = t.thunks(if names != 0 { names } else { iat }) else { continue };
+            let mut slot = base + iat as u64;
+            while let Ok(Some(th)) = thunks.next::<Pe>() {
+                if let Ok(i) = t.import::<Pe>(th) {
+                    found.push((lib.clone(), pe_import_name(i), slot));
+                }
+                slot += n;
+            }
+        }
+    }
+    if let Ok(Some(t)) = f.delay_load_import_table() {
+        let mut it = t.descriptors()?;
+        while let Ok(Some(d)) = it.next() {
+            let lib = t.name(d.dll_name_rva.get(LE)).map(lossy).unwrap_or_default();
+            let Ok(mut thunks) = t.thunks(d.import_name_table_rva.get(LE)) else { continue };
+            let mut slot = base + d.import_address_table_rva.get(LE) as u64;
+            while let Ok(Some(th)) = thunks.next::<Pe>() {
+                if let Ok(i) = t.import::<Pe>(th) {
+                    found.push((lib.clone(), pe_import_name(i), slot));
+                }
+                slot += n;
+            }
+        }
+    }
+    for (lib, name, slot) in found {
+        let k = import(p, Some(lib), name);
+        p.imports[k].slots.push(slot);
+    }
+    Ok(())
+}
+
+fn pe_import_name(i: object::read::pe::Import) -> String {
+    match i {
+        object::read::pe::Import::Ordinal(o) => format!("ordinal_{o}"),
+        object::read::pe::Import::Name(_, n) => lossy(n),
+    }
+}
+
+fn macho_fixups<'d, M: MachHeader>(f: &MachOFile<'d, M, &'d [u8]>, data: &'d [u8], p: &mut Program) {
+    use object::read::macho::Fixup;
+    let e = f.endian();
+    let n = p.ptr();
+    let segs: Vec<(u64, &[u8])> = f.segments().map(|s| (s.address(), s.data().unwrap_or(&[]))).collect();
+    let text = f.segments().find(|s| s.name().ok().flatten() == Some("__TEXT")).map_or(0, |s| s.address());
+    let libs: Vec<String> = f.import_libraries().map(|l| l.flatten().map(|x| lossy(x.name())).collect()).unwrap_or_default();
+    let lib_of = |d: object::macho::BindDylib| if d.0 > 0 { libs.get(d.0 as usize - 1).cloned() } else { None };
+    let sym = |b: &[u8]| {
+        let s = lossy(b);
+        s.strip_prefix('_').map(String::from).unwrap_or(s)
+    };
+    let mut binds: Vec<(Option<String>, String, u64)> = Vec::new();
+    let mut writes: Vec<(u64, u64)> = Vec::new();
+    let Ok(mut cmds) = f.macho_load_commands() else { return };
+    while let Ok(Some(c)) = cmds.next() {
+        if let Ok(Some(info)) = c.dyld_info() {
+            for it in [info.binds(e, data, n as u8), info.weak_binds(e, data, n as u8), info.lazy_binds(e, data, n as u8)] {
+                for b in it.into_iter().flatten().flatten() {
+                    if let Some(s) = segs.get(b.segment_index as usize) {
+                        binds.push((lib_of(b.dylib), sym(b.symbol), s.0 + b.segment_offset));
+                    }
+                }
+            }
+        }
+        if let Ok(Some(l)) = c.dyld_chained_fixups() {
+            let Ok(Some(fix)) = l.chained_fixups(e, data).map(Some) else { continue };
+            let Ok(imports) = fix.imports(e).map(|i| i.flatten().collect::<Vec<_>>()) else { continue };
+            for s in fix.segments(e).into_iter().flatten().flatten() {
+                let Some(&(addr, bytes)) = segs.get(s.index() as usize) else { continue };
+                for (off, x) in s.fixups(e, text, bytes).flatten() {
+                    match x {
+                        Fixup::Rebase(r) => writes.push((addr + off, r.target_offset.wrapping_add(text))),
+                        Fixup::Bind(b) => {
+                            if let Some(i) = imports.get(b.ordinal as usize) {
+                                binds.push((lib_of(i.dylib), sym(i.name), addr + off));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Ok(object::read::macho::LoadCommandVariant::LinkeditData(starts)) = c.variant() {
+            for a in starts.function_starts(e, data, text).into_iter().flatten().flatten() {
+                p.seed(a, None, None, "function_starts");
+            }
+        }
+    }
+    for (a, v) in writes {
+        p.write(a, v, n);
+        p.pointers.insert(v);
+    }
+    for (lib, name, slot) in binds {
+        let k = import(p, lib, name);
+        p.imports[k].slots.push(slot);
+    }
+}
+
+/// Names of defined functions, disambiguated so that every name is used once.
+pub fn unique_names(names: impl Iterator<Item = (u64, String)>) -> BTreeMap<u64, String> {
+    let all: Vec<(u64, String)> = names.collect();
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, n) in &all {
+        *count.entry(n).or_default() += 1;
+    }
+    let mut used = BTreeSet::new();
+    all.iter()
+        .map(|(a, n)| {
+            let mut u = if count[n.as_str()] > 1 { format!("{n}_{a:x}") } else { n.clone() };
+            while !used.insert(u.clone()) {
+                u.push('_');
+            }
+            (*a, u)
+        })
+        .collect()
+}

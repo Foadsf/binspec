@@ -1,0 +1,2781 @@
+{
+  "schema": "binspec/1",
+  "generator": "binspec 0.1.0",
+  "sha256": "55ff20bcd3962cc8a40c62cdc9b04c403ceba8902bf5a3caec162050882a0aad",
+  "size": 6520,
+  "kind": "executable",
+  "format": "ELF",
+  "os": "linux",
+  "architecture": "x86_64",
+  "bits": 64,
+  "endianness": "little",
+  "processor_specification": "x86:LE:64:default:gcc",
+  "stripped": true,
+  "entry_points": [
+    "0x1001c40"
+  ],
+  "diagnostics": [],
+  "libraries": [
+    "libc.so.6"
+  ],
+  "sections": [
+    {
+      "name": ".comment",
+      "address": "0x0",
+      "size": 40,
+      "kind": "other",
+      "writable": false,
+      "executable": false,
+      "entropy": 4.184
+    },
+    {
+      "name": ".shstrtab",
+      "address": "0x0",
+      "size": 214,
+      "kind": "metadata",
+      "writable": false,
+      "executable": false,
+      "entropy": 4.266
+    },
+    {
+      "name": ".interp",
+      "address": "0x10002a8",
+      "size": 28,
+      "kind": "read_only_data",
+      "writable": false,
+      "executable": false,
+      "entropy": 3.941
+    },
+    {
+      "name": ".note.ABI-tag",
+      "address": "0x10002c4",
+      "size": 32,
+      "kind": "note",
+      "writable": false,
+      "executable": false,
+      "entropy": 1.372
+    },
+    {
+      "name": ".dynsym",
+      "address": "0x10002e8",
+      "size": 240,
+      "kind": "metadata",
+      "writable": false,
+      "executable": false,
+      "entropy": 0.597
+    },
+    {
+      "name": ".gnu.version",
+      "address": "0x10003d8",
+      "size": 20,
+      "kind": "other",
+      "writable": false,
+      "executable": false,
+      "entropy": 0.993
+    },
+    {
+      "name": ".gnu.version_r",
+      "address": "0x10003ec",
+      "size": 32,
+      "kind": "other",
+      "writable": false,
+      "executable": false,
+      "entropy": 1.872
+    },
+    {
+      "name": ".gnu.hash",
+      "address": "0x1000410",
+      "size": 28,
+      "kind": "other",
+      "writable": false,
+      "executable": false,
+      "entropy": 0.806
+    },
+    {
+      "name": ".hash",
+      "address": "0x100042c",
+      "size": 88,
+      "kind": "metadata",
+      "writable": false,
+      "executable": false,
+      "entropy": 0.953
+    },
+    {
+      "name": ".dynstr",
+      "address": "0x1000484",
+      "size": 96,
+      "kind": "metadata",
+      "writable": false,
+      "executable": false,
+      "entropy": 4.427
+    },
+    {
+      "name": ".rela.dyn",
+      "address": "0x10004e8",
+      "size": 48,
+      "kind": "metadata",
+      "writable": false,
+      "executable": false,
+      "entropy": 1.248
+    },
+    {
+      "name": ".rela.plt",
+      "address": "0x1000518",
+      "size": 168,
+      "kind": "metadata",
+      "writable": false,
+      "executable": false,
+      "entropy": 1.43
+    },
+    {
+      "name": ".rodata",
+      "address": "0x10005c0",
+      "size": 1160,
+      "kind": "strings",
+      "writable": false,
+      "executable": false,
+      "entropy": 7.678
+    },
+    {
+      "name": ".eh_frame_hdr",
+      "address": "0x1000a48",
+      "size": 92,
+      "kind": "read_only_data",
+      "writable": false,
+      "executable": false,
+      "entropy": 3.044
+    },
+    {
+      "name": ".eh_frame",
+      "address": "0x1000aa8",
+      "size": 396,
+      "kind": "read_only_data",
+      "writable": false,
+      "executable": false,
+      "entropy": 4.072
+    },
+    {
+      "name": ".text",
+      "address": "0x1001c40",
+      "size": 1014,
+      "kind": "code",
+      "writable": false,
+      "executable": true,
+      "entropy": 6.12
+    },
+    {
+      "name": ".plt",
+      "address": "0x1002040",
+      "size": 128,
+      "kind": "code",
+      "writable": false,
+      "executable": true,
+      "entropy": 3.401
+    },
+    {
+      "name": ".dynamic",
+      "address": "0x10030c0",
+      "size": 336,
+      "kind": "metadata",
+      "writable": false,
+      "executable": false,
+      "entropy": 1.712
+    },
+    {
+      "name": ".got",
+      "address": "0x1003210",
+      "size": 16,
+      "kind": "data",
+      "writable": true,
+      "executable": false,
+      "entropy": 0.0
+    },
+    {
+      "name": ".got.plt",
+      "address": "0x1003220",
+      "size": 80,
+      "kind": "data",
+      "writable": true,
+      "executable": false,
+      "entropy": 1.711
+    },
+    {
+      "name": ".relro_padding",
+      "address": "0x1003270",
+      "size": 3472,
+      "kind": "uninitialized_data",
+      "writable": true,
+      "executable": false,
+      "entropy": 0.0
+    },
+    {
+      "name": ".data",
+      "address": "0x1004270",
+      "size": 4,
+      "kind": "data",
+      "writable": true,
+      "executable": false,
+      "entropy": 0.811
+    },
+    {
+      "name": ".bss",
+      "address": "0x1004278",
+      "size": 8,
+      "kind": "uninitialized_data",
+      "writable": true,
+      "executable": false,
+      "entropy": 0.0
+    }
+  ],
+  "imports": [
+    {
+      "library": "libc.so.6",
+      "name": "__libc_start_main",
+      "returns": "int32_t",
+      "parameters": [
+        "void *",
+        "int32_t",
+        "void *",
+        "void *",
+        "void *",
+        "void *"
+      ],
+      "arity": 6
+    },
+    {
+      "library": "libc.so.6",
+      "name": "exit",
+      "returns": "void",
+      "parameters": [
+        "int32_t"
+      ],
+      "arity": 1
+    },
+    {
+      "library": "libc.so.6",
+      "name": "fprintf",
+      "returns": "int32_t",
+      "parameters": [
+        "void *",
+        "char *",
+        "..."
+      ],
+      "arity": 3
+    },
+    {
+      "library": "libc.so.6",
+      "name": "malloc",
+      "returns": "void *",
+      "parameters": [
+        "uint64_t"
+      ],
+      "arity": 1
+    },
+    {
+      "library": "libc.so.6",
+      "name": "printf",
+      "returns": "int32_t",
+      "parameters": [
+        "char *",
+        "..."
+      ],
+      "arity": 3
+    },
+    {
+      "library": "libc.so.6",
+      "name": "qsort",
+      "returns": "void",
+      "parameters": [
+        "void *",
+        "uint64_t",
+        "uint64_t",
+        "void *"
+      ],
+      "arity": 4
+    },
+    {
+      "library": "libc.so.6",
+      "name": "stderr"
+    },
+    {
+      "library": "libc.so.6",
+      "name": "strlen",
+      "returns": "uint64_t",
+      "parameters": [
+        "char *"
+      ],
+      "arity": 1
+    },
+    {
+      "library": "libc.so.6",
+      "name": "strncpy",
+      "returns": "char *",
+      "parameters": [
+        "char *",
+        "char *",
+        "uint64_t"
+      ],
+      "arity": 3
+    }
+  ],
+  "exports": [],
+  "types": [],
+  "constants": [
+    {
+      "address": "0x1000630",
+      "size": 1024,
+      "bytes": "00000000963007772c610eeeba51099919c46d078ff46a7035a563e9a395649e3288db0ea4b8dc791ee9d5e088d9d2972b4cb609bd7cb17e072db8e7911dbf906410b71df220b06a4871b9f3de41be847dd4da1aebe4dd6d51b5d4f4c785d38356986c13c0a86b647af962fdecc9658a4f5c0114d96c0663633d0ffaf50d088dc8206e3b5e10694ce44160d5727167a2d1e4033c47d4044bfd850dd26bb50aa5faa8b5356c98b242d6c9bbdb40f9bcace36cd832755cdf45cf0dd6dc593dd1abac30d9263a00de518051d7c81661d0bfb5f4b42123c4b3569995bacf0fa5bdb89eb802280888055fb2d90cc624e90bb1877c6f2f114c6858ab1d61c13d2d66b69041dc760671db01bc20d2982a10d5ef8985b1711fb5b606a5e4bf9f33d4b8e8a2c9077834f9000f8ea8099618980ee1bb0d6a7f2d3d6d08976c6491015c63e6f4516b6b62616c1cd83065854e0062f2ed95066c7ba5011bc1f4088257c40ff5c6d9b06550e9b712eab8be8b7c88b9fcdf1ddd62492dda15f37cd38c654cd4fb5861b24dce51b53a7400bca3e230bbd441a5df4ad795d83d6dc4d1a4fbf4d6d36ae96943fcd96e34468867add0b860da732d0444e51d03335f4c0aaac97c0ddd3c710550aa41022710100bbe86200cc925b56857b3856f2009d466b99fe461ce0ef9de5e98c9d9292298d0b0b4a8d7c7173db359810db42e3b5cbdb7ad6cbac02083b8edb6b3bf9a0ce2b6039ad2b1743947d5eaaf77d29d1526db048316dc73120b63e3843b64943e6a6d0da85a6a7a0bcf0ee49dff099327ae000ab19e077d44930ff0d2a3088768f2011efec206695d5762f7cb67658071366c19e7066b6e761bd4fee02bd3895a7ada10cc4add676fdfb9f9f9efbe8e43beb717d58eb060e8a3d6d67e93d1a1c4c2d83852f2df4ff167bbd16757bca6dd06b53f4b36b248da2b0dd84c1b0aaff64a0336607a0441c3ef60df55df67a8ef8e6e3179be69468cb361cb1a8366bca0d26f2536e2685295770ccc03470bbbb91602222f260555be3bbac5280bbdb2925ab42b046ab35ca7ffd7c231cfd0b58b9ed92c1daede5bb0c2649b26f263ec9ca36a750a936d02a906099c3f360eeb8567077213570005824abf95147ab8e2ae2bb17b381bb60c9b8ed2920dbed5e5b7efdc7c21dfdb0bd4d2d38642e2d4f1f8b3dd686e83da1fcd16be815b26b9f6e177b06f7747b718e65a0888706a0fffca3b06665c0b0111ff9e658f69ae62f8d3ff6b6145cf6c1678e20aa0eed20dd75483044ec2b30339612667a7f71660d04d476949db776e3e4a6ad1aedc5ad6d9660bdf40f03bd83753aebca9c59ebbde7fcfb247e9ffb5301cf2bdbd8ac2baca3093b353a6a3b4240536d0ba9306d7cd2957de54bf67d9232e7a66b3b84a61c4021b685d942b6f2a37be0bb4a18e0cc31bdf055a8def022d"
+    },
+    {
+      "address": "0x1000a30",
+      "size": 24,
+      "bytes": "c4fbffffa6fbffff9dfbffff95fbffffbbfbffff90fbffff"
+    }
+  ],
+  "strings": [
+    {
+      "address": "0x10002a8",
+      "value": "/lib64/ld-linux-x86-64.so.2"
+    },
+    {
+      "address": "0x10005c0",
+      "value": "star"
+    },
+    {
+      "address": "0x10005c5",
+      "value": "hexagon"
+    },
+    {
+      "address": "0x10005cd",
+      "value": "pentagon"
+    },
+    {
+      "address": "0x10005d6",
+      "value": "square"
+    },
+    {
+      "address": "0x10005eb",
+      "value": "triangle"
+    },
+    {
+      "address": "0x10005f4",
+      "value": "circle"
+    }
+  ],
+  "globals": [
+    {
+      "name": "data_1004270",
+      "address": "0x1004270",
+      "type": "int32_t",
+      "initial": "07000000"
+    },
+    {
+      "name": "data_1004278",
+      "address": "0x1004278",
+      "type": "undefined8 *"
+    }
+  ],
+  "functions": [
+    {
+      "name": "entry",
+      "address": "0x1001c40",
+      "size": 43,
+      "instructions": 12,
+      "cyclomatic_complexity": 1,
+      "found_by": "unwind_table",
+      "entry_point": true,
+      "never_returns": true,
+      "recovery": "complete",
+      "warnings": [
+        "Do nothing block with infinite loop"
+      ],
+      "returns": "void",
+      "parameters": [
+        {
+          "name": "param_1",
+          "type": "undefined8"
+        },
+        {
+          "name": "param_2",
+          "type": "undefined8"
+        },
+        {
+          "name": "param_3",
+          "type": "void *"
+        }
+      ],
+      "locals": [
+        {
+          "name": "unaff_retaddr",
+          "type": "int32_t"
+        },
+        {
+          "name": "xStack0000000000000008",
+          "type": "undefined1"
+        }
+      ],
+      "calls": [],
+      "uses": [
+        "__libc_start_main"
+      ],
+      "body": [
+        {
+          "call": {
+            "target": {
+              "import": "__libc_start_main"
+            },
+            "arguments": [
+              {
+                "function": "main"
+              },
+              {
+                "var": "unaff_retaddr"
+              },
+              {
+                "address_of": {
+                  "var": "xStack0000000000000008"
+                }
+              },
+              {
+                "function": "fn_1001fc0"
+              },
+              {
+                "function": "fn_1002030"
+              },
+              {
+                "var": "param_3"
+              }
+            ]
+          }
+        },
+        {
+          "while": {
+            "condition": {
+              "bool": true
+            },
+            "body": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "fn_1001c70",
+      "address": "0x1001c70",
+      "size": 125,
+      "instructions": 44,
+      "cyclomatic_complexity": 5,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "returns": "uint32_t",
+      "parameters": [
+        {
+          "name": "param_1",
+          "type": "int64_t"
+        },
+        {
+          "name": "param_2",
+          "type": "uint32_t"
+        }
+      ],
+      "locals": [
+        {
+          "name": "uVar1",
+          "type": "uint64_t"
+        },
+        {
+          "name": "uVar2",
+          "type": "uint32_t"
+        }
+      ],
+      "calls": [],
+      "uses": [],
+      "body": [
+        {
+          "if": {
+            "condition": {
+              "binary": {
+                "op": "==",
+                "left": {
+                  "var": "param_2"
+                },
+                "right": {
+                  "int": "0"
+                }
+              }
+            },
+            "then": [
+              {
+                "return": {
+                  "int": "0"
+                }
+              }
+            ],
+            "otherwise": []
+          }
+        },
+        {
+          "if": {
+            "condition": {
+              "binary": {
+                "op": "==",
+                "left": {
+                  "var": "param_2"
+                },
+                "right": {
+                  "int": "1"
+                }
+              }
+            },
+            "then": [
+              {
+                "assign": {
+                  "target": {
+                    "var": "uVar2"
+                  },
+                  "value": {
+                    "int": "4294967295"
+                  }
+                }
+              },
+              {
+                "assign": {
+                  "target": {
+                    "var": "uVar1"
+                  },
+                  "value": {
+                    "int": "0"
+                  }
+                }
+              }
+            ],
+            "otherwise": [
+              {
+                "assign": {
+                  "target": {
+                    "var": "uVar2"
+                  },
+                  "value": {
+                    "int": "4294967295"
+                  }
+                }
+              },
+              {
+                "assign": {
+                  "target": {
+                    "var": "uVar1"
+                  },
+                  "value": {
+                    "int": "0"
+                  }
+                }
+              },
+              {
+                "do_while": {
+                  "body": [
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "uVar2"
+                        },
+                        "value": {
+                          "binary": {
+                            "op": "^",
+                            "left": {
+                              "binary": {
+                                "op": ">>",
+                                "left": {
+                                  "var": "uVar2"
+                                },
+                                "right": {
+                                  "int": "8"
+                                }
+                              }
+                            },
+                            "right": {
+                              "deref": {
+                                "cast": {
+                                  "to": "uint32_t *",
+                                  "value": {
+                                    "binary": {
+                                      "op": "+",
+                                      "left": {
+                                        "binary": {
+                                          "op": "*",
+                                          "left": {
+                                            "cast": {
+                                              "to": "uint64_t",
+                                              "value": {
+                                                "cast": {
+                                                  "to": "uint8_t",
+                                                  "value": {
+                                                    "binary": {
+                                                      "op": "^",
+                                                      "left": {
+                                                        "cast": {
+                                                          "to": "uint8_t",
+                                                          "value": {
+                                                            "var": "uVar2"
+                                                          }
+                                                        }
+                                                      },
+                                                      "right": {
+                                                        "deref": {
+                                                          "cast": {
+                                                            "to": "uint8_t *",
+                                                            "value": {
+                                                              "binary": {
+                                                                "op": "+",
+                                                                "left": {
+                                                                  "var": "param_1"
+                                                                },
+                                                                "right": {
+                                                                  "var": "uVar1"
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "right": {
+                                            "int": "4"
+                                          }
+                                        }
+                                      },
+                                      "right": {
+                                        "int": "16778800"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "uVar2"
+                        },
+                        "value": {
+                          "binary": {
+                            "op": "^",
+                            "left": {
+                              "binary": {
+                                "op": ">>",
+                                "left": {
+                                  "var": "uVar2"
+                                },
+                                "right": {
+                                  "int": "8"
+                                }
+                              }
+                            },
+                            "right": {
+                              "deref": {
+                                "cast": {
+                                  "to": "uint32_t *",
+                                  "value": {
+                                    "binary": {
+                                      "op": "+",
+                                      "left": {
+                                        "binary": {
+                                          "op": "*",
+                                          "left": {
+                                            "cast": {
+                                              "to": "uint64_t",
+                                              "value": {
+                                                "cast": {
+                                                  "to": "uint8_t",
+                                                  "value": {
+                                                    "binary": {
+                                                      "op": "^",
+                                                      "left": {
+                                                        "cast": {
+                                                          "to": "uint8_t",
+                                                          "value": {
+                                                            "var": "uVar2"
+                                                          }
+                                                        }
+                                                      },
+                                                      "right": {
+                                                        "deref": {
+                                                          "cast": {
+                                                            "to": "uint8_t *",
+                                                            "value": {
+                                                              "binary": {
+                                                                "op": "+",
+                                                                "left": {
+                                                                  "binary": {
+                                                                    "op": "+",
+                                                                    "left": {
+                                                                      "var": "param_1"
+                                                                    },
+                                                                    "right": {
+                                                                      "int": "1"
+                                                                    }
+                                                                  }
+                                                                },
+                                                                "right": {
+                                                                  "var": "uVar1"
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "right": {
+                                            "int": "4"
+                                          }
+                                        }
+                                      },
+                                      "right": {
+                                        "int": "16778800"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "uVar1"
+                        },
+                        "value": {
+                          "binary": {
+                            "op": "+",
+                            "left": {
+                              "var": "uVar1"
+                            },
+                            "right": {
+                              "int": "2"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "condition": {
+                    "binary": {
+                      "op": "!=",
+                      "left": {
+                        "binary": {
+                          "op": "&",
+                          "left": {
+                            "var": "param_2"
+                          },
+                          "right": {
+                            "int": "4294967294"
+                          }
+                        }
+                      },
+                      "right": {
+                        "var": "uVar1"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "condition": {
+                    "binary": {
+                      "op": "==",
+                      "left": {
+                        "binary": {
+                          "op": "&",
+                          "left": {
+                            "var": "param_2"
+                          },
+                          "right": {
+                            "int": "1"
+                          }
+                        }
+                      },
+                      "right": {
+                        "int": "0"
+                      }
+                    }
+                  },
+                  "then": [
+                    {
+                      "goto": "code_r0x01001ce9"
+                    }
+                  ],
+                  "otherwise": []
+                }
+              }
+            ]
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "uVar2"
+            },
+            "value": {
+              "binary": {
+                "op": "^",
+                "left": {
+                  "binary": {
+                    "op": ">>",
+                    "left": {
+                      "var": "uVar2"
+                    },
+                    "right": {
+                      "int": "8"
+                    }
+                  }
+                },
+                "right": {
+                  "deref": {
+                    "cast": {
+                      "to": "uint32_t *",
+                      "value": {
+                        "binary": {
+                          "op": "+",
+                          "left": {
+                            "binary": {
+                              "op": "*",
+                              "left": {
+                                "cast": {
+                                  "to": "uint64_t",
+                                  "value": {
+                                    "cast": {
+                                      "to": "uint8_t",
+                                      "value": {
+                                        "binary": {
+                                          "op": "^",
+                                          "left": {
+                                            "cast": {
+                                              "to": "uint8_t",
+                                              "value": {
+                                                "var": "uVar2"
+                                              }
+                                            }
+                                          },
+                                          "right": {
+                                            "deref": {
+                                              "cast": {
+                                                "to": "uint8_t *",
+                                                "value": {
+                                                  "binary": {
+                                                    "op": "+",
+                                                    "left": {
+                                                      "var": "param_1"
+                                                    },
+                                                    "right": {
+                                                      "var": "uVar1"
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "right": {
+                                "int": "4"
+                              }
+                            }
+                          },
+                          "right": {
+                            "int": "16778800"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "label": "code_r0x01001ce9"
+        },
+        {
+          "return": {
+            "unary": {
+              "op": "~",
+              "value": {
+                "var": "uVar2"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "fn_1001cf0",
+      "address": "0x1001cf0",
+      "size": 142,
+      "instructions": 41,
+      "cyclomatic_complexity": 2,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "returns": "void",
+      "parameters": [
+        {
+          "name": "param_1",
+          "type": "undefined4"
+        },
+        {
+          "name": "param_2",
+          "type": "char *"
+        }
+      ],
+      "locals": [
+        {
+          "name": "pxVar1",
+          "type": "undefined8 *"
+        }
+      ],
+      "globals": [
+        {
+          "name": "data_1004270",
+          "type": "int32_t"
+        },
+        {
+          "name": "data_1004278",
+          "type": "undefined8 *"
+        }
+      ],
+      "calls": [],
+      "uses": [
+        "exit",
+        "fprintf",
+        "malloc",
+        "strncpy"
+      ],
+      "strings": [
+        "out of memory for %s\n"
+      ],
+      "body": [
+        {
+          "assign": {
+            "target": {
+              "var": "pxVar1"
+            },
+            "value": {
+              "call": {
+                "target": {
+                  "import": "malloc"
+                },
+                "arguments": [
+                  {
+                    "int": "24"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "condition": {
+              "binary": {
+                "op": "==",
+                "left": {
+                  "var": "pxVar1"
+                },
+                "right": {
+                  "cast": {
+                    "to": "undefined8 *",
+                    "value": {
+                      "int": "0"
+                    }
+                  }
+                }
+              }
+            },
+            "then": [
+              {
+                "call": {
+                  "target": {
+                    "import": "fprintf"
+                  },
+                  "arguments": [
+                    {
+                      "deref": {
+                        "cast": {
+                          "to": "void **",
+                          "value": {
+                            "function": "stderr"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "text": "out of memory for %s\n"
+                    },
+                    {
+                      "var": "param_2"
+                    }
+                  ]
+                }
+              },
+              {
+                "call": {
+                  "target": {
+                    "import": "exit"
+                  },
+                  "arguments": [
+                    {
+                      "int": "3"
+                    }
+                  ]
+                }
+              }
+            ],
+            "otherwise": []
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "deref": {
+                "cast": {
+                  "to": "undefined4 *",
+                  "value": {
+                    "binary": {
+                      "op": "+",
+                      "left": {
+                        "var": "pxVar1"
+                      },
+                      "right": {
+                        "int": "1"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "value": {
+              "var": "param_1"
+            }
+          }
+        },
+        {
+          "call": {
+            "target": {
+              "import": "strncpy"
+            },
+            "arguments": [
+              {
+                "cast": {
+                  "to": "char *",
+                  "value": {
+                    "binary": {
+                      "op": "+",
+                      "left": {
+                        "cast": {
+                          "to": "int64_t",
+                          "value": {
+                            "var": "pxVar1"
+                          }
+                        }
+                      },
+                      "right": {
+                        "int": "12"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "var": "param_2"
+              },
+              {
+                "int": "11"
+              }
+            ]
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "deref": {
+                "cast": {
+                  "to": "undefined1 *",
+                  "value": {
+                    "binary": {
+                      "op": "+",
+                      "left": {
+                        "cast": {
+                          "to": "int64_t",
+                          "value": {
+                            "var": "pxVar1"
+                          }
+                        }
+                      },
+                      "right": {
+                        "int": "23"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "value": {
+              "int": "0"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "deref": {
+                "var": "pxVar1"
+              }
+            },
+            "value": {
+              "global": "data_1004278"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "global": "data_1004278"
+            },
+            "value": {
+              "var": "pxVar1"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "global": "data_1004270"
+            },
+            "value": {
+              "binary": {
+                "op": "+",
+                "left": {
+                  "global": "data_1004270"
+                },
+                "right": {
+                  "int": "1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "return": null
+        }
+      ]
+    },
+    {
+      "name": "fn_1001d80",
+      "address": "0x1001d80",
+      "size": 60,
+      "instructions": 21,
+      "cyclomatic_complexity": 4,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "returns": "int32_t",
+      "parameters": [
+        {
+          "name": "param_1",
+          "type": "uint32_t"
+        }
+      ],
+      "locals": [
+        {
+          "name": "piVar1",
+          "type": "int64_t *"
+        },
+        {
+          "name": "iVar2",
+          "type": "int32_t"
+        }
+      ],
+      "globals": [
+        {
+          "name": "data_1004278",
+          "type": "int64_t *"
+        }
+      ],
+      "calls": [],
+      "uses": [],
+      "body": [
+        {
+          "if": {
+            "condition": {
+              "binary": {
+                "op": "!=",
+                "left": {
+                  "global": "data_1004278"
+                },
+                "right": {
+                  "cast": {
+                    "to": "int64_t *",
+                    "value": {
+                      "int": "0"
+                    }
+                  }
+                }
+              }
+            },
+            "then": [
+              {
+                "assign": {
+                  "target": {
+                    "var": "iVar2"
+                  },
+                  "value": {
+                    "int": "0"
+                  }
+                }
+              },
+              {
+                "assign": {
+                  "target": {
+                    "var": "piVar1"
+                  },
+                  "value": {
+                    "global": "data_1004278"
+                  }
+                }
+              },
+              {
+                "do_while": {
+                  "body": [
+                    {
+                      "if": {
+                        "condition": {
+                          "binary": {
+                            "op": "==",
+                            "left": {
+                              "deref": {
+                                "cast": {
+                                  "to": "uint32_t *",
+                                  "value": {
+                                    "binary": {
+                                      "op": "+",
+                                      "left": {
+                                        "var": "piVar1"
+                                      },
+                                      "right": {
+                                        "int": "1"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "right": {
+                              "var": "param_1"
+                            }
+                          }
+                        },
+                        "then": [
+                          {
+                            "return": {
+                              "var": "iVar2"
+                            }
+                          }
+                        ],
+                        "otherwise": []
+                      }
+                    },
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "iVar2"
+                        },
+                        "value": {
+                          "binary": {
+                            "op": "-",
+                            "left": {
+                              "var": "iVar2"
+                            },
+                            "right": {
+                              "binary": {
+                                "op": ">>",
+                                "left": {
+                                  "cast": {
+                                    "to": "int32_t",
+                                    "value": {
+                                      "unary": {
+                                        "op": "~",
+                                        "value": {
+                                          "deref": {
+                                            "cast": {
+                                              "to": "uint32_t *",
+                                              "value": {
+                                                "binary": {
+                                                  "op": "+",
+                                                  "left": {
+                                                    "var": "piVar1"
+                                                  },
+                                                  "right": {
+                                                    "int": "1"
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                },
+                                "right": {
+                                  "int": "31"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "piVar1"
+                        },
+                        "value": {
+                          "cast": {
+                            "to": "int64_t *",
+                            "value": {
+                              "deref": {
+                                "var": "piVar1"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "condition": {
+                    "binary": {
+                      "op": "!=",
+                      "left": {
+                        "var": "piVar1"
+                      },
+                      "right": {
+                        "cast": {
+                          "to": "int64_t *",
+                          "value": {
+                            "int": "0"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "otherwise": []
+          }
+        },
+        {
+          "return": {
+            "unary": {
+              "op": "-",
+              "value": {
+                "int": "1"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "fn_1001dc0",
+      "address": "0x1001dc0",
+      "size": 39,
+      "instructions": 14,
+      "cyclomatic_complexity": 2,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "returns": "int64_t",
+      "parameters": [
+        {
+          "name": "param_1",
+          "type": "int32_t"
+        }
+      ],
+      "calls": [],
+      "uses": [],
+      "strings": [
+        "unknown shape"
+      ],
+      "body": [
+        {
+          "if": {
+            "condition": {
+              "binary": {
+                "op": "<",
+                "left": {
+                  "binary": {
+                    "op": "-",
+                    "left": {
+                      "cast": {
+                        "to": "uint32_t",
+                        "value": {
+                          "var": "param_1"
+                        }
+                      }
+                    },
+                    "right": {
+                      "int": "1"
+                    }
+                  }
+                },
+                "right": {
+                  "int": "6"
+                }
+              }
+            },
+            "then": [
+              {
+                "return": {
+                  "binary": {
+                    "op": "+",
+                    "left": {
+                      "cast": {
+                        "to": "int64_t",
+                        "value": {
+                          "deref": {
+                            "cast": {
+                              "to": "int32_t *",
+                              "value": {
+                                "binary": {
+                                  "op": "+",
+                                  "left": {
+                                    "binary": {
+                                      "op": "*",
+                                      "left": {
+                                        "cast": {
+                                          "to": "uint64_t",
+                                          "value": {
+                                            "binary": {
+                                              "op": "-",
+                                              "left": {
+                                                "cast": {
+                                                  "to": "uint32_t",
+                                                  "value": {
+                                                    "var": "param_1"
+                                                  }
+                                                }
+                                              },
+                                              "right": {
+                                                "int": "1"
+                                              }
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "right": {
+                                        "int": "4"
+                                      }
+                                    }
+                                  },
+                                  "right": {
+                                    "int": "16779824"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "right": {
+                      "int": "16779824"
+                    }
+                  }
+                }
+              }
+            ],
+            "otherwise": []
+          }
+        },
+        {
+          "return": {
+            "text": "unknown shape"
+          }
+        }
+      ]
+    },
+    {
+      "name": "fn_1001df0",
+      "address": "0x1001df0",
+      "size": 163,
+      "instructions": 45,
+      "cyclomatic_complexity": 7,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "returns": "double",
+      "parameters": [
+        {
+          "name": "param_1",
+          "type": "int64_t"
+        },
+        {
+          "name": "param_2",
+          "type": "uint32_t"
+        }
+      ],
+      "locals": [
+        {
+          "name": "uVar1",
+          "type": "uint64_t"
+        },
+        {
+          "name": "uVar2",
+          "type": "uint64_t"
+        },
+        {
+          "name": "fVar3",
+          "type": "double"
+        },
+        {
+          "name": "fVar4",
+          "type": "double"
+        }
+      ],
+      "calls": [],
+      "uses": [],
+      "body": [
+        {
+          "assign": {
+            "target": {
+              "var": "fVar3"
+            },
+            "value": {
+              "real": "0.0"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "fVar4"
+            },
+            "value": {
+              "real": "0.0"
+            }
+          }
+        },
+        {
+          "if": {
+            "condition": {
+              "binary": {
+                "op": "<",
+                "left": {
+                  "int": "0"
+                },
+                "right": {
+                  "cast": {
+                    "to": "int32_t",
+                    "value": {
+                      "var": "param_2"
+                    }
+                  }
+                }
+              }
+            },
+            "then": [
+              {
+                "if": {
+                  "condition": {
+                    "binary": {
+                      "op": "<",
+                      "left": {
+                        "var": "param_2"
+                      },
+                      "right": {
+                        "int": "8"
+                      }
+                    }
+                  },
+                  "then": [
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "uVar1"
+                        },
+                        "value": {
+                          "int": "0"
+                        }
+                      }
+                    }
+                  ],
+                  "otherwise": [
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "uVar1"
+                        },
+                        "value": {
+                          "int": "0"
+                        }
+                      }
+                    },
+                    {
+                      "do_while": {
+                        "body": [
+                          {
+                            "assign": {
+                              "target": {
+                                "var": "fVar4"
+                              },
+                              "value": {
+                                "binary": {
+                                  "op": "+",
+                                  "left": {
+                                    "binary": {
+                                      "op": "+",
+                                      "left": {
+                                        "binary": {
+                                          "op": "+",
+                                          "left": {
+                                            "binary": {
+                                              "op": "+",
+                                              "left": {
+                                                "binary": {
+                                                  "op": "+",
+                                                  "left": {
+                                                    "binary": {
+                                                      "op": "+",
+                                                      "left": {
+                                                        "binary": {
+                                                          "op": "+",
+                                                          "left": {
+                                                            "binary": {
+                                                              "op": "+",
+                                                              "left": {
+                                                                "var": "fVar4"
+                                                              },
+                                                              "right": {
+                                                                "deref": {
+                                                                  "cast": {
+                                                                    "to": "double *",
+                                                                    "value": {
+                                                                      "binary": {
+                                                                        "op": "+",
+                                                                        "left": {
+                                                                          "var": "param_1"
+                                                                        },
+                                                                        "right": {
+                                                                          "binary": {
+                                                                            "op": "*",
+                                                                            "left": {
+                                                                              "var": "uVar1"
+                                                                            },
+                                                                            "right": {
+                                                                              "int": "8"
+                                                                            }
+                                                                          }
+                                                                        }
+                                                                      }
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          },
+                                                          "right": {
+                                                            "deref": {
+                                                              "cast": {
+                                                                "to": "double *",
+                                                                "value": {
+                                                                  "binary": {
+                                                                    "op": "+",
+                                                                    "left": {
+                                                                      "binary": {
+                                                                        "op": "+",
+                                                                        "left": {
+                                                                          "var": "param_1"
+                                                                        },
+                                                                        "right": {
+                                                                          "int": "8"
+                                                                        }
+                                                                      }
+                                                                    },
+                                                                    "right": {
+                                                                      "binary": {
+                                                                        "op": "*",
+                                                                        "left": {
+                                                                          "var": "uVar1"
+                                                                        },
+                                                                        "right": {
+                                                                          "int": "8"
+                                                                        }
+                                                                      }
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      },
+                                                      "right": {
+                                                        "deref": {
+                                                          "cast": {
+                                                            "to": "double *",
+                                                            "value": {
+                                                              "binary": {
+                                                                "op": "+",
+                                                                "left": {
+                                                                  "binary": {
+                                                                    "op": "+",
+                                                                    "left": {
+                                                                      "var": "param_1"
+                                                                    },
+                                                                    "right": {
+                                                                      "int": "16"
+                                                                    }
+                                                                  }
+                                                                },
+                                                                "right": {
+                                                                  "binary": {
+                                                                    "op": "*",
+                                                                    "left": {
+                                                                      "var": "uVar1"
+                                                                    },
+                                                                    "right": {
+                                                                      "int": "8"
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  },
+                                                  "right": {
+                                                    "deref": {
+                                                      "cast": {
+                                                        "to": "double *",
+                                                        "value": {
+                                                          "binary": {
+                                                            "op": "+",
+                                                            "left": {
+                                                              "binary": {
+                                                                "op": "+",
+                                                                "left": {
+                                                                  "var": "param_1"
+                                                                },
+                                                                "right": {
+                                                                  "int": "24"
+                                                                }
+                                                              }
+                                                            },
+                                                            "right": {
+                                                              "binary": {
+                                                                "op": "*",
+                                                                "left": {
+                                                                  "var": "uVar1"
+                                                                },
+                                                                "right": {
+                                                                  "int": "8"
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              },
+                                              "right": {
+                                                "deref": {
+                                                  "cast": {
+                                                    "to": "double *",
+                                                    "value": {
+                                                      "binary": {
+                                                        "op": "+",
+                                                        "left": {
+                                                          "binary": {
+                                                            "op": "+",
+                                                            "left": {
+                                                              "var": "param_1"
+                                                            },
+                                                            "right": {
+                                                              "int": "32"
+                                                            }
+                                                          }
+                                                        },
+                                                        "right": {
+                                                          "binary": {
+                                                            "op": "*",
+                                                            "left": {
+                                                              "var": "uVar1"
+                                                            },
+                                                            "right": {
+                                                              "int": "8"
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "right": {
+                                            "deref": {
+                                              "cast": {
+                                                "to": "double *",
+                                                "value": {
+                                                  "binary": {
+                                                    "op": "+",
+                                                    "left": {
+                                                      "binary": {
+                                                        "op": "+",
+                                                        "left": {
+                                                          "var": "param_1"
+                                                        },
+                                                        "right": {
+                                                          "int": "40"
+                                                        }
+                                                      }
+                                                    },
+                                                    "right": {
+                                                      "binary": {
+                                                        "op": "*",
+                                                        "left": {
+                                                          "var": "uVar1"
+                                                        },
+                                                        "right": {
+                                                          "int": "8"
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "right": {
+                                        "deref": {
+                                          "cast": {
+                                            "to": "double *",
+                                            "value": {
+                                              "binary": {
+                                                "op": "+",
+                                                "left": {
+                                                  "binary": {
+                                                    "op": "+",
+                                                    "left": {
+                                                      "var": "param_1"
+                                                    },
+                                                    "right": {
+                                                      "int": "48"
+                                                    }
+                                                  }
+                                                },
+                                                "right": {
+                                                  "binary": {
+                                                    "op": "*",
+                                                    "left": {
+                                                      "var": "uVar1"
+                                                    },
+                                                    "right": {
+                                                      "int": "8"
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "right": {
+                                    "deref": {
+                                      "cast": {
+                                        "to": "double *",
+                                        "value": {
+                                          "binary": {
+                                            "op": "+",
+                                            "left": {
+                                              "binary": {
+                                                "op": "+",
+                                                "left": {
+                                                  "var": "param_1"
+                                                },
+                                                "right": {
+                                                  "int": "56"
+                                                }
+                                              }
+                                            },
+                                            "right": {
+                                              "binary": {
+                                                "op": "*",
+                                                "left": {
+                                                  "var": "uVar1"
+                                                },
+                                                "right": {
+                                                  "int": "8"
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "assign": {
+                              "target": {
+                                "var": "uVar1"
+                              },
+                              "value": {
+                                "binary": {
+                                  "op": "+",
+                                  "left": {
+                                    "var": "uVar1"
+                                  },
+                                  "right": {
+                                    "int": "8"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        ],
+                        "condition": {
+                          "binary": {
+                            "op": "!=",
+                            "left": {
+                              "binary": {
+                                "op": "&",
+                                "left": {
+                                  "var": "param_2"
+                                },
+                                "right": {
+                                  "int": "2147483640"
+                                }
+                              }
+                            },
+                            "right": {
+                              "var": "uVar1"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "condition": {
+                          "binary": {
+                            "op": "==",
+                            "left": {
+                              "cast": {
+                                "to": "uint64_t",
+                                "value": {
+                                  "binary": {
+                                    "op": "&",
+                                    "left": {
+                                      "var": "param_2"
+                                    },
+                                    "right": {
+                                      "int": "7"
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "right": {
+                              "int": "0"
+                            }
+                          }
+                        },
+                        "then": [
+                          {
+                            "goto": "code_r0x01001e7e"
+                          }
+                        ],
+                        "otherwise": []
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "assign": {
+                  "target": {
+                    "var": "uVar2"
+                  },
+                  "value": {
+                    "int": "0"
+                  }
+                }
+              },
+              {
+                "do_while": {
+                  "body": [
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "fVar4"
+                        },
+                        "value": {
+                          "binary": {
+                            "op": "+",
+                            "left": {
+                              "var": "fVar4"
+                            },
+                            "right": {
+                              "deref": {
+                                "cast": {
+                                  "to": "double *",
+                                  "value": {
+                                    "binary": {
+                                      "op": "+",
+                                      "left": {
+                                        "binary": {
+                                          "op": "+",
+                                          "left": {
+                                            "var": "param_1"
+                                          },
+                                          "right": {
+                                            "binary": {
+                                              "op": "*",
+                                              "left": {
+                                                "var": "uVar1"
+                                              },
+                                              "right": {
+                                                "int": "8"
+                                              }
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "right": {
+                                        "binary": {
+                                          "op": "*",
+                                          "left": {
+                                            "var": "uVar2"
+                                          },
+                                          "right": {
+                                            "int": "8"
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "uVar2"
+                        },
+                        "value": {
+                          "binary": {
+                            "op": "+",
+                            "left": {
+                              "var": "uVar2"
+                            },
+                            "right": {
+                              "int": "1"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "condition": {
+                    "binary": {
+                      "op": "!=",
+                      "left": {
+                        "binary": {
+                          "op": "&",
+                          "left": {
+                            "var": "param_2"
+                          },
+                          "right": {
+                            "int": "7"
+                          }
+                        }
+                      },
+                      "right": {
+                        "var": "uVar2"
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "otherwise": []
+          }
+        },
+        {
+          "label": "code_r0x01001e7e"
+        },
+        {
+          "if": {
+            "condition": {
+              "binary": {
+                "op": "<",
+                "left": {
+                  "int": "0"
+                },
+                "right": {
+                  "cast": {
+                    "to": "int32_t",
+                    "value": {
+                      "var": "param_2"
+                    }
+                  }
+                }
+              }
+            },
+            "then": [
+              {
+                "assign": {
+                  "target": {
+                    "var": "fVar3"
+                  },
+                  "value": {
+                    "binary": {
+                      "op": "/",
+                      "left": {
+                        "var": "fVar4"
+                      },
+                      "right": {
+                        "cast": {
+                          "to": "double",
+                          "value": {
+                            "cast": {
+                              "to": "int32_t",
+                              "value": {
+                                "var": "param_2"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "otherwise": []
+          }
+        },
+        {
+          "return": {
+            "var": "fVar3"
+          }
+        }
+      ]
+    },
+    {
+      "name": "main",
+      "address": "0x1001ea0",
+      "size": 263,
+      "instructions": 70,
+      "cyclomatic_complexity": 3,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "returns": "int32_t",
+      "parameters": [
+        {
+          "name": "param_1",
+          "type": "uint32_t"
+        },
+        {
+          "name": "param_2",
+          "type": "undefined8 *"
+        }
+      ],
+      "locals": [
+        {
+          "name": "a0",
+          "type": "char *"
+        },
+        {
+          "name": "uVar1",
+          "type": "uint32_t"
+        },
+        {
+          "name": "xVar2",
+          "type": "undefined8"
+        },
+        {
+          "name": "uVar3",
+          "type": "uint64_t"
+        },
+        {
+          "name": "xStack_58",
+          "type": "undefined8"
+        },
+        {
+          "name": "fStack_50",
+          "type": "double"
+        },
+        {
+          "name": "xStack_48",
+          "type": "undefined8"
+        },
+        {
+          "name": "auStack_38",
+          "type": "uint32_t[4]"
+        }
+      ],
+      "globals": [
+        {
+          "name": "data_1004270",
+          "type": "int32_t"
+        }
+      ],
+      "calls": [
+        "fn_1001c70",
+        "fn_1001cf0",
+        "fn_1001d80",
+        "fn_1001dc0",
+        "fn_1001df0"
+      ],
+      "uses": [
+        "printf",
+        "qsort",
+        "strlen"
+      ],
+      "strings": [
+        "%s at %d, mean %f\n",
+        "crc %08x\n"
+      ],
+      "body": [
+        {
+          "assign": {
+            "target": {
+              "index": {
+                "base": {
+                  "var": "auStack_38"
+                },
+                "index": {
+                  "int": "1"
+                }
+              }
+            },
+            "value": {
+              "int": "9"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "index": {
+                "base": {
+                  "var": "auStack_38"
+                },
+                "index": {
+                  "int": "2"
+                }
+              }
+            },
+            "value": {
+              "int": "2"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "index": {
+                "base": {
+                  "var": "auStack_38"
+                },
+                "index": {
+                  "int": "3"
+                }
+              }
+            },
+            "value": {
+              "int": "5"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "fStack_50"
+            },
+            "value": {
+              "cast": {
+                "to": "double",
+                "value": {
+                  "cast": {
+                    "to": "int32_t",
+                    "value": {
+                      "var": "param_1"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "xStack_58"
+            },
+            "value": {
+              "int": "4609434218613702656"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "xStack_48"
+            },
+            "value": {
+              "int": "4616189618054758400"
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "index": {
+                "base": {
+                  "var": "auStack_38"
+                },
+                "index": {
+                  "int": "0"
+                }
+              }
+            },
+            "value": {
+              "var": "param_1"
+            }
+          }
+        },
+        {
+          "call": {
+            "target": {
+              "import": "qsort"
+            },
+            "arguments": [
+              {
+                "var": "auStack_38"
+              },
+              {
+                "int": "4"
+              },
+              {
+                "int": "4"
+              },
+              {
+                "function": "fn_1001fb0"
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "condition": {
+              "binary": {
+                "op": "<",
+                "left": {
+                  "int": "0"
+                },
+                "right": {
+                  "cast": {
+                    "to": "int32_t",
+                    "value": {
+                      "var": "param_1"
+                    }
+                  }
+                }
+              }
+            },
+            "then": [
+              {
+                "assign": {
+                  "target": {
+                    "var": "uVar3"
+                  },
+                  "value": {
+                    "int": "0"
+                  }
+                }
+              },
+              {
+                "do_while": {
+                  "body": [
+                    {
+                      "call": {
+                        "target": {
+                          "function": "fn_1001cf0"
+                        },
+                        "arguments": [
+                          {
+                            "binary": {
+                              "op": "&",
+                              "left": {
+                                "var": "uVar3"
+                              },
+                              "right": {
+                                "int": "4294967295"
+                              }
+                            }
+                          },
+                          {
+                            "index": {
+                              "base": {
+                                "var": "param_2"
+                              },
+                              "index": {
+                                "var": "uVar3"
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "assign": {
+                        "target": {
+                          "var": "uVar3"
+                        },
+                        "value": {
+                          "binary": {
+                            "op": "+",
+                            "left": {
+                              "var": "uVar3"
+                            },
+                            "right": {
+                              "int": "1"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "condition": {
+                    "binary": {
+                      "op": "!=",
+                      "left": {
+                        "var": "param_1"
+                      },
+                      "right": {
+                        "var": "uVar3"
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "otherwise": []
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "a0"
+            },
+            "value": {
+              "cast": {
+                "to": "char *",
+                "value": {
+                  "deref": {
+                    "var": "param_2"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "uVar3"
+            },
+            "value": {
+              "call": {
+                "target": {
+                  "import": "strlen"
+                },
+                "arguments": [
+                  {
+                    "var": "a0"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "uVar1"
+            },
+            "value": {
+              "call": {
+                "target": {
+                  "function": "fn_1001c70"
+                },
+                "arguments": [
+                  {
+                    "var": "a0"
+                  },
+                  {
+                    "binary": {
+                      "op": "&",
+                      "left": {
+                        "var": "uVar3"
+                      },
+                      "right": {
+                        "int": "4294967295"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "call": {
+            "target": {
+              "import": "printf"
+            },
+            "arguments": [
+              {
+                "text": "crc %08x\n"
+              },
+              {
+                "cast": {
+                  "to": "uint64_t",
+                  "value": {
+                    "var": "uVar1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "xVar2"
+            },
+            "value": {
+              "call": {
+                "target": {
+                  "function": "fn_1001dc0"
+                },
+                "arguments": [
+                  {
+                    "var": "param_1"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "assign": {
+            "target": {
+              "var": "uVar1"
+            },
+            "value": {
+              "call": {
+                "target": {
+                  "function": "fn_1001d80"
+                },
+                "arguments": [
+                  {
+                    "var": "param_1"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "call": {
+            "target": {
+              "function": "fn_1001df0"
+            },
+            "arguments": [
+              {
+                "address_of": {
+                  "var": "xStack_58"
+                }
+              },
+              {
+                "int": "3"
+              }
+            ]
+          }
+        },
+        {
+          "call": {
+            "target": {
+              "import": "printf"
+            },
+            "arguments": [
+              {
+                "text": "%s at %d, mean %f\n"
+              },
+              {
+                "var": "xVar2"
+              },
+              {
+                "cast": {
+                  "to": "uint64_t",
+                  "value": {
+                    "var": "uVar1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "return": {
+            "binary": {
+              "op": "+",
+              "left": {
+                "global": "data_1004270"
+              },
+              "right": {
+                "index": {
+                  "base": {
+                    "var": "auStack_38"
+                  },
+                  "index": {
+                    "int": "0"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "fn_1001fb0",
+      "address": "0x1001fb0",
+      "size": 10,
+      "instructions": 6,
+      "cyclomatic_complexity": 1,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "returns": "int32_t",
+      "parameters": [
+        {
+          "name": "param_1",
+          "type": "int32_t *"
+        },
+        {
+          "name": "param_2",
+          "type": "int32_t *"
+        }
+      ],
+      "calls": [],
+      "uses": [],
+      "body": [
+        {
+          "return": {
+            "binary": {
+              "op": "-",
+              "left": {
+                "deref": {
+                  "var": "param_1"
+                }
+              },
+              "right": {
+                "deref": {
+                  "var": "param_2"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "fn_1001fc0",
+      "address": "0x1001fc0",
+      "size": 102,
+      "instructions": 34,
+      "cyclomatic_complexity": 3,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "warnings": [
+        "2 blocks that can never run were left out"
+      ],
+      "returns": "void",
+      "parameters": [],
+      "calls": [],
+      "uses": [],
+      "body": [
+        {
+          "return": null
+        }
+      ]
+    },
+    {
+      "name": "fn_1002030",
+      "address": "0x1002030",
+      "size": 6,
+      "instructions": 4,
+      "cyclomatic_complexity": 1,
+      "found_by": "unwind_table",
+      "recovery": "complete",
+      "returns": "void",
+      "parameters": [],
+      "calls": [],
+      "uses": [],
+      "body": [
+        {
+          "return": null
+        }
+      ]
+    }
+  ]
+}

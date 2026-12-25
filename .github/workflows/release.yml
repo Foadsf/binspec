@@ -1,0 +1,151 @@
+name: release
+
+# One self-contained executable per system and processor, tested on each of them.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    name: linux-${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64,  target: x86_64-unknown-linux-musl,        platform: linux/amd64 }
+          - { name: aarch64, target: aarch64-unknown-linux-musl,       platform: linux/arm64 }
+          - { name: i686,    target: i686-unknown-linux-musl,          platform: linux/386 }
+          - { name: armv7,   target: armv7-unknown-linux-musleabihf,   platform: linux/arm/v7 }
+          - { name: riscv64, target: riscv64gc-unknown-linux-musl,     platform: linux/riscv64 }
+          - { name: ppc64le, target: powerpc64le-unknown-linux-musl,   platform: linux/ppc64le }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: '${{ matrix.target }}' }
+      - run: pip install --user --break-system-packages ziglang==0.15.1 cargo-zigbuild
+      - run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+      - run: |
+          mkdir dist && cp target/${{ matrix.target }}/release/binspec dist/binspec-linux-${{ matrix.name }}
+          file dist/* && ! readelf -d dist/* | grep NEEDED
+      - uses: docker/setup-qemu-action@v4
+      - name: Test on ${{ matrix.platform }}, with nothing else installed
+        run: docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/w:ro" -w /w alpine:3.21 sh scripts/smoke.sh dist/binspec-linux-${{ matrix.name }}
+      - uses: actions/upload-artifact@v7
+        with: { name: 'bin-linux-${{ matrix.name }}', path: dist/* }
+
+  windows:
+    name: windows-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64,  target: x86_64-pc-windows-msvc,  os: windows-2025 }
+          - { name: i686,    target: i686-pc-windows-msvc,    os: windows-2025 }
+          - { name: aarch64, target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: '${{ matrix.target }}' }
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - shell: bash
+        run: |
+          mkdir dist && cp target/${{ matrix.target }}/release/binspec.exe dist/binspec-windows-${{ matrix.name }}.exe
+          sh scripts/smoke.sh dist/binspec-windows-${{ matrix.name }}.exe
+      - uses: actions/upload-artifact@v7
+        with: { name: 'bin-windows-${{ matrix.name }}', path: dist/* }
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: 'aarch64-apple-darwin,x86_64-apple-darwin' }
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: |
+          mkdir dist
+          lipo -create -output dist/binspec-macos-universal target/{aarch64,x86_64}-apple-darwin/release/binspec
+          codesign --force --sign - dist/binspec-macos-universal
+          file dist/* && otool -L dist/*
+          sh scripts/smoke.sh dist/binspec-macos-universal
+      - uses: actions/upload-artifact@v7
+        with: { name: bin-macos-universal, path: dist/* }
+
+  macos-intel:
+    needs: macos
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bin-macos-universal, path: dist }
+      - run: chmod +x dist/* && sh scripts/smoke.sh dist/binspec-macos-universal
+
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.4'
+          usesh: true
+          prepare: pkg install -y rust
+          run: |
+            set -e
+            cargo build --release --locked
+            mkdir -p dist && cp target/release/binspec dist/binspec-freebsd-x86_64
+            ldd dist/binspec-freebsd-x86_64
+            sh scripts/smoke.sh dist/binspec-freebsd-x86_64
+            rm -rf target
+      - uses: actions/upload-artifact@v7
+        with: { name: bin-freebsd-x86_64, path: dist/* }
+
+  freebsd-15:
+    needs: freebsd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bin-freebsd-x86_64, path: dist }
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: '15.1'
+          usesh: true
+          run: chmod +x dist/* && sh scripts/smoke.sh dist/binspec-freebsd-x86_64
+
+  publish:
+    needs: [ci, linux, windows, macos, macos-intel, freebsd, freebsd-15]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: bin-*, path: dist, merge-multiple: true }
+      - run: cp THIRD-PARTY-LICENSES.txt dist/ && cd dist && sha256sum * | tee /tmp/SHA256SUMS && mv /tmp/SHA256SUMS .
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "binspec $GITHUB_REF_NAME" --notes-file docs/release-notes.md --verify-tag

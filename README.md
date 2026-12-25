@@ -1,0 +1,164 @@
+# binspec
+
+Point it at any binary and get a specification of what is inside: its architecture, its interfaces and the algorithm of every function, in SysML v2, PlantUML, Mermaid, JSON or C-like pseudocode.
+
+```console
+$ binspec firmware.elf -o firmware.sysml
+$ binspec app.exe --output-dir spec          # every format at once
+$ binspec libfoo.so --function decode -f mermaid
+```
+
+One executable file, no installation, no JVM, no network access, no AI. The analysed program is never run. The same input always gives the same output, byte for byte, on every platform.
+
+## Download
+
+Get the file for your computer from the [latest release](https://github.com/Foadsf/binspec/releases/latest). Any of them can analyse binaries of all systems and processors listed below.
+
+| File | Runs on |
+|---|---|
+| `binspec-windows-x86_64.exe`, `-aarch64.exe`, `-i686.exe` | Windows 10 or later; no runtime needed |
+| `binspec-macos-universal` | macOS 11 or later, Apple silicon and Intel |
+| `binspec-linux-x86_64`, `-aarch64`, `-i686`, `-armv7`, `-riscv64`, `-ppc64le` | any Linux distribution (fully static) |
+| `binspec-freebsd-x86_64` | FreeBSD 14.4 or later, 15 |
+
+On Linux, macOS and FreeBSD make it executable first: `chmod +x binspec-*`. The macOS file is not notarised; if you downloaded it with a browser, also run `xattr -d com.apple.quarantine binspec-macos-universal`. `SHA256SUMS` has the checksums.
+
+## What you get
+
+This function searches a linked list. The program was compiled with optimisation and stripped of its symbols:
+
+```c
+int find(int key)
+{
+    int position = 0;
+    for (node *n = head; n != NULL; n = n->next) {
+        if (n->key == key)
+            return position;
+        if (n->key < 0)
+            continue;
+        position++;
+    }
+    return -1;
+}
+```
+
+binspec recovers it from the machine code as this SysML v2 action, and as the PlantUML diagram next to it. (The compiler replaced the `continue` by arithmetic on the sign bit.)
+
+<table><tr><td>
+
+```sysml
+action def fn_1001d80 {
+    doc /* Address 0x1001d80, 60 bytes, 21 instructions, cyclomatic complexity 4, recovery complete. */
+    in param_1 : uint32_t;
+    out result : int32_t;
+    attribute piVar1 : 'int64_t *';
+    attribute iVar2 : int32_t;
+    first start then d1;
+    decide d1;
+    first d1 if data_1004278 != 0 then b2;
+    first d1 if not (data_1004278 != 0) then m7;
+    action b2 {
+        assign iVar2 := 0;
+        then assign piVar1 := data_1004278;
+    }
+    first b2 then m3;
+    merge m3;
+    first m3 then d3;
+    decide d3;
+    first d3 if load(piVar1 + 8, 4) == param_1 then b4;
+    first d3 if not (load(piVar1 + 8, 4) == param_1) then b5;
+    action b4 {
+        assign result := iVar2;
+    }
+    first b4 then done;
+    action b5 {
+        assign iVar2 := iVar2 - shiftRight(toSigned(bitNot(load(piVar1 + 8, 4)), 32), 31);
+        then assign piVar1 := toSigned(load(piVar1, 8), 64);
+    }
+    first b5 then d6;
+    decide d6;
+    first d6 if piVar1 != 0 then m3;
+    first d6 if not (piVar1 != 0) then m7;
+    merge m7;
+    first m7 then b7;
+    action b7 {
+        assign result := -1;
+    }
+    first b7 then done;
+}
+
+```
+
+</td><td>
+
+![Activity diagram of the same function](docs/find.png)
+
+</td></tr></table>
+
+The complete output also has:
+- **Structure**: format, processor, sections, libraries, imports and exports as parts, ports and connections.
+- **Behaviour**: each function is an `action def` with typed parameters. Code that only nests uses `if`, `while` and `loop`; code that jumps becomes a graph of `decide` and `merge` nodes. Pointer arithmetic is in bytes, memory accesses state their width, and unsigned wrap-around is written out.
+- **Data**: global variables with their initial values, read-only tables and text, structures and enumerations from DWARF.
+- **Call graph**, complexity per function, and a `recovery` mark: `complete`, `partial` or `failed`, always with the reason.
+
+[docs/example](docs/example) has the complete output for [tests/programs/sample.c](tests/programs/sample.c).
+
+## What it reads
+
+- **Files**: ELF, PE, Mach-O (also universal files, `--slice`), object files, static libraries (`--member`), raw machine code (`--arch`, `--base`, `--entry`). WebAssembly and XCOFF are described without function bodies. Anything else is profiled as data: entropy, regions, embedded files, text.
+- **Processors**: all 164 processor variants of Ghidra 12.2 that decompile machine code, among them x86, ARM, AArch64, MIPS, PowerPC, RISC-V, LoongArch, SPARC, AVR, MSP430, 68000, SuperH, Xtensa, Hexagon, 6502, Z80 and 8051; see `binspec --list-archs`. The tests cover x86, x86_64, ARM, AArch64, MIPS, MIPS64, PowerPC64, RISC-V and LoongArch; expect more rough edges elsewhere.
+- **Names**: symbol tables, C++, Rust and MSVC name mangling, DWARF, and PDB files passed with `--pdb`.
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `-f sysml\|plantuml\|mermaid\|json\|c` | output format; default `sysml` |
+| `-o FILE`, `--output-dir DIR` | write one format to a file, or all formats to a directory |
+| `--detail interface` | leave out the function bodies |
+| `--function NAME` | only this function, by name or address; Mermaid then shows its control flow |
+| `--max-functions N`, `--timeout SECONDS`, `-j JOBS` | limits; default 120 seconds per function, one process per processor core |
+
+`binspec --help` lists the rest. Exit code 0 means that a specification was written, 1 that it was not.
+
+## How far to trust it
+
+The test suite compiles one C program for 17 platforms, recovers the specification from each binary and checks the facts. For 16 of them it also *executes* the recovered model with a small interpreter ([tests/replay.py](tests/replay.py)) and compares the output with that of the original program: checksum, linked list, sorting through a callback and text lookup are identical. All SysML output is validated by [Open-MBEE's checker](https://github.com/Open-MBEE/sysml-toolkit) in strict mode.
+
+Still, compiling destroys information that no tool can bring back:
+
+- Names, comments, intent and original types are gone unless there is debug information. The specification says *how* the program works, not *why*.
+- Decompilation is a reconstruction. A `partial` function has a reason next to it; `complete` means that nothing suspicious was noticed, not that it was proven right. Check what matters against the program.
+- Packed, encrypted, self-modifying, virtualised (VMProtect and the like) or JIT-compiled code is not unpacked. High entropy and UPX are reported. .NET, Java and Python bytecode is not decompiled; use a decompiler for those.
+- Floating-point arguments of functions like `printf`, all variable arguments on Apple silicon, and vector instructions are often recovered incompletely.
+- C++ classes, virtual calls and exceptions appear as the pointer operations they compile to.
+- The time limit per function counts real time. On a much slower computer a huge function may hit it, and the output then differs and says so.
+- A whole large program is a large model: 800 functions make about 10 MB of SysML. Use `--function` and `--detail interface`. There is no XMI output.
+
+## Law and ethics
+
+Reverse engineering is allowed for some purposes in many countries, for example for interoperability (EU directive 2009/24/EC, article 6), and restricted by licences or law in others. Finding out what applies to you is up to you.
+
+For a clean-room implementation, the output is raw material for the *analysing* team, not a clean document: a function body recovered from machine code can be a derivative of the original. Let that team write its own functional specification, have it reviewed, and give only that to the people who write the new code. `--detail interface` is the better starting point.
+
+## How it works
+
+1. The [`object`](https://github.com/gimli-rs/object) crate reads the file. binspec resolves imports, relocations and unwind tables, and finds functions through symbols, calls, unwind information and pointers.
+2. The C++ decompiler of [Ghidra](https://github.com/NationalSecurityAgency/ghidra) turns machine code into structured code. It is linked in, unmodified and without Java, with all processor descriptions in one compressed pack ([specs](specs)). It runs in worker processes, so that a function that makes it crash or hang does not affect the others.
+3. [tree-sitter](https://tree-sitter.github.io) parses the result into a small language-neutral model ([src/ir.rs](src/ir.rs)), which is also the JSON output.
+4. The emitters ([src/emit](src/emit)) lower that model to each notation.
+
+## Build
+
+You need Rust 1.85 or later and a C++ compiler:
+
+```console
+$ cargo build --release
+$ cargo test --profile fast
+```
+
+`specs/specs.bin` can be rebuilt from Ghidra's sources: `cargo run --release -p specpack -- PATH_TO_GHIDRA specs/specs.bin`. The result is identical, and [a workflow](.github/workflows/specs.yml) checks that.
+
+## Licence
+
+MIT or Apache-2.0, at your choice. The executable contains third-party software, mainly the Ghidra decompiler (Apache-2.0); `binspec --licenses` prints all notices, which are also in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt). This project is not affiliated with the National Security Agency or the Ghidra project.

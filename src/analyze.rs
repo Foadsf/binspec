@@ -1,0 +1,931 @@
+//! Drives the decompiler over a whole program and assembles the specification.
+
+use crate::clift::{self, Lifted};
+use crate::debug::{self, DebugInfo};
+use crate::engine::{Job, Known, Output, Pool};
+use crate::image::{self, Loaded, Program};
+use crate::ir::*;
+use crate::specs::Specs;
+use crate::{blob, libc};
+use anyhow::{bail, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{IsTerminal, Write};
+use std::time::Duration;
+
+pub struct Options {
+    pub job: Job,
+    pub jobs: usize,
+    pub timeout: Duration,
+    pub max_functions: usize,
+    /// Names or addresses; empty means all functions.
+    pub only: Vec<String>,
+    /// Skip the function bodies.
+    pub interface_only: bool,
+    pub data_only: bool,
+    pub quiet: bool,
+}
+
+/// A model that describes nothing yet.
+pub fn empty_model() -> Model {
+    Model {
+        schema: SCHEMA,
+        generator: format!("binspec {}", env!("CARGO_PKG_VERSION")),
+        sha256: String::new(),
+        size: 0,
+        kind: "data".into(),
+        format: "data".into(),
+        os: "none".into(),
+        architecture: "none".into(),
+        bits: 0,
+        endianness: "unspecified",
+        processor_specification: None,
+        stripped: false,
+        entry_points: Vec::new(),
+        diagnostics: Vec::new(),
+        libraries: Vec::new(),
+        sections: Vec::new(),
+        imports: Vec::new(),
+        exports: Vec::new(),
+        types: Vec::new(),
+        globals: Vec::new(),
+        constants: Vec::new(),
+        strings: Vec::new(),
+        functions: Vec::new(),
+        members: Vec::new(),
+        data: None,
+    }
+}
+
+pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
+    let specs = Specs::open()?;
+    let loaded = if o.data_only { Loaded::Data } else { image::load(data, &specs, &o.job.options())? };
+    let mut m = Model { sha256: o.job.sha256.clone(), size: data.len() as u64, ..empty_model() };
+    match loaded {
+        Loaded::Data => {
+            m.data = Some(blob::profile(data));
+            if !o.data_only {
+                m.diagnostics.push("not a recognised program; use --arch (and --base) if this is raw machine code".into());
+            }
+        }
+        Loaded::Archive(members) => {
+            m.kind = "archive".into();
+            m.format = "ar archive".into();
+            m.members = members.into_iter().map(|(name, size)| Member { name, size: size as u64 }).collect();
+            m.diagnostics.push("use --member NAME to analyse one member of this archive".into());
+        }
+        Loaded::Program(p) => program(*p, data, o, &specs, &mut m)?,
+    }
+    Ok(m)
+}
+
+struct Found {
+    out: Output,
+    lifted: Option<Lifted>,
+}
+
+/// Results of decompiling, keyed by function address.
+struct Discovery {
+    done: BTreeMap<u64, Found>,
+    /// Forwarding stubs and what they lead to.
+    thunks: BTreeMap<u64, u64>,
+    noreturn: BTreeSet<u64>,
+    known: BTreeSet<u64>,
+}
+
+fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Model) -> Result<()> {
+    let info = debug::read(data, &mut p, &o.job.options(), o.job.pdb.as_deref())?;
+    m.kind = p.kind.into();
+    m.format = p.format.clone();
+    m.os = p.os.clone();
+    m.architecture = p.arch.clone();
+    m.bits = p.bits;
+    m.endianness = if p.big { "big" } else { "little" };
+    m.stripped = p.stripped;
+    m.entry_points = p.entries.clone();
+    m.libraries = p.libraries.clone();
+    m.diagnostics.append(&mut p.notes);
+    m.types = info.types.clone();
+    m.sections = p
+        .sections
+        .iter()
+        .map(|s| Section {
+            name: s.name.clone(),
+            address: s.addr,
+            size: s.size,
+            kind: s.kind,
+            writable: s.write,
+            executable: s.exec,
+            entropy: s.entropy,
+        })
+        .collect();
+    for s in m.sections.iter().filter(|s| s.executable && s.size >= 4096 && s.entropy > 7.2) {
+        m.diagnostics.push(format!("section '{}' looks compressed or encrypted; the program may be packed", s.name));
+    }
+    if p.sections.iter().any(|s| s.name.starts_with("UPX")) || data.windows(4).take(4096).any(|w| w == b"UPX!") {
+        m.diagnostics.push("packed with UPX; unpack it (upx -d) before relying on this specification".into());
+    }
+
+    let mut d = Discovery { done: BTreeMap::new(), thunks: BTreeMap::new(), noreturn: BTreeSet::new(), known: BTreeSet::new() };
+    if let Some(l) = &p.language {
+        m.processor_specification = Some(format!("{l}:{}", p.compiler));
+        if !p.seeds.is_empty() {
+            discover(&p, &info, o, &mut d, m)?;
+        }
+    } else {
+        m.diagnostics.push(format!("no processor specification for {}: functions are not analysed", p.arch));
+    }
+    let _ = specs;
+    assemble(&p, &info, o, d, m);
+    Ok(())
+}
+
+/// Addresses at which linkers put import stubs.
+fn stub_candidates(p: &Program) -> Vec<u64> {
+    let mut v = Vec::new();
+    for s in &p.sections {
+        let step = match (s.name.as_str(), p.arch.as_str()) {
+            (".plt.got", _) => 8,
+            (".plt" | ".plt.sec" | ".iplt" | ".MIPS.stubs", "arm") => 4,
+            (".plt" | ".plt.sec" | ".iplt" | ".MIPS.stubs", _) => 16,
+            ("__stubs", "x86_64" | "x86") => 6,
+            ("__stubs" | "__auth_stubs", _) => 4,
+            _ => continue,
+        };
+        v.extend((0..s.size / step).map(|i| s.addr + i * step));
+    }
+    v
+}
+
+fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &mut Model) -> Result<()> {
+    let externals: BTreeMap<u64, usize> = p.imports.iter().enumerate().map(|(i, x)| (x.addr, i)).collect();
+    let mut pool = match Pool::new(o.job.clone(), o.jobs, o.timeout) {
+        Ok(p) => p,
+        Err(e) => bail!("{e:#}"),
+    };
+    let show = !o.quiet && std::io::stderr().is_terminal();
+    let report = |n: usize, of: usize| {
+        if show && (n % 16 == 0 || n == of) {
+            eprint!("\r{n}/{of} functions ");
+            let _ = std::io::stderr().flush();
+        }
+    };
+
+    // Import stubs first: callers need to know which of them never return.
+    let mut candidates = stub_candidates(p);
+    candidates.extend(&p.stubs);
+    d.thunks.extend(&p.aliases);
+    d.known.extend(p.aliases.keys());
+    pool.tell(candidates.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
+    for out in pool.run(&candidates, true, &|_| ()) {
+        if out.thunk && out.calls.len() == 1 && externals.contains_key(&out.calls[0].0) {
+            d.thunks.insert(out.addr, out.calls[0].0);
+            if out.noreturn {
+                d.noreturn.insert(out.addr);
+            }
+        }
+    }
+    pool.tell(d.thunks.iter().map(|(&a, t)| Known { addr: a, noreturn: d.noreturn.contains(&a), thumb: None, like: externals.get(t).copied(), declare: None }));
+
+    let wanted: Option<BTreeSet<u64>> = (!o.only.is_empty()).then(|| {
+        let by_name = |n: &str| p.seeds.iter().filter(|s| s.1.name.as_deref() == Some(n)).map(|s| *s.0).collect::<Vec<_>>();
+        o.only
+            .iter()
+            .flat_map(|w| match by_name(w) {
+                v if !v.is_empty() => v,
+                _ => crate::parse_number(w.trim_start_matches("fn_")).ok().or(u64::from_str_radix(w.trim_start_matches("fn_"), 16).ok()).into_iter().collect(),
+            })
+            .collect()
+    });
+    if let Some(w) = &wanted {
+        if w.is_empty() {
+            bail!("no function matches {}", o.only.join(", "));
+        }
+    }
+
+    let mut pending: BTreeSet<u64> = match &wanted {
+        Some(w) => w.iter().copied().filter(|a| p.is_code(*a)).collect(),
+        None => p.seeds.keys().copied().filter(|a| !d.thunks.contains_key(a)).collect(),
+    };
+    d.known.extend(p.seeds.keys());
+    d.known.extend(&pending);
+    pool.tell(d.known.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
+    let mut limited = false;
+    let mut weak_done = false;
+    // The number of rounds is bounded by the call depth of undiscovered code; the cap only
+    // guards against pathological input.
+    for _ in 0..64 {
+        if d.done.len() + pending.len() > o.max_functions {
+            let keep = o.max_functions.saturating_sub(d.done.len());
+            pending = pending.into_iter().filter(|a| !d.done.contains_key(a)).take(keep).collect();
+            limited = true;
+        }
+        let batch: Vec<u64> = pending.iter().copied().collect();
+        let of = batch.len();
+        let outs = pool.run(&batch, false, &|n| report(n, of));
+        pending.clear();
+
+        let mut fresh: BTreeMap<u64, Option<bool>> = BTreeMap::new();
+        let mut now_noreturn = BTreeSet::new();
+        for out in outs {
+            if out.thunk && out.calls.len() == 1 && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none())) {
+                d.thunks.insert(out.addr, out.calls[0].0);
+            }
+            for &(t, thumb) in &out.calls {
+                let t = p.aliases.get(&t).copied().unwrap_or(t);
+                if !d.known.contains(&t) && p.is_code(t) {
+                    fresh.entry(t).or_insert(thumb);
+                }
+            }
+            if out.noreturn && out.error.is_none() && d.noreturn.insert(out.addr) {
+                now_noreturn.insert(out.addr);
+                now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
+            }
+            let lifted = clift::lift(&out.code).ok();
+            d.done.insert(out.addr, Found { out, lifted });
+        }
+        // `main` is only passed as a pointer to the C runtime's start routine.
+        for &e in &p.entries {
+            for a in code_pointers(d.done.get(&e), p) {
+                if !d.known.contains(&a) {
+                    fresh.entry(a).or_insert(None);
+                }
+            }
+        }
+        if fresh.is_empty() && now_noreturn.is_empty() && !weak_done {
+            // Pointers into code that no known function covers: callbacks and method tables.
+            weak_done = true;
+            // Start and largest end so far, as functions can enclose others.
+            let mut covered: Vec<(u64, u64)> = Vec::new();
+            for f in d.done.values() {
+                let size = p.seeds.get(&f.out.addr).and_then(|s| s.size).unwrap_or(0);
+                let end = f.out.end.max(f.out.addr.saturating_add(size)).max(covered.last().map_or(0, |c| c.1));
+                covered.push((f.out.addr, end));
+            }
+            let inside = |a: u64| {
+                let i = covered.partition_point(|c| c.0 <= a);
+                i > 0 && a < covered[i - 1].1
+            };
+            let mut weak: BTreeSet<u64> = p.pointers.iter().copied().filter(|a| p.is_code(*a)).collect();
+            for f in d.done.values() {
+                weak.extend(code_pointers(Some(f), p));
+            }
+            for a in weak {
+                if !d.known.contains(&a) && !inside(a) {
+                    fresh.insert(a, None);
+                }
+            }
+        }
+        pool.tell(fresh.iter().map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(p.thumb.get(&a).copied()), like: None, declare: None }));
+        pool.tell(now_noreturn.iter().map(|&a| Known { addr: a, noreturn: true, thumb: None, like: None, declare: None }));
+        d.known.extend(fresh.keys());
+        // Functions that were read with outdated knowledge are read again.
+        for f in d.done.values() {
+            let again = f.out.calls.iter().any(|c| now_noreturn.contains(&c.0)) || f.out.jumps.iter().any(|j| fresh.contains_key(j));
+            if again {
+                pending.insert(f.out.addr);
+            }
+        }
+        if wanted.is_none() && !limited {
+            pending.extend(fresh.keys());
+        }
+        if pending.is_empty() {
+            if weak_done || limited || wanted.is_some() {
+                break;
+            }
+            weak_done = false;
+        }
+    }
+    repair_signatures(&mut pool, info, p, d);
+    if show {
+        eprint!("\r                              \r");
+    }
+    if limited {
+        m.diagnostics.push(format!("stopped after {} functions (--max-functions)", o.max_functions));
+    }
+    if wanted.is_some() {
+        m.diagnostics.push("only the functions selected with --function were analysed".into());
+    }
+
+    // Drop functions that were only called from code that turned out to be unreachable.
+    let mut live: BTreeSet<u64> = BTreeSet::new();
+    let mut work: Vec<u64> = match &wanted {
+        Some(w) => w.iter().copied().collect(),
+        None => p.seeds.keys().copied().chain(p.pointers.iter().copied()).collect(),
+    };
+    while let Some(a) = work.pop() {
+        if !live.insert(a) {
+            continue;
+        }
+        if let Some(f) = d.done.get(&a) {
+            work.extend(f.out.calls.iter().map(|c| c.0));
+            work.extend(code_pointers(Some(f), p));
+        }
+        if let Some(&t) = d.thunks.get(&a) {
+            work.push(t);
+        }
+    }
+    d.done.retain(|a, _| live.contains(a));
+    Ok(())
+}
+
+/// The decompiler reads one function at a time. What it could not know then follows from the
+/// other side of the call: a result that callers use is returned, and a call passes the parameters
+/// the callee reads.
+fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Discovery) {
+    // Arguments in registers are recognised well at the call. Those on the stack are not when the
+    // compiler reuses a slot that still holds the right value.
+    let on_stack = p.arch == "x86";
+    for _ in 0..2 {
+        let mut sites: BTreeMap<u64, Vec<(u64, u64, usize)>> = BTreeMap::new();
+        let mut used: BTreeSet<u64> = BTreeSet::new();
+        for (&caller, f) in &d.done {
+            let Some(l) = &f.lifted else { continue };
+            let resolve = |c: &Call| {
+                let Target::Function(n) = &c.target else { return None };
+                let at = function_address(n)?;
+                Some((at, d.thunks.get(&at).copied().unwrap_or(at)))
+            };
+            walk(
+                &mut l.body.clone(),
+                &mut |e| {
+                    if let Expr::Call(c) = e {
+                        used.extend(resolve(c).map(|r| r.1));
+                    }
+                },
+                &mut |c| {
+                    if let Some((at, callee)) = resolve(c) {
+                        sites.entry(callee).or_default().push((caller, at, c.arguments.len()));
+                    }
+                },
+            );
+        }
+        let mut declare = Vec::new();
+        let mut again: BTreeSet<u64> = BTreeSet::new();
+        for (callee, calls) in &sites {
+            let Some(f) = d.done.get(callee).filter(|_| !info.functions.contains_key(callee)) else { continue };
+            let (Some(l), Some(header)) = (&f.lifted, header(&f.out.code, *callee)) else { continue };
+            let returns = l.returns == "void" && used.contains(callee) && !f.out.noreturn;
+            let short: Vec<u64> = calls.iter().filter(|c| on_stack && c.2 < l.parameters.len()).map(|c| c.0).collect();
+            if !returns && short.is_empty() {
+                continue;
+            }
+            let header = if returns {
+                again.insert(*callee);
+                again.extend(calls.iter().map(|c| c.0));
+                match header.strip_prefix("void ") {
+                    Some(rest) => format!("xunknown{} {rest}", (p.bits / 8).max(1)),
+                    None => continue,
+                }
+            } else {
+                header
+            };
+            again.extend(short);
+            let most = calls.iter().map(|c| c.2).max().unwrap_or(0);
+            if l.parameters.is_empty() && most > 0 {
+                continue;
+            }
+            let header = wide_parameters(&header, most > l.parameters.len());
+            let own = format!("fn_{callee:x}(");
+            for at in calls.iter().map(|c| c.1).chain([*callee]).collect::<BTreeSet<u64>>() {
+                let text = format!("extern {};", header.replacen(&own, &format!("fn_{at:x}("), 1));
+                declare.push(Known { addr: at, noreturn: false, thumb: None, like: None, declare: Some(text) });
+            }
+        }
+        if again.is_empty() {
+            return;
+        }
+        pool.tell(declare.into_iter());
+        let again: Vec<u64> = again.into_iter().collect();
+        for out in pool.run(&again, false, &|_| ()) {
+            if out.error.is_none() {
+                let lifted = clift::lift(&out.code).ok();
+                d.done.insert(out.addr, Found { out, lifted });
+            }
+        }
+    }
+}
+
+/// How much of a parameter a function looks at says little about what is passed, so small types
+/// become whole words. Some callers may pass more than the callee was found to read.
+fn wide_parameters(header: &str, more: bool) -> String {
+    let Some((name, list)) = header.split_once('(') else { return header.to_string() };
+    let small = ["char", "bool", "int1", "int2", "uint1", "uint2", "xunknown1", "xunknown2", "wchar2"];
+    let mut list: Vec<String> = list
+        .trim_end_matches(')')
+        .split(',')
+        .map(|p| match p.trim().split_once(' ') {
+            Some((ty, v)) if small.contains(&ty) && !v.contains('*') => format!("xunknown4 {v}"),
+            _ => p.trim().to_string(),
+        })
+        .collect();
+    if more {
+        list.push("...".into());
+    }
+    format!("{name}({})", list.join(","))
+}
+
+/// The first line of the decompiled function: `int4 fn_1000(xunknown8 param_1)`.
+fn header(code: &str, addr: u64) -> Option<String> {
+    let at = code.find(&format!("fn_{addr:x}("))?;
+    let start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = at + code[at..].find("\n{")?;
+    Some(code[start..end].split_whitespace().collect::<Vec<_>>().join(" ")).filter(|h| !h.contains("/*"))
+}
+
+/// Constants in a function that are addresses of code.
+fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<u64> {
+    let mut v = Vec::new();
+    if let Some(l) = f.and_then(|f| f.lifted.as_ref()) {
+        if p.format == "raw" {
+            return v; // small addresses are indistinguishable from numbers
+        }
+        let mask = if p.arch == "arm" { !1 } else { !0 };
+        let align = if matches!(p.arch.as_str(), "aarch64" | "mips" | "powerpc" | "powerpc64" | "sparc" | "loongarch64") { 3 } else { 0 };
+        let mut check = |a: u64| {
+            if a >= 0x1000 && a & align == 0 && p.is_code(a & mask) {
+                v.push(a & mask);
+            }
+        };
+        let mut body = l.body.clone();
+        walk(
+            &mut body,
+            &mut |e| match e {
+                Expr::Int(n) => check(n.parse().unwrap_or(0)),
+                Expr::Var(n) => check(ram_address(n).or(function_address(n)).unwrap_or(0)),
+                _ => {}
+            },
+            &mut |_| {},
+        );
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn function_address(name: &str) -> Option<u64> {
+    let name = name.trim_start_matches('_');
+    let h = name.strip_prefix("fn_").or(name.strip_prefix("func_0x"))?;
+    u64::from_str_radix(h, 16).ok()
+}
+
+/// The decompiler names a global after its type and address: `uRam00404028`.
+fn ram_address(name: &str) -> Option<u64> {
+    let i = name.find("Ram")?;
+    let (prefix, digits) = (&name[..i], &name[i + 3..]);
+    let ok = prefix.len() <= 8 && prefix.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && digits.len() >= 4;
+    if ok { u64::from_str_radix(digits, 16).ok() } else { None }
+}
+
+struct Resolver<'a> {
+    p: &'a Program,
+    functions: &'a BTreeMap<u64, String>,
+    imports: BTreeMap<u64, String>,
+    thunks: &'a BTreeMap<u64, u64>,
+    slots: BTreeMap<u64, &'a str>,
+}
+
+enum Callee {
+    Function(String),
+    Import(String),
+}
+
+impl Resolver<'_> {
+    fn callee(&self, mut a: u64) -> Callee {
+        for _ in 0..16 {
+            match self.thunks.get(&a) {
+                Some(&t) if t != a => a = t,
+                _ => break,
+            }
+        }
+        if let Some(n) = self.imports.get(&a) {
+            return Callee::Import(n.clone());
+        }
+        Callee::Function(self.functions.get(&a).cloned().unwrap_or_else(|| format!("fn_{a:x}")))
+    }
+
+    fn text(&self, a: u64, min: usize) -> Option<String> {
+        self.p.segment_at(a)?;
+        if self.p.is_writable(a) || self.p.is_code(a) {
+            return None;
+        }
+        // Must begin at the start of a string, not in the middle of one.
+        let before = a.checked_sub(1).and_then(|b| self.p.bytes(b, 1)).map_or(0, |b| b[0]);
+        if (0x20..0x7f).contains(&before) {
+            return None;
+        }
+        self.p.string_at(a, min)
+    }
+
+    fn global(&self, a: u64) -> Expr {
+        if let Some((s, (n, size))) = self.p.objects.range(..=a).next_back() {
+            if *s == a {
+                return Expr::Global(n.clone());
+            }
+            if a - s < *size {
+                return Expr::Global(format!("{n}+{:#x}", a - s));
+            }
+        }
+        Expr::Global(format!("data_{a:x}"))
+    }
+
+    fn fix(&self, e: &mut Expr, vars: &BTreeSet<&str>) {
+        let new = match e {
+            Expr::Var(n) if vars.contains(n.as_str()) => return,
+            Expr::Var(n) => {
+                if let Some(a) = function_address(n) {
+                    match self.callee(a) {
+                        Callee::Function(f) => Expr::Function(f),
+                        Callee::Import(f) => Expr::Function(f),
+                    }
+                } else if let Some(a) = n.strip_prefix("slot_").and_then(|h| u64::from_str_radix(h, 16).ok()) {
+                    let i = self.p.imports.iter().find(|i| i.slots.contains(&a));
+                    Expr::Function(i.map_or(n.clone(), |i| i.name.clone()))
+                } else if let Some(a) = ram_address(n) {
+                    // The loader's pointer to an import holds the address of the import.
+                    match self.slots.get(&a) {
+                        Some(i) => Expr::Function(i.to_string()),
+                        None => self.global(a),
+                    }
+                } else {
+                    Expr::Global(n.clone())
+                }
+            }
+            Expr::AddressOf(v) => match &**v {
+                Expr::Var(n) => match ram_address(n).and_then(|a| self.text(a, 1)) {
+                    Some(t) => Expr::Text(t),
+                    None => return,
+                },
+                _ => return,
+            },
+            Expr::Int(n) if self.p.format != "raw" => {
+                let mut a: u64 = n.parse().unwrap_or(0);
+                if a < 0x1000 {
+                    return;
+                }
+                if self.p.arch == "arm" && a & 1 == 1 && self.functions.contains_key(&(a - 1)) {
+                    a -= 1; // the low bit selects the Thumb instruction set
+                }
+                if let Some(t) = self.text(a, 4) {
+                    Expr::Text(t)
+                } else if self.functions.contains_key(&a) || self.imports.contains_key(&a) {
+                    match self.callee(a) {
+                        Callee::Function(f) | Callee::Import(f) => Expr::Function(f),
+                    }
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        *e = new;
+    }
+}
+
+fn demangle(name: &str) -> Option<String> {
+    let bare = name.split('@').next().unwrap_or(name);
+    let clean = |s: String| (s != name).then_some(s);
+    if let Ok(d) = rustc_demangle::try_demangle(bare) {
+        return clean(format!("{d:#}"));
+    }
+    if bare.starts_with('?') {
+        return msvc_demangler::demangle(name, msvc_demangler::DemangleFlags::llvm()).ok().and_then(clean);
+    }
+    let itanium = bare.strip_prefix('_').filter(|b| b.starts_with("_Z")).unwrap_or(bare);
+    if itanium.starts_with("_Z") || itanium.starts_with("Z") && name.starts_with("_Z") {
+        return cpp_demangle::Symbol::new(itanium).ok().and_then(|s| s.demangle().ok()).and_then(clean);
+    }
+    None
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Text in read-only data, apart from what the functions already quote.
+fn strings(p: &Program, quoted: &BTreeSet<&str>) -> Vec<StringRef> {
+    let mut out = Vec::new();
+    for s in p.sections.iter().filter(|s| s.size > 0 && p.is_table(s.addr)) {
+        let Some(b) = p.bytes(s.addr, s.size as usize) else { continue };
+        let mut start = 0;
+        for end in (0..b.len()).filter(|&i| b[i] == 0) {
+            // The text starts after the last byte that cannot be part of it.
+            let from = (start..end).rev().find(|&i| b[i] < 0x20 && !b"\\t\\n\\r".contains(&b[i])).map_or(start, |i| i + 1);
+            if let Some(value) = p.string_at(s.addr + from as u64, 4).filter(|t| !quoted.contains(t.as_str())) {
+                out.push(StringRef { address: s.addr + from as u64, value });
+            }
+            start = end + 1;
+        }
+    }
+    out
+}
+
+/// Read-only data at the given addresses, for the tables an algorithm depends on.
+fn constants(p: &Program, at: &BTreeSet<u64>) -> Vec<Constant> {
+    const SHOWN: u64 = 4096;
+    let mut out = Vec::new();
+    for &a in at {
+        let Some(s) = p.sections.iter().find(|s| s.mapped && a >= s.addr && a - s.addr < s.size) else { continue };
+        let next = at.range(a + 1..).next().copied().unwrap_or(u64::MAX);
+        let size = next.min(s.addr + s.size) - a;
+        let Some(b) = p.bytes(a, size.min(SHOWN) as usize) else { continue };
+        out.push(Constant { address: a, size, bytes: hex(b) });
+    }
+    out
+}
+
+/// C runtime routines that are handed `main`, and the position of that argument.
+const START: &[(&str, usize)] = &[("__libc_start_main", 0), ("__uClibc_main", 0), ("__libc_start1", 4), ("__libc_start1_gcrt", 4), ("__libc_init", 2)];
+
+/// Does this program's code compute the targets of indirect calls, as a jump table does?
+/// Otherwise an "unrecovered jump table" is simply a tail call through a pointer.
+fn computed_calls(body: &[Stmt]) -> bool {
+    let mut found = false;
+    walk(&mut body.to_vec(), &mut |_| {}, &mut |c| {
+        if let Target::Pointer(t) = &mut c.target {
+            let mut look = |e: &mut Expr| match e {
+                Expr::Binary { op: "*" | "<<", .. } | Expr::Raw(_) => found = true,
+                Expr::Index { index, .. } if !matches!(**index, Expr::Int(_)) => found = true,
+                _ => {}
+            };
+            walk_expr(t, &mut look, &mut |_| {});
+        }
+    });
+    found
+}
+
+/// One line instead of hundreds for blocks that constant conditions make unreachable.
+fn tidy(warnings: &mut Vec<String>) {
+    let n = warnings.iter().filter(|w| w.contains("Removing unreachable block")).count();
+    warnings.retain(|w| !w.contains("Removing unreachable block"));
+    for w in warnings.iter_mut() {
+        *w = w.trim_start_matches("WARNING: ").to_string();
+    }
+    if n > 0 {
+        warnings.push(format!("{n} blocks that can never run were left out"));
+    }
+}
+
+/// Remarks about the decompiler's own naming and about facts the model states elsewhere.
+const NOISE: &[&str] = &["Globals starting with '_'", "Subroutine does not return", "Switch is manually overridden"];
+
+const PARTIAL: &[&str] = &["Bad instruction", "jumptable", "Unimplemented", "Truncating", "too many", "Unable to", "Heritage"];
+
+fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model) {
+    // `main` as handed to the C runtime.
+    let mut main = None;
+    let ext: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
+    for e in &p.entries {
+        let Some(l) = d.done.get(e).and_then(|f| f.lifted.as_ref()) else { continue };
+        let mut body = l.body.clone();
+        walk(&mut body, &mut |_| {}, &mut |c| {
+            let Target::Function(n) = &c.target else { return };
+            let a = function_address(n).map(|a| d.thunks.get(&a).copied().unwrap_or(a));
+            let start = a.and_then(|a| ext.get(&a)).copied().unwrap_or("");
+            let Some(&(_, position)) = START.iter().find(|s| s.0 == start) else { return };
+            // 64-bit PowerPC passes a structure that holds the pointer.
+            let (position, inside) = if p.arch == "powerpc64" { (5, true) } else { (position, false) };
+            {
+                main = match c.arguments.get(position) {
+                    Some(Expr::Int(v)) => v.parse().ok(),
+                    Some(Expr::Var(v)) => function_address(v).or(ram_address(v)),
+                    Some(Expr::AddressOf(v)) => match &**v {
+                        Expr::Var(v) => ram_address(v),
+                        _ => None,
+                    },
+                    Some(Expr::Cast { value, .. }) => match &**value {
+                        Expr::Int(v) => v.parse().ok(),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                .and_then(|a: u64| if inside { p.read(a + 8, 8) } else { Some(a) })
+                .map(|a: u64| if p.arch == "arm" { a & !1 } else { a });
+            }
+        });
+    }
+
+    // Stubs are described by what they lead to, unless the program names them itself.
+    let forwards: BTreeSet<u64> = d.thunks.keys().copied().collect();
+    let addrs: BTreeSet<u64> = d.done.keys().copied().filter(|a| !forwards.contains(a)).collect();
+    let import_names: BTreeSet<&str> = p.imports.iter().map(|i| i.name.as_str()).collect();
+    let named = p.seeds.keys().copied().chain(addrs.iter().copied()).collect::<BTreeSet<u64>>();
+    let functions = image::unique_names(named.into_iter().filter(|a| !forwards.contains(a)).map(|a| {
+        let own = p.seeds.get(&a).and_then(|s| s.name.clone());
+        let n = match own {
+            // A static wrapper may share its name with an import.
+            Some(n) if import_names.contains(n.as_str()) => format!("{n}_{a:x}"),
+            Some(n) => n,
+            None if Some(a) == main => "main".into(),
+            None if p.entries.contains(&a) => if p.entries.len() == 1 { "entry".into() } else { format!("entry_{a:x}") },
+            None => format!("fn_{a:x}"),
+        };
+        (a, n)
+    }));
+    let r = Resolver {
+        p,
+        functions: &functions,
+        imports: p.imports.iter().map(|i| (i.addr, i.name.clone())).collect(),
+        thunks: &d.thunks,
+        slots: p.imports.iter().flat_map(|i| i.slots.iter().map(|s| (*s, i.name.as_str()))).collect(),
+    };
+
+    let exported: BTreeSet<u64> = p.exports.iter().map(|e| if p.arch == "arm" { e.addr & !1 } else { e.addr }).collect();
+    let mut arity: BTreeMap<String, usize> = BTreeMap::new();
+    let mut globals: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut tables: BTreeSet<u64> = BTreeSet::new();
+    let mut addresses: BTreeMap<String, u64> = BTreeMap::new();
+    for a in addrs {
+        let f = d.done.remove(&a).unwrap();
+        let mut out = f.out;
+        let mut body = Vec::new();
+        let (mut returns, mut parameters, mut locals, mut raw) = ("unknown".to_string(), Vec::new(), Vec::new(), 0);
+        if let Some(l) = f.lifted {
+            (returns, parameters, locals, raw, body) = (l.returns, l.parameters, l.locals, l.raw, l.body);
+        } else if out.error.is_none() {
+            out.error = Some("the decompiler output could not be read".into());
+        }
+        let vars: BTreeSet<&str> = parameters.iter().chain(&locals).map(|v: &Variable| v.name.as_str()).collect();
+        let (mut calls, mut uses, mut strings) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut touched = BTreeSet::new();
+        walk(
+            &mut body,
+            &mut |e| {
+                r.fix(e, &vars);
+                if let Expr::Text(t) = e {
+                    strings.insert(t.clone());
+                }
+                if let Expr::Global(n) = e {
+                    touched.insert(n.clone());
+                }
+                if let Expr::Int(n) = e {
+                    tables.extend(n.parse::<u64>().ok().and_then(|a| p.table_near(a)));
+                }
+            },
+            &mut |c| {
+                let Target::Function(n) = &c.target else { return };
+                c.target = match function_address(n) {
+                    Some(a) => match r.callee(a) {
+                        Callee::Function(n) => {
+                            calls.insert(n.clone());
+                            Target::Function(n)
+                        }
+                        Callee::Import(n) => {
+                            let k = arity.entry(n.clone()).or_default();
+                            *k = (*k).max(c.arguments.len());
+                            uses.insert(n.clone());
+                            Target::Import(n)
+                        }
+                    },
+                    None if vars.contains(n.as_str()) => Target::Pointer(Box::new(Expr::Var(n.clone()))),
+                    None => Target::Primitive(n.clone()),
+                };
+            },
+        );
+        let mut types: BTreeMap<String, String> = BTreeMap::new();
+        for v in clift::globals(&out.globals) {
+            let address = ram_address(&v.name);
+            let mut e = Expr::Var(v.name);
+            r.fix(&mut e, &vars);
+            if let Expr::Global(n) = e {
+                addresses.extend(address.map(|a| (n.clone(), a)));
+                types.entry(n).or_insert(v.ty);
+            }
+        }
+        let touched: Vec<Variable> =
+            touched.into_iter().map(|n| Variable { ty: types.remove(&n).unwrap_or_else(|| "unknown".into()), name: n }).collect();
+        for v in &touched {
+            *globals.entry(v.name.clone()).or_default().entry(v.ty.clone()).or_default() += 1;
+        }
+        let (sizes, returned) = (BTreeMap::new(), BTreeMap::new());
+        let known = parameters.iter().chain(&locals).chain(&touched).map(|v| (v.name.clone(), v.ty.clone())).collect();
+        crate::lower::settle_unsigned(&mut body, &crate::lower::Types { vars: known, pointer: (p.bits as u64 / 8).max(1), sizes: &sizes, returns: &returned });
+        // The value of the global pointer register is a convention, not part of the algorithm.
+        body.retain(|s| !matches!(s, Stmt::Assign { target: Expr::Var(n) | Expr::Global(n), value: Expr::Int(_) } if p.registers.iter().any(|r| r.0 == n)));
+        let mut warnings = out.warnings;
+        tidy(&mut warnings);
+        warnings.retain(|w| !NOISE.iter().any(|n| w.contains(n)));
+        if !computed_calls(&body) {
+            warnings.retain(|w| !w.contains("Could not recover jumptable") && !w.contains("Treating indirect jump as call"));
+        }
+        if raw > 0 {
+            warnings.push(format!("{raw} fragments could not be interpreted and are kept as text"));
+        }
+        let recovery = if out.error.is_some() {
+            "failed"
+        } else if raw > 0 || warnings.iter().any(|w| PARTIAL.iter().any(|p| w.contains(p))) {
+            "partial"
+        } else {
+            "complete"
+        };
+        warnings.extend(out.error);
+        let name = functions[&a].clone();
+        let seed = p.seeds.get(&a);
+        m.functions.push(Function {
+            demangled: demangle(&name),
+            name,
+            address: a,
+            size: seed.and_then(|s| s.size).unwrap_or(out.end.saturating_sub(a)),
+            instructions: out.instructions,
+            cyclomatic_complexity: out.decisions + 1,
+            found_by: seed.map_or("call_or_pointer", |s| s.source),
+            entry_point: p.entries.contains(&a),
+            exported: exported.contains(&a),
+            never_returns: out.noreturn,
+            recovery,
+            warnings,
+            returns,
+            parameters,
+            declared: info.functions.get(&a).map(|f| f.declared.clone()),
+            locals: if o.interface_only { Vec::new() } else { locals },
+            globals: if o.interface_only { Vec::new() } else { touched },
+            calls: calls.into_iter().collect(),
+            uses: uses.into_iter().collect(),
+            calls_through_pointers: out.indirect > 0,
+            strings: strings.into_iter().collect(),
+            body: if o.interface_only { Vec::new() } else { body },
+        });
+    }
+    let failed = m.functions.iter().filter(|f| f.recovery == "failed").count();
+    let partial = m.functions.iter().filter(|f| f.recovery == "partial").count();
+    if failed + partial > 0 {
+        m.diagnostics.push(format!("of {} functions, {partial} were recovered partially and {failed} not at all", m.functions.len()));
+    }
+    if o.interface_only {
+        m.diagnostics.push("function bodies were left out (--detail interface)".into());
+    }
+
+    m.constants = constants(p, &tables);
+    if !m.functions.is_empty() {
+        let quoted = m.functions.iter().flat_map(|f| f.strings.iter().map(|s| s.as_str())).collect();
+        m.strings = strings(p, &quoted);
+    }
+    // Functions may see one variable differently; describe it the way most of them do.
+    m.globals = globals
+        .into_iter()
+        .map(|(name, seen)| {
+            let ty = seen.into_iter().max_by_key(|(t, n)| (t != "unknown", *n)).map(|s| s.0).unwrap_or_default();
+            let address = addresses.get(&name).copied().unwrap_or(0);
+            let size = crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &BTreeMap::new(), returns: &BTreeMap::new() }.size(&ty);
+            let bytes = p.bytes(address, size.unwrap_or(1).clamp(1, 256) as usize).filter(|b| b.iter().any(|x| *x != 0));
+            GlobalVariable { name, address, ty, initial: bytes.map(hex) }
+        })
+        .collect();
+
+    let signature = |n: &str| libc::signature(n, p.bits, p.format == "PE" || p.format == "COFF");
+    m.imports = p
+        .imports
+        .iter()
+        .map(|i| Import {
+            returns: signature(&i.name).map(|s| s.0),
+            parameters: signature(&i.name).map(|s| s.1).unwrap_or_default(),
+            library: i.library.clone(),
+            demangled: demangle(&i.name),
+            arity: arity.get(&i.name).copied().map(|n| n.max(libc::parameters(&i.name).unwrap_or(0))),
+            name: i.name.clone(),
+        })
+        .collect();
+    let described: BTreeSet<u64> = m.functions.iter().map(|f| f.address).collect();
+    m.exports = p
+        .exports
+        .iter()
+        .map(|e| {
+            let a = if p.arch == "arm" { e.addr & !1 } else { e.addr };
+            Export {
+                name: e.name.clone(),
+                address: e.addr,
+                kind: if e.is_code { "function" } else { "data" },
+                function: functions.get(&a).filter(|_| e.is_code && described.contains(&a)).cloned(),
+            }
+        })
+        .collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_names() {
+        assert_eq!(ram_address("xRam0000000000404028"), Some(0x404028));
+        assert_eq!(ram_address("_uRam00404028"), Some(0x404028));
+        assert_eq!(ram_address("FreeRamBytes"), None);
+        assert_eq!(function_address("fn_401000"), Some(0x401000));
+    }
+
+    #[test]
+    fn declarations() {
+        let code = "\n/* note */\nint4 fn_10(char param_1,char *param_2)\n\n{\n  return 0;\n}\n";
+        let h = header(code, 0x10).unwrap();
+        assert_eq!(h, "int4 fn_10(char param_1,char *param_2)");
+        assert_eq!(wide_parameters(&h, false), "int4 fn_10(xunknown4 param_1,char *param_2)");
+        assert_eq!(wide_parameters(&h, true), "int4 fn_10(xunknown4 param_1,char *param_2,...)");
+        assert_eq!(header(code, 0x11), None);
+    }
+
+    #[test]
+    fn demangling() {
+        assert_eq!(demangle("_ZN3foo3barEv").unwrap(), "foo::bar()");
+        assert_eq!(demangle("_ZN4core3fmt9Formatter3pad17h0123456789abcdefE").unwrap(), "core::fmt::Formatter::pad");
+        assert!(demangle("printf").is_none());
+    }
+}

@@ -1,0 +1,47 @@
+[package]
+name = "binspec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Turn any binary into a deterministic SysML v2 / UML specification of its architecture and algorithms"
+repository = "https://github.com/Foadsf/binspec"
+keywords = ["reverse-engineering", "sysml", "uml", "decompiler", "clean-room"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+
+[workspace]
+members = ["crates/ghidra-decompiler", "crates/specpack"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+cpp_demangle = "0.6"
+ghidra-decompiler = { path = "crates/ghidra-decompiler" }
+gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
+lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz"] }
+msvc-demangler = "0.11"
+object = { version = "0.41", default-features = false, features = ["read", "std", "wasm"] }
+pdb2 = "0.11"
+rustc-demangle = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tree-sitter = "0.27"
+tree-sitter-c = "0.24"
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+# Quick optimised builds for development: cargo build --profile fast
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false

@@ -1,0 +1,245 @@
+mod analyze;
+mod blob;
+mod clift;
+mod debug;
+mod emit;
+mod engine;
+mod image;
+mod ir;
+mod libc;
+mod lower;
+mod specs;
+
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+/// Turn any binary into a deterministic specification of its architecture and algorithms.
+///
+/// Reads ELF, PE, COFF, Mach-O, WebAssembly (structure only), static libraries, raw machine code
+/// (with --arch) and arbitrary data. Nothing is executed and nothing else needs to be installed.
+#[derive(Parser)]
+#[command(name = "binspec", version, max_term_width = 100)]
+struct Cli {
+    /// File to analyse
+    #[arg(required_unless_present_any = ["list_archs", "licenses"])]
+    binary: Option<PathBuf>,
+
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t = Format::Sysml)]
+    format: Format,
+
+    /// Write to a file instead of standard output
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+
+    /// Write every format into a directory
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["output", "format"])]
+    output_dir: Option<PathBuf>,
+
+    /// How much to describe
+    #[arg(long, value_enum, default_value_t = Detail::Algorithm)]
+    detail: Detail,
+
+    /// Only analyse this function (name or address); can be repeated
+    #[arg(long = "function", value_name = "NAME")]
+    functions: Vec<String>,
+
+    /// Stop after this many functions
+    #[arg(long, value_name = "N", default_value_t = usize::MAX, hide_default_value = true)]
+    max_functions: usize,
+
+    /// Processor of raw machine code, or override of the detected one (see --list-archs)
+    #[arg(long, value_name = "ARCH")]
+    arch: Option<String>,
+
+    /// Load address of raw machine code
+    #[arg(long, value_name = "ADDRESS", default_value = "0", value_parser = parse_number)]
+    base: u64,
+
+    /// Additional entry point; can be repeated
+    #[arg(long = "entry", value_name = "ADDRESS", value_parser = parse_number)]
+    entries: Vec<u64>,
+
+    /// Architecture to pick from a universal (fat) Mach-O file
+    #[arg(long, value_name = "ARCH")]
+    slice: Option<String>,
+
+    /// Object file to pick from a static library
+    #[arg(long, value_name = "NAME")]
+    member: Option<String>,
+
+    /// Program database with names for a Windows program
+    #[arg(long, value_name = "FILE")]
+    pdb: Option<PathBuf>,
+
+    /// Treat the file as plain data
+    #[arg(long)]
+    data: bool,
+
+    /// Number of worker processes [default: number of processors, at most 16]
+    #[arg(short, long, value_name = "N")]
+    jobs: Option<usize>,
+
+    /// Give up on a function after this many seconds
+    #[arg(long, value_name = "SECONDS", default_value_t = 120)]
+    timeout: u64,
+
+    /// Largest function to analyse, in instructions
+    #[arg(long, value_name = "N", default_value_t = 100_000)]
+    max_instructions: u32,
+
+    /// Do not show progress
+    #[arg(short, long)]
+    quiet: bool,
+
+    /// List the supported processors
+    #[arg(long)]
+    list_archs: bool,
+
+    /// Show the licences of the components inside this program
+    #[arg(long)]
+    licenses: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy, PartialEq)]
+enum Format {
+    /// SysML v2 textual notation
+    #[value(alias = "sysml2")]
+    Sysml,
+    /// PlantUML: component, class and activity diagrams
+    #[value(alias = "uml")]
+    Plantuml,
+    /// Mermaid: call graph, or control flow with a single --function
+    Mermaid,
+    /// The complete model, for other tools
+    Json,
+    /// C-like pseudocode
+    C,
+}
+
+#[derive(ValueEnum, Clone, Copy, PartialEq)]
+enum Detail {
+    /// Structure, interfaces, types and call graph, without function bodies
+    Interface,
+    /// Everything, including the algorithm of every function
+    Algorithm,
+}
+
+pub fn parse_number(s: &str) -> Result<u64, String> {
+    let t = s.replace('_', "");
+    match t.strip_prefix("0x").or(t.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16),
+        None => t.parse(),
+    }
+    .map_err(|e| format!("'{s}' is not a number: {e}"))
+}
+
+pub fn sha256(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn render(m: &ir::Model, f: Format) -> Result<String> {
+    Ok(match f {
+        Format::Sysml => emit::sysml::render(m),
+        Format::Plantuml => emit::plantuml::render(m),
+        Format::Mermaid => emit::mermaid::render(m),
+        Format::Json => serde_json::to_string_pretty(m)? + "\n",
+        Format::C => emit::c::render(m),
+    })
+}
+
+fn list_archs() -> Result<String> {
+    let s = specs::Specs::open()?;
+    let mut out = String::from("Short names:\n");
+    for (a, id) in specs::Specs::aliases() {
+        out += &format!("  {a:<12} {id}\n");
+    }
+    out += "\nAll processors:\n";
+    for (id, l) in &s.languages {
+        out += &format!("  {id:<32} {}{}\n", l.description, if l.deprecated { " (deprecated)" } else { "" });
+    }
+    Ok(out)
+}
+
+fn write_file(path: &Path, text: &str) -> Result<()> {
+    std::fs::write(path, text).with_context(|| format!("cannot write '{}'", path.display()))
+}
+
+fn print(text: &str) -> Result<()> {
+    match std::io::stdout().lock().write_all(text.as_bytes()) {
+        // The reader has seen enough, as in `binspec x | head`.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => Ok(r?),
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.list_archs {
+        return print(&list_archs()?);
+    }
+    if cli.licenses {
+        return print(include_str!("../THIRD-PARTY-LICENSES.txt"));
+    }
+    let path = cli.binary.unwrap();
+    let data = std::fs::read(&path).with_context(|| format!("cannot read '{}'", path.display()))?;
+    let full = std::path::absolute(&path)?;
+    let text = |p: &Path| p.to_str().map(String::from).context("the path is not valid Unicode");
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    let options = analyze::Options {
+        job: engine::Job {
+            path: text(&full)?,
+            pdb: cli.pdb.map(|p| text(&std::path::absolute(p)?)).transpose()?,
+            sha256: sha256(&data),
+            arch: cli.arch,
+            base: cli.base,
+            entries: cli.entries,
+            slice: cli.slice,
+            member: cli.member,
+            max_insns: cli.max_instructions,
+        },
+        jobs: cli.jobs.unwrap_or(cores).max(1),
+        timeout: Duration::from_secs(cli.timeout.max(1)),
+        max_functions: cli.max_functions,
+        only: cli.functions,
+        interface_only: cli.detail == Detail::Interface,
+        data_only: cli.data,
+        quiet: cli.quiet,
+    };
+    let model = analyze::analyze(&data, &options)?;
+    if let Some(dir) = cli.output_dir {
+        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create '{}'", dir.display()))?;
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
+        for (f, ext) in
+            [(Format::Sysml, "sysml"), (Format::Plantuml, "puml"), (Format::Mermaid, "mmd"), (Format::Json, "json"), (Format::C, "c")]
+        {
+            write_file(&dir.join(format!("{stem}.{ext}")), &render(&model, f)?)?;
+        }
+        return Ok(());
+    }
+    let out = render(&model, cli.format)?;
+    match cli.output {
+        Some(p) => write_file(&p, &out),
+        None => print(&out),
+    }
+}
+
+fn main() -> ExitCode {
+    let worker = std::env::args_os().nth(1).is_some_and(|a| a == "--internal-worker");
+    // Reading back deeply nested programs needs more than the default stack of some systems.
+    let main = if worker { engine::worker_main } else { run };
+    let r = std::thread::Builder::new().stack_size(256 << 20).spawn(main).expect("thread").join();
+    match r {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(e)) => {
+            eprintln!("binspec: {e:#}");
+            ExitCode::FAILURE
+        }
+        Err(_) => ExitCode::FAILURE,
+    }
+}

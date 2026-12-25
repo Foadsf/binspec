@@ -1,0 +1,230 @@
+//! C-like pseudocode, and the expression printer the diagrams use for their labels.
+
+use crate::ir::*;
+use std::fmt::Write;
+
+fn precedence(op: &str) -> u8 {
+    match op {
+        "*" | "/" | "%" => 10,
+        "+" | "-" => 9,
+        "<<" | ">>" => 8,
+        "<" | "<=" | ">" | ">=" => 7,
+        "==" | "!=" => 6,
+        "&" => 5,
+        "^" => 4,
+        "|" => 3,
+        "&&" => 2,
+        _ => 1,
+    }
+}
+
+pub fn quote(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(o, "\\x{:02x}", c as u32);
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// Large numbers are nearly always addresses, masks or magic constants.
+fn number(n: &str) -> String {
+    match n.parse::<u128>() {
+        Ok(v) if v >= 1024 => format!("{v:#x}"),
+        _ => n.to_string(),
+    }
+}
+
+pub fn call(c: &Call) -> String {
+    let target = match &c.target {
+        Target::Function(n) | Target::Import(n) | Target::Primitive(n) => n.clone(),
+        Target::Pointer(p) => format!("(*{})", expr_at(p, 11)),
+    };
+    let args: Vec<String> = c.arguments.iter().map(expr).collect();
+    format!("{target}({})", args.join(", "))
+}
+
+pub fn expr(e: &Expr) -> String {
+    expr_at(e, 0)
+}
+
+fn expr_at(e: &Expr, min: u8) -> String {
+    let (level, text) = match e {
+        Expr::Var(n) | Expr::Global(n) | Expr::Function(n) | Expr::Real(n) => (20, n.clone()),
+        Expr::Int(n) => (20, number(n)),
+        Expr::Text(t) => (20, quote(t)),
+        Expr::Bool(b) => (20, b.to_string()),
+        Expr::Unary { op, value } => (11, format!("{op}{}", expr_at(value, 12))),
+        Expr::Deref(v) => (11, format!("*{}", expr_at(v, 11))),
+        Expr::AddressOf(v) => (11, format!("&{}", expr_at(v, 11))),
+        Expr::Cast { to, value } => (11, format!("({to}){}", expr_at(value, 11))),
+        Expr::Binary { op, left, right } => {
+            let p = precedence(op);
+            (p, format!("{} {op} {}", expr_at(left, p), expr_at(right, p + 1)))
+        }
+        Expr::Call(c) => (20, call(c)),
+        Expr::Index { base, index } => (20, format!("{}[{}]", expr_at(base, 12), expr(index))),
+        Expr::Field { base, field, arrow } => (20, format!("{}{}{field}", expr_at(base, 12), if *arrow { "->" } else { "." })),
+        Expr::Part { base, offset, size } => (20, format!("bytes({}, {offset}, {size})", expr(base))),
+        Expr::Choose { condition, then, otherwise } => {
+            (0, format!("{} ? {} : {}", expr_at(condition, 1), expr(then), expr(otherwise)))
+        }
+        Expr::After { first, value } => {
+            let mut s: Vec<String> = first.iter().map(simple).collect();
+            s.push(expr(value));
+            (20, format!("({})", s.join(", ")))
+        }
+        Expr::Raw(t) => (20, t.clone()),
+    };
+    if level < min { format!("({text})") } else { text }
+}
+
+/// A statement without nested blocks, on one line and without a semicolon.
+pub fn simple(s: &Stmt) -> String {
+    match s {
+        Stmt::Assign { target, value } => format!("{} = {}", expr(target), expr(value)),
+        Stmt::Call(c) => call(c),
+        Stmt::Return(Some(e)) => format!("return {}", expr(e)),
+        Stmt::Return(None) => "return".into(),
+        Stmt::Break => "break".into(),
+        Stmt::Continue => "continue".into(),
+        Stmt::Goto(l) => format!("goto {l}"),
+        Stmt::Label(l) => format!("{l}:"),
+        Stmt::Raw(t) => t.clone(),
+        Stmt::If { condition, .. } => format!("if ({})", expr(condition)),
+        Stmt::While { condition, .. } | Stmt::DoWhile { condition, .. } => format!("while ({})", expr(condition)),
+        Stmt::Switch { value, .. } => format!("switch ({})", expr(value)),
+    }
+}
+
+fn block(body: &[Stmt], depth: usize, o: &mut String) {
+    let pad = "    ".repeat(depth);
+    for s in body {
+        match s {
+            Stmt::If { condition, then, otherwise } => {
+                let _ = writeln!(o, "{pad}if ({}) {{", expr(condition));
+                block(then, depth + 1, o);
+                if !otherwise.is_empty() {
+                    let _ = writeln!(o, "{pad}}} else {{");
+                    block(otherwise, depth + 1, o);
+                }
+                let _ = writeln!(o, "{pad}}}");
+            }
+            Stmt::While { condition, body } => {
+                let _ = writeln!(o, "{pad}while ({}) {{", expr(condition));
+                block(body, depth + 1, o);
+                let _ = writeln!(o, "{pad}}}");
+            }
+            Stmt::DoWhile { body, condition } => {
+                let _ = writeln!(o, "{pad}do {{");
+                block(body, depth + 1, o);
+                let _ = writeln!(o, "{pad}}} while ({});", expr(condition));
+            }
+            Stmt::Switch { value, cases } => {
+                let _ = writeln!(o, "{pad}switch ({}) {{", expr(value));
+                for c in cases {
+                    if c.values.is_empty() {
+                        let _ = writeln!(o, "{pad}default:");
+                    }
+                    for v in &c.values {
+                        let _ = writeln!(o, "{pad}case {}:", expr(v));
+                    }
+                    block(&c.body, depth + 1, o);
+                    if !c.falls_through && !crate::clift::diverges(&c.body) {
+                        let _ = writeln!(o, "{pad}    break;");
+                    }
+                }
+                let _ = writeln!(o, "{pad}}}");
+            }
+            Stmt::Label(l) => {
+                let _ = writeln!(o, "{l}:;");
+            }
+            s => {
+                let _ = writeln!(o, "{pad}{};", simple(s));
+            }
+        }
+    }
+}
+
+/// `int32_t[4]` and `name` -> `int32_t name[4]`
+pub fn declare(v: &Variable) -> String {
+    if let Some((base, rest)) = v.ty.split_once(" (*") {
+        let stars = 1 + rest.bytes().take_while(|b| *b == b'*').count();
+        return format!("{base} ({}{}{}", "*".repeat(stars), v.name, &rest[stars - 1..]);
+    }
+    match v.ty.find('[') {
+        Some(i) => format!("{} {}{}", &v.ty[..i], v.name, &v.ty[i..]),
+        None if v.ty.ends_with('*') => format!("{}{}", v.ty, v.name),
+        None => format!("{} {}", v.ty, v.name),
+    }
+}
+
+pub fn signature(f: &Function) -> String {
+    let ps: Vec<String> = f.parameters.iter().map(declare).collect();
+    let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
+    declare(&Variable { name: format!("{}({ps})", f.name), ty: f.returns.clone() })
+}
+
+pub fn render(m: &Model) -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "// {}\n// SHA-256 {}\n// Pseudocode recovered by {}; it is not meant to be compiled.", m.title(), m.sha256, m.generator);
+    for d in &m.diagnostics {
+        let _ = writeln!(o, "// Note: {d}");
+    }
+    for t in &m.types {
+        if t.kind == "enum" {
+            let _ = writeln!(o, "\nenum {} {{", t.name);
+            for (n, v) in &t.values {
+                let _ = writeln!(o, "    {n} = {v},");
+            }
+        } else {
+            let _ = writeln!(o, "\n{} {} {{ // {} bytes", t.kind, t.name, t.size);
+            for f in &t.fields {
+                let _ = writeln!(o, "    {}; // offset {}", declare(&Variable { name: f.name.clone(), ty: f.ty.clone() }), f.offset);
+            }
+        }
+        let _ = writeln!(o, "}};");
+    }
+    for f in &m.functions {
+        let _ = writeln!(o, "\n// {:#x}, {} bytes, recovery: {}", f.address, f.size, f.recovery);
+        if let Some(d) = &f.demangled {
+            let _ = writeln!(o, "// {d}");
+        }
+        for w in &f.warnings {
+            let _ = writeln!(o, "// Warning: {w}");
+        }
+        if f.body.is_empty() {
+            let _ = writeln!(o, "{};", signature(f));
+            continue;
+        }
+        let _ = writeln!(o, "{}\n{{", signature(f));
+        for l in &f.locals {
+            let _ = writeln!(o, "    {};", declare(l));
+        }
+        block(&f.body, 1, &mut o);
+        let _ = writeln!(o, "}}");
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parentheses_only_where_needed() {
+        let l = crate::clift::lift("void f(void)\n{\n x = (a + b) * c - (d - e);\n y = -(a + 1) & ~b;\n z = *(int4 *)(p + 4);\n}").unwrap();
+        let s: Vec<String> = l.body.iter().map(simple).collect();
+        assert_eq!(s, ["x = (a + b) * c - (d - e)", "y = -(a + 1) & ~b", "z = *(int32_t *)(p + 4)"]);
+    }
+}

@@ -1,0 +1,169 @@
+//! Runs the program on samples compiled from `programs/sample.c`.
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn run(file: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_binspec")).arg(file).args(args).output().unwrap()
+}
+
+fn text(file: &Path, args: &[&str]) -> String {
+    let o = run(file, args);
+    assert!(o.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+fn json(file: &Path, args: &[&str]) -> Value {
+    let args: Vec<&str> = args.iter().copied().chain(["-f", "json"]).collect();
+    serde_json::from_str(&text(file, &args)).unwrap()
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin").join(name)
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    list.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect()
+}
+
+fn temporary(name: &str, data: &[u8]) -> PathBuf {
+    let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&p, data).unwrap();
+    p
+}
+
+/// Name, format, system, architecture; samples are stripped unless the system needs symbols.
+const SAMPLES: &[(&str, &str, &str, &str)] = &[
+    ("aarch64-linux-gnu", "ELF", "linux", "aarch64"),
+    ("aarch64-macos", "Mach-O", "darwin", "aarch64"),
+    ("aarch64-windows-gnu", "PE", "windows", "aarch64"),
+    ("arm-linux-gnueabihf", "ELF", "linux", "arm"),
+    ("loongarch64-linux-gnu", "ELF", "linux", "loongarch64"),
+    ("mips-linux-gnueabi", "ELF", "linux", "mips"),
+    ("mips64-linux-gnuabi64", "ELF", "linux", "mips64"),
+    ("mipsel-linux-gnueabi", "ELF", "linux", "mips"),
+    ("powerpc64le-linux-gnu", "ELF", "linux", "powerpc64"),
+    ("riscv64-linux-gnu", "ELF", "linux", "riscv64"),
+    ("x86-linux-gnu", "ELF", "linux", "x86"),
+    ("x86-windows-gnu", "PE", "windows", "x86"),
+    ("x86_64-freebsd", "ELF", "freebsd", "x86_64"),
+    ("x86_64-linux-gnu", "ELF", "linux", "x86_64"),
+    ("x86_64-macos", "Mach-O", "darwin", "x86_64"),
+    ("x86_64-netbsd", "ELF", "netbsd", "x86_64"),
+    ("x86_64-windows-gnu", "PE", "windows", "x86_64"),
+];
+
+#[test]
+fn every_platform_yields_the_same_facts() {
+    for (name, format, os, arch) in SAMPLES {
+        let m = json(&fixture(&format!("sample.{name}")), &[]);
+        assert_eq!((m["format"].as_str(), m["os"].as_str(), m["architecture"].as_str()), (Some(*format), Some(*os), Some(*arch)), "{name}");
+        let functions = m["functions"].as_array().unwrap();
+        assert!(functions.iter().all(|f| f["recovery"] != "failed"), "{name}");
+        let imports = names(&m["imports"]);
+        for want in ["malloc", "strncpy", "qsort", "exit"] {
+            assert!(imports.contains(&want), "{name}: {want} in {imports:?}");
+        }
+        // The function that prints the checksum is `main`; it sorts and has a loop.
+        let main = functions.iter().find(|f| f["strings"].to_string().contains("crc %08x")).unwrap_or_else(|| panic!("{name}: no main"));
+        assert!(main["uses"].to_string().contains("qsort"), "{name}");
+        assert!(main["cyclomatic_complexity"].as_u64().unwrap() >= 3, "{name}");
+        assert!(m["strings"].to_string().contains("hexagon"), "{name}");
+    }
+}
+
+#[test]
+fn output_does_not_depend_on_scheduling() {
+    for name in ["sample.x86_64-windows-gnu", "sample.mips-linux-gnueabi", "sample.aarch64-macos"] {
+        for format in ["json", "sysml", "plantuml", "mermaid", "c"] {
+            let one = text(&fixture(name), &["-f", format, "-j", "1"]);
+            assert_eq!(one, text(&fixture(name), &["-f", format, "-j", "7"]), "{name} {format}");
+        }
+    }
+}
+
+#[test]
+fn unoptimised_switch_is_a_switch() {
+    let c = text(&fixture("unoptimised.x86_64-linux-gnu"), &["-f", "c", "--function", "describe"]);
+    for want in ["switch (param_1)", "case 6:", "\"star\"", "default:", "\"unknown shape\""] {
+        assert!(c.contains(want), "{want} in\n{c}");
+    }
+}
+
+#[test]
+fn debug_information_supplies_names_and_types() {
+    let m = json(&fixture("unoptimised.x86_64-linux-gnu"), &[]);
+    let functions = names(&m["functions"]);
+    for want in ["main", "crc32", "insert", "find", "describe", "mean", "by_value"] {
+        assert!(functions.contains(&want), "{want} in {functions:?}");
+    }
+    let types = m["types"].as_array().unwrap();
+    let node = types.iter().find(|t| t["name"] == "node").expect("struct node");
+    assert_eq!(names(&node["fields"]), ["next", "key", "label"]);
+    assert_eq!(node["size"], 24);
+    let counter = m["globals"].as_array().unwrap().iter().find(|g| g["name"] == "counter").unwrap();
+    assert_eq!(counter["initial"], "07000000");
+}
+
+#[test]
+fn object_files_are_read_before_linking() {
+    let m = json(&fixture("object.x86_64-linux-gnu"), &[]);
+    assert_eq!(m["kind"], "relocatable_object");
+    let main = m["functions"].as_array().unwrap().iter().find(|f| f["name"] == "main").unwrap();
+    assert!(main["calls"].to_string().contains("crc32"));
+}
+
+#[test]
+fn structure_only_where_code_is_not_supported() {
+    for (name, arch) in [("s390x-linux-gnu", "s390x"), ("wasm32-wasi", "wasm32")] {
+        let m = json(&fixture(&format!("sample.{name}")), &[]);
+        assert_eq!(m["architecture"], arch);
+        assert_eq!(m["functions"].as_array().unwrap().len(), 0);
+        assert!(m["diagnostics"].to_string().contains("not analysed"));
+        assert!(!m["sections"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn any_file_is_accepted() {
+    let elf = std::fs::read(fixture("sample.x86_64-linux-gnu")).unwrap();
+    let noise: Vec<u8> = (0..20_000u32).scan(1u32, |s, _| { *s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345); Some((*s >> 16) as u8) }).collect();
+    let mut broken = elf[..64].to_vec();
+    broken.extend_from_slice(&noise);
+    for (name, data) in [("empty", vec![]), ("one", vec![0x7f]), ("noise", noise), ("broken", broken), ("text", b"hello, world\n".to_vec())] {
+        let file = temporary(name, &data);
+        for format in ["json", "sysml", "plantuml", "mermaid", "c"] {
+            text(&file, &["-f", format]);
+        }
+        assert_eq!(json(&file, &[])["size"], data.len());
+    }
+    // Damage in the middle of a valid program must not stop the rest.
+    for cut in [100, 1000, 2500, 4000] {
+        text(&temporary(&format!("cut{cut}"), &elf[..cut]), &["-f", "sysml"]);
+    }
+    for at in (0..elf.len()).step_by(211) {
+        let mut damaged = elf.clone();
+        damaged[at] ^= 0xff;
+        let o = run(&temporary("damaged", &damaged), &["-f", "sysml", "--detail", "interface", "-j", "2"]);
+        assert!(o.status.code().is_some_and(|c| c <= 1), "byte {at}: {:?}", o.status);
+    }
+}
+
+#[test]
+fn raw_machine_code_needs_a_processor() {
+    // mov eax, edi; add eax, esi; ret
+    let file = temporary("raw", &[0x89, 0xf8, 0x01, 0xf0, 0xc3]);
+    assert_eq!(json(&file, &[])["kind"], "data");
+    let c = text(&file, &["--arch", "x86_64", "--base", "0x401000", "-f", "c"]);
+    assert!(c.contains("0x401000") && c.contains("return param_1 + param_2"), "{c}");
+    assert!(!run(&file, &["--arch", "no-such-cpu"]).status.success());
+}
+
+#[test]
+fn errors_are_reported() {
+    let o = run(Path::new("no such file"), &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cannot read"));
+    assert_eq!(run(&fixture("sample.x86_64-linux-gnu"), &["--function", "nope"]).status.code(), Some(1));
+}

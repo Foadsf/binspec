@@ -1,0 +1,11 @@
+[package]
+name = "ghidra-decompiler"
+version = "12.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Ghidra's C++ decompiler and SLEIGH engine, vendored and linked statically"
+links = "ghidradecomp"
+publish = false
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }

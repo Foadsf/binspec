@@ -1,0 +1,4 @@
+* text=auto eol=lf
+specs/specs.bin binary
+tests/bin/* binary
+vendor/** -text linguist-vendored

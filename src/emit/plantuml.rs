@@ -1,0 +1,256 @@
+//! PlantUML: component, class and call diagrams, and one activity diagram per function.
+
+use super::c;
+use crate::clift::diverges;
+use crate::ir::*;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+/// Diagrams with more edges than this are of no use to a reader and take Graphviz minutes.
+const MAX_EDGES: usize = 500;
+
+/// Text that PlantUML shows literally.
+fn text(s: &str) -> String {
+    let mut o = String::new();
+    let mut last = ' ';
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("<U+005C>"),
+            '\n' => o.push(' '),
+            // Creole markup: **bold**, //italic//, __underline__, <tags>, [[links]], ~escapes...
+            '*' | '/' | '_' | '-' | '"' | '[' | '{' | '~' | '.' | '=' | '#' if c == last => {
+                let _ = write!(o, "<U+{:04X}>", c as u32);
+                last = ' ';
+                continue;
+            }
+            '<' | '~' | '|' | ';' | '%' | '$' | '!' | '@' | '\'' => {
+                let _ = write!(o, "<U+{:04X}>", c as u32);
+            }
+            c if c.is_control() => o.push(' '),
+            c => o.push(c),
+        }
+        last = c;
+    }
+    o
+}
+
+/// Text inside the parentheses of a condition.
+fn condition(e: &Expr) -> String {
+    clip(&text(&c::expr(e)))
+}
+
+fn clip(s: &str) -> String {
+    if s.chars().count() <= 400 {
+        return s.to_string();
+    }
+    // Never cut an escape in half.
+    let t: String = s.chars().take(400).collect();
+    let end = t.rfind("<U+").filter(|&i| !t[i..].contains('>')).unwrap_or(t.len());
+    format!("{} ...", &t[..end])
+}
+
+fn action(s: &str, pad: &str, o: &mut String) {
+    let _ = writeln!(o, "{pad}:{};", clip(&text(s)));
+}
+
+fn jump(s: &str, pad: &str, o: &mut String) {
+    let _ = writeln!(o, "{pad}#LightYellow:{};\n{pad}detach", text(s));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Inside {
+    Nothing,
+    Loop,
+    Switch,
+}
+
+fn activity(body: &[Stmt], inside: Inside, depth: usize, o: &mut String) {
+    let pad = "  ".repeat(depth);
+    for s in body {
+        match s {
+            Stmt::If { condition: c, then, otherwise } => {
+                let _ = writeln!(o, "{pad}if ({}) then (yes)", condition(c));
+                activity(then, inside, depth + 1, o);
+                if !otherwise.is_empty() {
+                    let _ = writeln!(o, "{pad}else (no)");
+                    activity(otherwise, inside, depth + 1, o);
+                }
+                let _ = writeln!(o, "{pad}endif");
+            }
+            Stmt::While { condition: c, body } => {
+                let _ = writeln!(o, "{pad}while ({}) is (yes)", condition(c));
+                activity(body, Inside::Loop, depth + 1, o);
+                let _ = writeln!(o, "{pad}endwhile (no)");
+            }
+            Stmt::DoWhile { body, condition: c } => {
+                let _ = writeln!(o, "{pad}repeat");
+                if body.is_empty() {
+                    let _ = writeln!(o, "{pad}  :do nothing;");
+                }
+                activity(body, Inside::Loop, depth + 1, o);
+                let _ = writeln!(o, "{pad}repeat while ({}) is (yes) not (no)", condition(c));
+            }
+            Stmt::Switch { value, cases } => {
+                let _ = writeln!(o, "{pad}switch ({})", condition(value));
+                for c in cases {
+                    let v: Vec<String> = c.values.iter().map(c::expr).collect();
+                    let _ = writeln!(o, "{pad}case ({})", if v.is_empty() { "default".into() } else { clip(&text(&v.join(", "))) });
+                    if c.body.is_empty() && !c.falls_through {
+                        let _ = writeln!(o, "{pad}  :do nothing;");
+                    }
+                    activity(&c.body, Inside::Switch, depth + 1, o);
+                    if c.falls_through && !diverges(&c.body) {
+                        jump("continue with the next case", &format!("{pad}  "), o);
+                    }
+                }
+                if cases.is_empty() {
+                    let _ = writeln!(o, "{pad}case (default)\n{pad}  :do nothing;");
+                }
+                let _ = writeln!(o, "{pad}endswitch");
+            }
+            Stmt::Return(_) => {
+                action(&c::simple(s), &pad, o);
+                let _ = writeln!(o, "{pad}stop");
+            }
+            Stmt::Break if inside == Inside::Loop => {
+                let _ = writeln!(o, "{pad}break");
+            }
+            Stmt::Break => jump(if inside == Inside::Switch { "leave the switch" } else { "break" }, &pad, o),
+            Stmt::Continue => jump("next iteration", &pad, o),
+            Stmt::Goto(l) => jump(&format!("go to {l}"), &pad, o),
+            Stmt::Label(l) => {
+                let _ = writeln!(o, "{pad}#LightYellow:{}:;", text(l));
+            }
+            s => action(&c::simple(s), &pad, o),
+        }
+    }
+}
+
+fn start(o: &mut String, name: &str, title: &str) {
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).take(80).collect();
+    let _ = writeln!(o, "@startuml {safe}\ntitle {}", clip(&text(title)));
+}
+
+fn member(v: &str) -> String {
+    text(v).replace(['{', '}'], " ")
+}
+
+pub fn render(m: &Model) -> String {
+    let mut o = format!("' {}\n' SHA-256 {}\n' Generated by {}\n", m.title(), m.sha256, m.generator);
+    for d in &m.diagnostics {
+        let _ = writeln!(o, "' Note: {}", d.replace('\n', " "));
+    }
+    let mut libraries: BTreeMap<&str, Vec<&Import>> = m.libraries.iter().map(|l| (l.as_str(), Vec::new())).collect();
+    for i in &m.imports {
+        libraries.entry(i.library.as_deref().unwrap_or("External")).or_default().push(i);
+    }
+
+    let _ = writeln!(o);
+    start(&mut o, "architecture", &m.title());
+    if let Some(d) = &m.data {
+        let _ = writeln!(o, "artifact \"File, {} bytes\" as file {{", m.size);
+        for (i, r) in d.regions.iter().enumerate() {
+            let _ = writeln!(o, "  rectangle \"{}\\n{:#x}, {} bytes\\nentropy {:.2}\" as r{i}", text(&r.class), r.offset, r.size, r.entropy);
+        }
+        for (i, s) in d.signatures.iter().enumerate() {
+            let _ = writeln!(o, "  file \"{}\\nat {:#x}\" as s{i}", text(&s.format), s.offset);
+        }
+        let _ = writeln!(o, "}}\n@enduml");
+        return o;
+    }
+    if m.kind == "archive" {
+        let _ = writeln!(o, "package \"archive\" {{");
+        for (i, x) in m.members.iter().enumerate() {
+            let _ = writeln!(o, "  artifact \"{}\\n{} bytes\" as a{i}", text(&x.name), x.size);
+        }
+        let _ = writeln!(o, "}}\n@enduml");
+        return o;
+    }
+    let _ = writeln!(o, "component \"Program\\n{} functions\" as program", m.functions.len());
+    let _ = writeln!(o, "note bottom of program\n  |= section |= address |= bytes |= access |");
+    for s in &m.sections {
+        let access = format!("r{}{}", if s.writable { "w" } else { "-" }, if s.executable { "x" } else { "-" });
+        let _ = writeln!(o, "  | {} | {:#x} | {} | {access} |", text(&s.name), s.address, s.size);
+    }
+    let _ = writeln!(o, "end note");
+    for (i, (l, list)) in libraries.iter().enumerate() {
+        let _ = writeln!(o, "component \"{}\" as l{i}\nprogram ..> l{i} : uses {} functions", text(l), list.len());
+    }
+    let exports: Vec<&Export> = m.exports.iter().filter(|e| e.kind == "function").collect();
+    if !exports.is_empty() {
+        let _ = writeln!(o, "interface \"exports\\n{} functions\" as exports\nprogram - exports", exports.len());
+    }
+    let _ = writeln!(o, "@enduml\n");
+
+    start(&mut o, "interfaces", "Functions and data");
+    let _ = writeln!(o, "hide empty members\nclass Program {{");
+    for g in &m.globals {
+        let _ = writeln!(o, "  {{field}} -{} : {}", member(&g.name), member(&g.ty));
+    }
+    for f in &m.functions {
+        let ps: Vec<String> = f.parameters.iter().map(|p| format!("{} : {}", member(&p.name), member(&p.ty))).collect();
+        let _ = writeln!(o, "  {{method}} {}{}({}) : {}", if f.exported || f.entry_point { "+" } else { "-" }, member(&f.name), ps.join(", "), member(&f.returns));
+    }
+    let _ = writeln!(o, "}}");
+    for (i, (l, list)) in libraries.iter().enumerate().filter(|l| !l.1 .1.is_empty()) {
+        let _ = writeln!(o, "interface \"{}\" as l{i} {{", text(l));
+        for x in list {
+            let ps: Vec<String> = x.parameters.iter().map(|p| member(p)).collect();
+            let r = x.returns.as_ref().map_or(String::new(), |r| format!(" : {}", member(r)));
+            let _ = writeln!(o, "  {{method}} +{}({}){r}", member(&x.name), ps.join(", "));
+        }
+        let _ = writeln!(o, "}}\nProgram ..> l{i} : <<use>>");
+    }
+    let ids: BTreeMap<&str, usize> = m.types.iter().enumerate().map(|(i, t)| (t.name.as_str(), i)).collect();
+    for (i, t) in m.types.iter().enumerate() {
+        if t.kind == "enum" {
+            let _ = writeln!(o, "enum \"{}\" as t{i} {{", text(&t.name));
+            for (n, v) in &t.values {
+                let _ = writeln!(o, "  {{field}} {} = {v}", member(n));
+            }
+        } else {
+            let _ = writeln!(o, "class \"{}\" as t{i} <<{}>> {{", text(&t.name), t.kind);
+            for f in &t.fields {
+                let _ = writeln!(o, "  {{field}} {} : {} at {}", member(&f.name), member(&f.ty), f.offset);
+            }
+        }
+        let _ = writeln!(o, "}}");
+        for f in &t.fields {
+            let base = f.ty.split(['*', '[', '(']).next().unwrap_or("").trim();
+            if let Some(j) = ids.get(base) {
+                let _ = writeln!(o, "t{i} {} t{j} : {}", if f.ty.contains('*') { "-->" } else { "*--" }, text(&f.name));
+            }
+        }
+    }
+    let _ = writeln!(o, "@enduml");
+
+    let edges: usize = m.functions.iter().map(|f| f.calls.len()).sum();
+    if edges > MAX_EDGES {
+        let _ = writeln!(o, "\n' The call graph has {edges} edges and is left out; --format mermaid contains it.");
+    } else if edges > 0 {
+        let _ = writeln!(o);
+        start(&mut o, "calls", "Call graph");
+        let ids: BTreeMap<&str, usize> = m.functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+        for (i, f) in m.functions.iter().enumerate() {
+            let _ = writeln!(o, "rectangle \"{}\" as f{i}", text(&f.name));
+        }
+        for (i, f) in m.functions.iter().enumerate() {
+            for j in f.calls.iter().filter_map(|n| ids.get(n.as_str())) {
+                let _ = writeln!(o, "f{i} --> f{j}");
+            }
+        }
+        let _ = writeln!(o, "@enduml");
+    }
+
+    for f in m.functions.iter().filter(|f| !f.body.is_empty()) {
+        let _ = writeln!(o);
+        start(&mut o, &format!("function_{}_{:x}", f.name, f.address), &c::signature(f));
+        let _ = writeln!(o, "start");
+        activity(&f.body, Inside::Nothing, 0, &mut o);
+        if !diverges(&f.body) {
+            let _ = writeln!(o, "stop");
+        }
+        let _ = writeln!(o, "@enduml");
+    }
+    o
+}

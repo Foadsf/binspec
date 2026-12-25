@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SYSML_TOOLKIT: v0.14.0
+  SYSML_TOOLKIT_SHA256: ed44b540197ed6fb9aa75fb144ece7f04f47ff6827fc057311a87a28c0df1643
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --profile fast --locked
+      - name: Write every format for every sample
+        shell: bash
+        run: |
+          cargo build --profile fast --locked
+          mkdir -p out && cd tests/bin
+          for f in *; do ../../target/fast/binspec "$f" -q --output-dir ../../out/"$f"; done
+          cd ../../out && find . -type f | sort | while read -r f; do printf '%s %s\n' "$(git hash-object --no-filters "$f")" "$f"; done > ../digest.txt
+          wc -l ../digest.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.os }}
+          path: digest.txt
+      - if: matrix.os == 'ubuntu-24.04'
+        uses: actions/upload-artifact@v7
+        with:
+          name: models
+          path: out
+
+  same-output-everywhere:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: d }
+      - run: for f in d/digest-*/digest.txt; do echo "$f"; diff d/digest-ubuntu-24.04/digest.txt "$f"; done
+
+  validate:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: models, path: out }
+      - name: Models behave like the program
+        run: |
+          gcc -O1 -o program tests/programs/sample.c
+          ./program alpha beta gamma > expected.txt || echo "returns $?" >> expected.txt
+          sed -i 's/mean .*/mean ?/' expected.txt && cat expected.txt
+          bad=0
+          for m in out/sample.*/*.json out/unoptimised.*/*.json out/object.*/*.json; do
+            case "$m" in
+              *s390x*|*wasm32*) continue;;       # structure only
+              *aarch64-macos*) continue;;        # variable arguments are not recovered there
+            esac
+            if python3 -I tests/replay.py "$m" ./program alpha beta gamma | diff expected.txt - ; then echo "same: $m"; else echo "DIFFERENT: $m"; bad=1; fi
+          done
+          exit $bad
+      - name: SysML v2 is valid
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sysml" && cd "$RUNNER_TEMP/sysml"
+          gh release download "$SYSML_TOOLKIT" -R Open-MBEE/sysml-toolkit -p '*x86_64-unknown-linux-musl.tar.gz'
+          echo "$SYSML_TOOLKIT_SHA256  sysmlv2-0.14.0-x86_64-unknown-linux-musl.tar.gz" | sha256sum -c
+          tar xf *.tar.gz
+          tool=$(find . -type f -name sysmlv2 | head -1)
+          git clone -q --depth 1 --branch 2026-10 https://github.com/Systems-Modeling/SysML-v2-Release.git release
+          cd "$GITHUB_WORKSPACE"
+          for f in out/*/*.sysml; do echo "$f"; "$RUNNER_TEMP/sysml/$tool" check --strict "$f" --lib "$RUNNER_TEMP/sysml/release/sysml.library"; done
+          # The check has to be able to fail.
+          echo 'package P { part def }}' > bad.sysml; ! "$RUNNER_TEMP/sysml/$tool" check --strict bad.sysml
+      - name: PlantUML is valid
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy plantuml graphviz > /dev/null
+          mkdir png
+          for f in out/sample.x86_64-linux-gnu out/sample.x86_64-windows-gnu out/unoptimised.x86_64-linux-gnu; do plantuml -charset UTF-8 -tpng -o "$PWD/png" "$f"/*.puml; done
+          ls png | wc -l
+      - name: Mermaid is valid
+        run: |
+          mkdir mermaid && cd mermaid && npm init -y > /dev/null && npm install --no-audit --no-fund mermaid@11 jsdom@26 > /dev/null
+          cp ../scripts/check-mermaid.mjs . && node check-mermaid.mjs ../out/*/*.mmd
