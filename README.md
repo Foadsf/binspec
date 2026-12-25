@@ -42,9 +42,7 @@ int find(int key)
 }
 ```
 
-binspec recovers it from the machine code as this SysML v2 action, and as the PlantUML diagram next to it. (The compiler replaced the `continue` by arithmetic on the sign bit.)
-
-<table><tr><td>
+binspec recovers it from the machine code as this SysML v2 action, and as the PlantUML diagram below it. (The compiler replaced the `continue` by arithmetic on the sign bit.)
 
 ```sysml
 action def fn_1001d80 {
@@ -89,11 +87,7 @@ action def fn_1001d80 {
 
 ```
 
-</td><td>
-
-![Activity diagram of the same function](docs/find.png)
-
-</td></tr></table>
+<img src="docs/find.png" width="393" alt="Activity diagram of the same function">
 
 The complete output also has:
 - **Structure**: format, processor, sections, libraries, imports and exports as parts, ports and connections.
@@ -117,7 +111,7 @@ The complete output also has:
 | `-o FILE`, `--output-dir DIR` | write one format to a file, or all formats to a directory |
 | `--detail interface` | leave out the function bodies |
 | `--function NAME` | only this function, by name or address; Mermaid then shows its control flow |
-| `--max-functions N`, `--timeout SECONDS`, `-j JOBS` | limits; default 120 seconds per function, one process per processor core |
+| `--max-functions N`, `--timeout SECONDS`, `-j JOBS` | limits; default 120 seconds per function, one process per processor core, at most 16 |
 
 `binspec --help` lists the rest. Exit code 0 means that a specification was written, 1 that it was not.
 
