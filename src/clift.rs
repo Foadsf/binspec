@@ -53,6 +53,21 @@ fn type_name(id: &str) -> bool {
         .any(|p| id.strip_prefix(p).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())))
 }
 
+/// `x: }` is not C before C23: a label needs a statement.
+fn end_labels(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut lines = src.lines().peekable();
+    while let Some(l) = lines.next() {
+        out.push_str(l);
+        let label = l.trim_end().strip_suffix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && n != "default");
+        if label && lines.peek().is_some_and(|n| n.trim_start().starts_with('}')) {
+            out.push(';');
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// C cannot be parsed without knowing which names are types: `(T)-x` is a cast or a
 /// subtraction. Writing every type as `struct T` removes the ambiguity.
 fn mark_types(src: &str) -> String {
@@ -116,7 +131,7 @@ struct Ctx<'a> {
 }
 
 pub fn lift(code: &str) -> Result<Lifted> {
-    let src = mark_types(code);
+    let src = mark_types(&end_labels(code));
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_c::LANGUAGE.into())?;
     let tree = parser.parse(&src, None).ok_or_else(|| anyhow!("C parser gave up"))?;
@@ -698,6 +713,13 @@ mod tests {
         assert_eq!(l.parameters[1].ty, "undefined4");
         assert_eq!(l.locals[0].ty, "uint8_t[16]");
         assert_eq!(l.locals[1].ty, "char *");
+    }
+
+    #[test]
+    fn labels_at_the_end_of_a_block() {
+        let l = lift("void fn_1(int4 a)\n{\n do {\n  if (a == 1) goto joined_r0x01;\n  g();\njoined_r0x01:\n } while (a != 0);\n return;\n}\n").unwrap();
+        assert_eq!(l.raw, 0);
+        assert!(matches!(&l.body[0], Stmt::DoWhile { .. }), "{:?}", l.body);
     }
 
     #[test]

@@ -12,6 +12,6 @@ $ chmod +x binspec-linux-x86_64
 $ ./binspec-linux-x86_64 PROGRAM -o program.sysml
 ```
 
-Every file passed the same test on its own system and processor (the Linux ones other than x86 in emulation): five programs analysed, and the output identical to the reference byte for byte. The executables are not signed by a paid certificate, so Windows SmartScreen or macOS Gatekeeper may ask; for macOS, `xattr -d com.apple.quarantine binspec-macos-universal` settles it. `SHA256SUMS` has the checksums.
+Every Windows, Linux and FreeBSD file passed the same test on its own system and processor (Linux other than x86 in emulation): five programs analysed, and the output identical to the reference byte for byte. The macOS file is cross-built and signed on Linux, where its structure, libraries and signature are checked; the [mac-check](https://github.com/Foadsf/binspec/actions/workflows/mac-check.yml) workflow runs the same test on real Macs. The executables are not signed by a paid certificate, so Windows SmartScreen or macOS Gatekeeper may ask; for macOS, `xattr -d com.apple.quarantine binspec-macos-universal` settles it. `SHA256SUMS` has the checksums.
 
 The [README](https://github.com/Foadsf/binspec#how-far-to-trust-it) says what the tool cannot recover.

@@ -75,7 +75,7 @@ fn every_platform_yields_the_same_facts() {
 
 #[test]
 fn output_does_not_depend_on_scheduling() {
-    for name in ["sample.x86_64-windows-gnu", "sample.mips-linux-gnueabi", "sample.aarch64-macos"] {
+    for name in ["sample.x86_64-windows-gnu", "sample.mips-linux-gnueabi", "sample.aarch64-macos", "sample.riscv64-linux-gnu"] {
         for format in ["json", "sysml", "plantuml", "mermaid", "c"] {
             let one = text(&fixture(name), &["-f", format, "-j", "1"]);
             assert_eq!(one, text(&fixture(name), &["-f", format, "-j", "7"]), "{name} {format}");

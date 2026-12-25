@@ -435,6 +435,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     Address entry = s->code(addr);
     fd = s->global()->queryFunction(entry);
     if (fd == nullptr) throw LowlevelError("no function at this address");
+    // Clearing a function keeps these, among them the calls an earlier reading resolved.
+    fd->getOverride() = Override();
     MemoryArchitecture *arch = s->arch.get();
     arch->max_instructions = max_insns;
 

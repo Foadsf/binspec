@@ -318,6 +318,15 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         d.done.retain(|a, _| w.contains(a));
         return Ok(());
     }
+    // A pointer to something that does not decode, and that no proper function calls, is data.
+    let broken = |f: &Found| f.out.error.is_some() || f.out.warnings.iter().any(|w| w.contains("ad instruction"));
+    let called: BTreeSet<u64> = d.done.values().filter(|f| !broken(f)).flat_map(|f| f.out.calls.iter().map(|c| c.0)).collect();
+    let before = d.done.len();
+    d.done.retain(|a, f| p.seeds.contains_key(a) || called.contains(a) || !broken(f));
+    if d.done.len() < before {
+        m.diagnostics.push(format!("{} addresses that looked like functions hold data", before - d.done.len()));
+    }
+
     // Drop functions that were only called from code that turned out to be unreachable.
     let mut live: BTreeSet<u64> = BTreeSet::new();
     let mut work: Vec<u64> = p.seeds.keys().copied().chain(p.pointers.iter().copied()).collect();
