@@ -125,10 +125,11 @@ code_r0x01001e7e:;
 // 0x1001ea0, 263 bytes, recovery: complete
 int32_t main(uint32_t param_1, undefined8 *param_2)
 {
-    char *a0;
     uint32_t uVar1;
-    undefined8 xVar2;
-    uint64_t uVar3;
+    int32_t iVar2;
+    char *pcVar3;
+    uint64_t uVar4;
+    double fVar5;
     undefined8 xStack_58;
     double fStack_50;
     undefined8 xStack_48;
@@ -142,20 +143,20 @@ int32_t main(uint32_t param_1, undefined8 *param_2)
     auStack_38[0] = param_1;
     qsort(auStack_38, 4, 4, fn_1001fb0);
     if (0 < (int32_t)param_1) {
-        uVar3 = 0;
+        uVar4 = 0;
         do {
-            fn_1001cf0(uVar3 & 0xffffffff, param_2[uVar3]);
-            uVar3 = uVar3 + 1;
-        } while (param_1 != uVar3);
+            fn_1001cf0(uVar4 & 0xffffffff, param_2[uVar4]);
+            uVar4 = uVar4 + 1;
+        } while (param_1 != uVar4);
     }
-    a0 = (char *)*param_2;
-    uVar3 = strlen(a0);
-    uVar1 = fn_1001c70(a0, uVar3 & 0xffffffff);
-    printf("crc %08x\n", (uint64_t)uVar1);
-    xVar2 = fn_1001dc0(param_1);
-    uVar1 = fn_1001d80(param_1);
-    fn_1001df0(&xStack_58, 3);
-    printf("%s at %d, mean %f\n", xVar2, (uint64_t)uVar1);
+    pcVar3 = (char *)*param_2;
+    uVar4 = strlen(pcVar3);
+    uVar1 = fn_1001c70(pcVar3, uVar4 & 0xffffffff);
+    printf("crc %08x\n", uVar1);
+    pcVar3 = (char *)fn_1001dc0(param_1);
+    iVar2 = fn_1001d80(param_1);
+    fVar5 = (double)fn_1001df0(&xStack_58, 3);
+    printf("%s at %d, mean %f\n", pcVar3, iVar2, fVar5);
     return data_1004270 + auStack_38[0];
 }
 

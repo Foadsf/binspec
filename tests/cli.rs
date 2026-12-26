@@ -187,3 +187,44 @@ fn errors_are_reported() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("cannot read"));
     assert_eq!(run(&fixture("sample.x86_64-linux-gnu"), &["--function", "nope"]).status.code(), Some(1));
 }
+
+#[test]
+fn data_imports_are_distinguished_from_functions() {
+    let m = json(&fixture("sample.x86_64-linux-gnu"), &[]);
+    let imports = m["imports"].as_array().unwrap();
+    let stderr = imports.iter().find(|i| i["name"] == "stderr").expect("stderr import");
+    assert_eq!(stderr["kind"], "data");
+    let malloc = imports.iter().find(|i| i["name"] == "malloc").expect("malloc import");
+    assert_eq!(malloc["kind"], "function");
+    let sysml = text(&fixture("sample.x86_64-linux-gnu"), &["-f", "sysml"]);
+    assert!(sysml.contains("attribute def stderr :> unknown"), "expected data import attribute in SysML");
+    assert!(!sysml.contains("action def stderr"), "stderr must not be an action def");
+}
+
+#[test]
+fn format_string_variadic_arguments_are_recovered() {
+    for name in ["sample.x86_64-linux-gnu", "sample.aarch64-macos"] {
+        let m = json(&fixture(name), &[]);
+        let main = m["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["strings"].to_string().contains("crc %08x"))
+            .unwrap_or_else(|| panic!("{name}: no main"));
+        let body = main["body"].to_string();
+        assert!(body.contains("\"crc %08x\\n\""), "{name}");
+        // Find printf calls and check their argument counts (2 for crc, 4 for shape/pos/mean).
+        let mut counts = Vec::new();
+        for stmt in main["body"].as_array().unwrap() {
+            if let Some(call) = stmt.get("call") {
+                if call["target"].get("import").and_then(Value::as_str) == Some("printf") {
+                    counts.push(call["arguments"].as_array().unwrap().len());
+                }
+            }
+        }
+        assert_eq!(counts, [2, 4], "{name}: printf arg counts {counts:?}");
+    }
+    // Mach-O __DATA_CONST,__const pointer table is preserved in constants.
+    let mac = json(&fixture("sample.aarch64-macos"), &[]);
+    assert!(mac["constants"].as_array().unwrap().len() >= 2, "expected __const table on aarch64-macos");
+}

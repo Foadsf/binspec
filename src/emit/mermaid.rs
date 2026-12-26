@@ -100,7 +100,11 @@ pub fn render(m: &Model) -> String {
     for (k, (l, list)) in libraries.iter().enumerate() {
         let _ = writeln!(o, "  subgraph l{k}[\"{}\"]", text(l));
         for (i, x) in list {
-            let _ = writeln!(o, "    i{i}[/\"{}\"/]", text(&x.name));
+            if x.kind == "data" {
+                let _ = writeln!(o, "    i{i}[(\"{}\")]", text(&x.name));
+            } else {
+                let _ = writeln!(o, "    i{i}[/\"{}\"/]", text(&x.name));
+            }
         }
         let _ = writeln!(o, "  end");
     }

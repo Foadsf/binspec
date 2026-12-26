@@ -59,60 +59,76 @@ pub fn read(data: &[u8], p: &mut Program, o: &LoadOptions, pdb: Option<&str>) ->
     let Some(inner) = crate::image::object_bytes(data, o) else { return Ok(info) };
     let Ok(f) = object::File::parse(inner) else { return Ok(info) };
     if let Some(path) = pdb {
-        read_pdb(path, &f, p).with_context(|| format!("cannot use '{path}'"))?;
+        read_pdb(path, &f, p, &mut info).with_context(|| format!("cannot use '{path}'"))?;
     } else if let Ok(Some(cv)) = f.pdb_info() {
         let path = String::from_utf8_lossy(cv.path()).into_owned();
         let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
         p.notes.push(format!("names are in a separate file, '{name}'; if you have it, pass it with --pdb"));
     }
     if p.kind == "relocatable_object" {
-        if f.section_by_name(".debug_info").is_some() {
+        if crate::image::section_by_name(&f, ".debug_info").is_some() {
             p.notes.push("debug information of relocatable objects is not used; link the program first".into());
         }
         return Ok(info);
     }
-    if f.section_by_name(".debug_info").is_some() {
+    if crate::image::section_by_name(&f, ".debug_info").is_some() {
         let endian = if p.big { RunTimeEndian::Big } else { RunTimeEndian::Little };
         let sections = gimli::DwarfSections::load(|id| -> Result<Cow<[u8]>, gimli::Error> {
-            Ok(f.section_by_name(id.name()).and_then(|s| s.uncompressed_data().ok()).unwrap_or_default())
+            Ok(crate::image::section_by_name(&f, id.name()).and_then(|s| s.uncompressed_data().ok()).unwrap_or_default())
         })?;
         let dwarf = sections.borrow(|s| EndianSlice::new(s.as_ref(), endian));
         read_dwarf(&dwarf, p, &mut info);
-        info.types.sort();
-        info.types.dedup();
     }
+    info.types.sort();
+    info.types.dedup();
     Ok(info)
+}
+
+#[derive(Clone, Copy)]
+struct DieRef {
+    unit: usize,
+    offset: UnitOffset,
 }
 
 struct Names<'a, 'b> {
     dwarf: &'b gimli::Dwarf<R<'a>>,
-    unit: &'b Unit<'a>,
+    units: &'b [Unit<'a>],
 }
 
 impl<'a> Names<'a, '_> {
-    fn string(&self, e: &gimli::DebuggingInformationEntry<R<'a>>, at: gimli::DwAt) -> Option<String> {
+    fn unit(&self, u: usize) -> &Unit<'a> {
+        &self.units[u]
+    }
+
+    fn string(&self, u: usize, e: &gimli::DebuggingInformationEntry<R<'a>>, at: gimli::DwAt) -> Option<String> {
         let v = e.attr_value(at)?;
-        let s = self.dwarf.attr_string(self.unit, v).ok()?;
+        let s = self.dwarf.attr_string(self.unit(u), v).ok()?;
         Some(s.to_string_lossy().into_owned())
     }
 
-    fn reference(e: &gimli::DebuggingInformationEntry<R<'a>>, at: gimli::DwAt) -> Option<UnitOffset> {
+    fn reference(&self, u: usize, e: &gimli::DebuggingInformationEntry<R<'a>>, at: gimli::DwAt) -> Option<DieRef> {
         match e.attr_value(at)? {
-            AttributeValue::UnitRef(o) => Some(o),
+            AttributeValue::UnitRef(offset) => Some(DieRef { unit: u, offset }),
+            AttributeValue::DebugInfoRef(dio) => self
+                .units
+                .iter()
+                .enumerate()
+                .find_map(|(idx, unit)| dio.to_unit_offset(&unit.header).map(|offset| DieRef { unit: idx, offset })),
             _ => None,
         }
     }
 
     /// (readable name, name in the decompiler's dialect)
-    fn ty(&self, at: Option<UnitOffset>, depth: u32) -> (String, Option<String>) {
-        let Some(o) = at else { return ("void".into(), Some("void".into())) };
+    fn ty(&self, at: Option<DieRef>, depth: u32) -> (String, Option<String>) {
+        let Some(r) = at else { return ("void".into(), Some("void".into())) };
         if depth > 12 {
             return ("...".into(), None);
         }
-        let Ok(e) = self.unit.entry(o) else { return ("?".into(), None) };
-        let name = self.string(&e, gimli::DW_AT_name);
+        let unit = self.unit(r.unit);
+        let Ok(e) = unit.entry(r.offset) else { return ("?".into(), None) };
+        let name = self.string(r.unit, &e, gimli::DW_AT_name);
         let size = e.attr_value(gimli::DW_AT_byte_size).and_then(|v| v.udata_value()).unwrap_or(0);
-        let inner = || self.ty(Self::reference(&e, gimli::DW_AT_type), depth + 1);
+        let inner = || self.ty(self.reference(r.unit, &e, gimli::DW_AT_type), depth + 1);
         match e.tag() {
             gimli::DW_TAG_base_type => {
                 let simple = match e.attr_value(gimli::DW_AT_encoding) {
@@ -152,7 +168,7 @@ impl<'a> Names<'a, '_> {
             gimli::DW_TAG_union_type => (format!("union {}", name.unwrap_or_else(|| "(anonymous)".into())), None),
             gimli::DW_TAG_array_type => {
                 let mut dims = String::new();
-                if let Ok(mut t) = self.unit.entries_tree(Some(o)) {
+                if let Ok(mut t) = unit.entries_tree(Some(r.offset)) {
                     if let Ok(root) = t.root() {
                         let mut it = root.children();
                         while let Ok(Some(c)) = it.next() {
@@ -178,11 +194,16 @@ fn is_record(t: DwTag) -> bool {
 }
 
 fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
+    let mut all_units = Vec::new();
+    let mut headers = dwarf.units();
+    while let Ok(Some(h)) = headers.next() {
+        if let Ok(unit) = dwarf.unit(h) {
+            all_units.push(unit);
+        }
+    }
+    let n = Names { dwarf, units: &all_units };
     let mut found: Vec<(u64, Option<u64>, DebugFn)> = Vec::new();
-    let mut units = dwarf.units();
-    while let Ok(Some(h)) = units.next() {
-        let Ok(unit) = dwarf.unit(h) else { continue };
-        let n = Names { dwarf, unit: &unit };
+    for (u, unit) in all_units.iter().enumerate() {
         let mut it = unit.entries();
         // Offsets first: the cursor cannot be used while children are read.
         let mut subs = Vec::new();
@@ -195,12 +216,12 @@ fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
             }
         }
         for o in subs {
-            if let Some(f) = function(&n, o) {
+            if let Some(f) = function(&n, DieRef { unit: u, offset: o }) {
                 found.push(f);
             }
         }
         for o in records {
-            if let Some(t) = record(&n, o) {
+            if let Some(t) = record(&n, DieRef { unit: u, offset: o }) {
                 info.types.push(t);
             }
         }
@@ -214,24 +235,26 @@ fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
     }
 }
 
-fn function(n: &Names, o: UnitOffset) -> Option<(u64, Option<u64>, DebugFn)> {
-    let mut tree = n.unit.entries_tree(Some(o)).ok()?;
+fn function(n: &Names, r: DieRef) -> Option<(u64, Option<u64>, DebugFn)> {
+    let unit = n.unit(r.unit);
+    let mut tree = unit.entries_tree(Some(r.offset)).ok()?;
     let root = tree.root().ok()?;
     let e = root.entry();
-    let low = n.dwarf.attr_address(n.unit, e.attr_value(gimli::DW_AT_low_pc)?).ok()??;
+    let low = n.dwarf.attr_address(unit, e.attr_value(gimli::DW_AT_low_pc)?).ok()??;
     let size = match e.attr_value(gimli::DW_AT_high_pc) {
         Some(AttributeValue::Udata(u)) => Some(u),
-        Some(v) => v.udata_value().or_else(|| n.dwarf.attr_address(n.unit, v).ok().flatten().map(|h| h.wrapping_sub(low))),
+        Some(v) => v.udata_value().or_else(|| n.dwarf.attr_address(unit, v).ok().flatten().map(|h| h.wrapping_sub(low))),
         None => None,
     };
-    // Out-of-line copies refer to the declaration that has the name and types.
-    let origin = Names::reference(e, gimli::DW_AT_abstract_origin).or(Names::reference(e, gimli::DW_AT_specification));
-    let origin = origin.and_then(|o| n.unit.entry(o).ok());
-    let mut name = n.string(e, gimli::DW_AT_name);
-    let mut ret = Names::reference(e, gimli::DW_AT_type);
-    if let Some(s) = &origin {
-        name = name.or_else(|| n.string(s, gimli::DW_AT_name));
-        ret = ret.or_else(|| Names::reference(s, gimli::DW_AT_type));
+    // Out-of-line copies refer to the declaration that has the name and types (possibly in another CU).
+    let origin_ref = n.reference(r.unit, e, gimli::DW_AT_abstract_origin).or_else(|| n.reference(r.unit, e, gimli::DW_AT_specification));
+    let mut name = n.string(r.unit, e, gimli::DW_AT_name);
+    let mut ret = n.reference(r.unit, e, gimli::DW_AT_type);
+    if let Some(or) = origin_ref {
+        if let Ok(s) = n.unit(or.unit).entry(or.offset) {
+            name = name.or_else(|| n.string(or.unit, &s, gimli::DW_AT_name));
+            ret = ret.or_else(|| n.reference(or.unit, &s, gimli::DW_AT_type));
+        }
     }
     let (returns, rs) = n.ty(ret, 0);
     let mut parameters = Vec::new();
@@ -245,9 +268,16 @@ fn function(n: &Names, o: UnitOffset) -> Option<(u64, Option<u64>, DebugFn)> {
         if c.tag() != gimli::DW_TAG_formal_parameter {
             continue;
         }
-        let from = Names::reference(c, gimli::DW_AT_abstract_origin).and_then(|o| n.unit.entry(o).ok());
-        let pname = n.string(c, gimli::DW_AT_name).or_else(|| n.string(from.as_ref()?, gimli::DW_AT_name));
-        let t = Names::reference(c, gimli::DW_AT_type).or_else(|| Names::reference(from.as_ref()?, gimli::DW_AT_type));
+        let from_ref = n.reference(r.unit, c, gimli::DW_AT_abstract_origin);
+        let from = from_ref.and_then(|fr| Some((fr.unit, n.unit(fr.unit).entry(fr.offset).ok()?)));
+        let pname = n.string(r.unit, c, gimli::DW_AT_name).or_else(|| {
+            let (fu, fe) = from.as_ref()?;
+            n.string(*fu, fe, gimli::DW_AT_name)
+        });
+        let t = n.reference(r.unit, c, gimli::DW_AT_type).or_else(|| {
+            let (fu, fe) = from.as_ref()?;
+            n.reference(*fu, fe, gimli::DW_AT_type)
+        });
         let (ty, s) = n.ty(t, 0);
         match (s, &mut simple) {
             (Some(s), Some(v)) if t.is_some() => v.push(s),
@@ -259,12 +289,13 @@ fn function(n: &Names, o: UnitOffset) -> Option<(u64, Option<u64>, DebugFn)> {
     Some((low, size, DebugFn { declared: Declared { name: name?, returns, parameters }, simple }))
 }
 
-fn record(n: &Names, o: UnitOffset) -> Option<TypeDef> {
-    let mut tree = n.unit.entries_tree(Some(o)).ok()?;
+fn record(n: &Names, r: DieRef) -> Option<TypeDef> {
+    let unit = n.unit(r.unit);
+    let mut tree = unit.entries_tree(Some(r.offset)).ok()?;
     let root = tree.root().ok()?;
     let e = root.entry();
     let mut t = TypeDef {
-        name: n.string(e, gimli::DW_AT_name)?,
+        name: n.string(r.unit, e, gimli::DW_AT_name)?,
         kind: match e.tag() {
             gimli::DW_TAG_union_type => "union",
             gimli::DW_TAG_enumeration_type => "enum",
@@ -282,16 +313,24 @@ fn record(n: &Names, o: UnitOffset) -> Option<TypeDef> {
                 if c.attr_value(gimli::DW_AT_external).is_some() {
                     continue; // static member
                 }
+                let offset = match c.attr_value(gimli::DW_AT_data_member_location) {
+                    Some(AttributeValue::Exprloc(expr)) => match expr.operations(unit.encoding()).next() {
+                        Ok(Some(gimli::Operation::PlusConstant { value })) => value,
+                        _ => 0,
+                    },
+                    Some(v) => v.udata_value().unwrap_or(0),
+                    None => 0,
+                };
                 t.fields.push(Field {
-                    name: n.string(c, gimli::DW_AT_name).unwrap_or_else(|| "(anonymous)".into()),
-                    ty: n.ty(Names::reference(c, gimli::DW_AT_type), 0).0,
-                    offset: c.attr_value(gimli::DW_AT_data_member_location).and_then(|v| v.udata_value()).unwrap_or(0),
+                    name: n.string(r.unit, c, gimli::DW_AT_name).unwrap_or_else(|| "(anonymous)".into()),
+                    ty: n.ty(n.reference(r.unit, c, gimli::DW_AT_type), 0).0,
+                    offset,
                 });
             }
             gimli::DW_TAG_enumerator => {
                 let v = c.attr_value(gimli::DW_AT_const_value);
                 let v = v.and_then(|v| v.sdata_value().or_else(|| v.udata_value().map(|u| u as i64))).unwrap_or(0);
-                t.values.push((n.string(c, gimli::DW_AT_name)?, v));
+                t.values.push((n.string(r.unit, c, gimli::DW_AT_name)?, v));
             }
             _ => {}
         }
@@ -299,7 +338,213 @@ fn record(n: &Names, o: UnitOffset) -> Option<TypeDef> {
     Some(t)
 }
 
-fn read_pdb(path: &str, f: &object::File, p: &mut Program) -> Result<()> {
+fn pdb_variant(v: pdb2::Variant) -> i64 {
+    match v {
+        pdb2::Variant::U8(x) => x as i64,
+        pdb2::Variant::U16(x) => x as i64,
+        pdb2::Variant::U32(x) => x as i64,
+        pdb2::Variant::U64(x) => x as i64,
+        pdb2::Variant::I8(x) => x as i64,
+        pdb2::Variant::I16(x) => x as i64,
+        pdb2::Variant::I32(x) => x as i64,
+        pdb2::Variant::I64(x) => x,
+    }
+}
+
+fn pdb_primitive(p: pdb2::PrimitiveType) -> (&'static str, Option<&'static str>, u64) {
+    use pdb2::PrimitiveKind::*;
+    match p.kind {
+        Void | NoType => ("void", Some("void"), 0),
+        Bool8 => ("bool", Some("bool"), 1),
+        Bool16 => ("uint16_t", Some("uint2"), 2),
+        Bool32 => ("int32_t", Some("int4"), 4),
+        Bool64 => ("int64_t", Some("int8"), 8),
+        Char | RChar | Char8 => ("char", Some("char"), 1),
+        UChar | U8 => ("unsigned char", Some("uint1"), 1),
+        I8 => ("signed char", Some("int1"), 1),
+        WChar | RChar16 => ("wchar_t", Some("wchar2"), 2),
+        RChar32 => ("char32_t", Some("wchar4"), 4),
+        Short | I16 => ("short", Some("int2"), 2),
+        UShort | U16 => ("unsigned short", Some("uint2"), 2),
+        Long | I32 | HRESULT => ("int", Some("int4"), 4),
+        ULong | U32 => ("unsigned int", Some("uint4"), 4),
+        Quad | I64 => ("long long", Some("int8"), 8),
+        UQuad | U64 => ("unsigned long long", Some("uint8"), 8),
+        Octa | I128 => ("int128_t", None, 16),
+        UOcta | U128 => ("uint128_t", None, 16),
+        F32 | F32PP => ("float", Some("float4"), 4),
+        F64 => ("double", Some("float8"), 8),
+        F80 => ("long double", None, 10),
+        F128 => ("float128", None, 16),
+        _ => ("?", None, 0),
+    }
+}
+
+fn pdb_type_size(finder: &pdb2::TypeFinder<'_>, idx: pdb2::TypeIndex, bits: u32, depth: u32) -> Option<u64> {
+    if depth > 12 {
+        return None;
+    }
+    let data = finder.find(idx).ok()?.parse().ok()?;
+    match data {
+        pdb2::TypeData::Primitive(p) => {
+            if p.indirection.is_some() {
+                Some((bits / 8) as u64)
+            } else {
+                let s = pdb_primitive(p).2;
+                (s > 0).then_some(s)
+            }
+        }
+        pdb2::TypeData::Pointer(_) => Some((bits / 8) as u64),
+        pdb2::TypeData::Modifier(m) => pdb_type_size(finder, m.underlying_type, bits, depth + 1),
+        pdb2::TypeData::Alias(a) => pdb_type_size(finder, a.underlying_type, bits, depth + 1),
+        pdb2::TypeData::Class(c) => Some(c.size),
+        pdb2::TypeData::Union(u) => Some(u.size),
+        pdb2::TypeData::Enumeration(e) => pdb_type_size(finder, e.underlying_type, bits, depth + 1),
+        pdb2::TypeData::Array(a) => a.dimensions.last().map(|&d| d as u64),
+        pdb2::TypeData::Bitfield(b) => pdb_type_size(finder, b.underlying_type, bits, depth + 1),
+        _ => None,
+    }
+}
+
+fn pdb_type(finder: &pdb2::TypeFinder<'_>, idx: pdb2::TypeIndex, bits: u32, depth: u32) -> (String, Option<String>) {
+    if depth > 12 {
+        return ("...".into(), None);
+    }
+    let Ok(item) = finder.find(idx) else { return ("?".into(), None) };
+    let Ok(data) = item.parse() else { return ("?".into(), None) };
+    match data {
+        pdb2::TypeData::Primitive(p) => {
+            let (name, simple, _) = pdb_primitive(p);
+            if p.indirection.is_some() {
+                let base = simple.unwrap_or("void");
+                (format!("{name} *"), Some(format!("{base} *")))
+            } else {
+                (name.into(), simple.map(String::from))
+            }
+        }
+        pdb2::TypeData::Pointer(ptr) => {
+            let (n, s) = pdb_type(finder, ptr.underlying_type, bits, depth + 1);
+            let sep = if n.ends_with('*') { "" } else { " " };
+            let mark = if ptr.attributes.is_reference() { "&" } else { "*" };
+            (format!("{n}{sep}{mark}"), Some(format!("{} *", s.unwrap_or_else(|| "void".into()))))
+        }
+        pdb2::TypeData::Modifier(m) => {
+            let (n, s) = pdb_type(finder, m.underlying_type, bits, depth + 1);
+            let q = if m.constant { "const " } else { "" };
+            (format!("{q}{n}"), s)
+        }
+        pdb2::TypeData::Class(c) => (format!("struct {}", c.name.to_string()), None),
+        pdb2::TypeData::Union(u) => (format!("union {}", u.name.to_string()), None),
+        pdb2::TypeData::Enumeration(e) => {
+            let sz = pdb_type_size(finder, e.underlying_type, bits, depth + 1).unwrap_or(4);
+            (format!("enum {}", e.name.to_string()), matches!(sz, 1 | 2 | 4 | 8).then(|| format!("uint{sz}")))
+        }
+        pdb2::TypeData::Array(a) => {
+            let (elem, _) = pdb_type(finder, a.element_type, bits, depth + 1);
+            let mut denom = a.stride.map(|s| s as u64).or_else(|| pdb_type_size(finder, a.element_type, bits, depth + 1)).unwrap_or(0);
+            let mut dims = Vec::new();
+            for &byte_size in &a.dimensions {
+                if denom > 0 && (byte_size as u64) >= denom {
+                    dims.push(format!("[{}]", byte_size as u64 / denom));
+                    denom = byte_size as u64;
+                } else {
+                    dims.push("[]".into());
+                }
+            }
+            dims.reverse();
+            (format!("{elem}{}", dims.concat()), None)
+        }
+        pdb2::TypeData::Alias(a) => {
+            let (_, s) = pdb_type(finder, a.underlying_type, bits, depth + 1);
+            (a.name.to_string().into_owned(), s)
+        }
+        pdb2::TypeData::Bitfield(b) => pdb_type(finder, b.underlying_type, bits, depth + 1),
+        pdb2::TypeData::Procedure(_) | pdb2::TypeData::MemberFunction(_) => ("function".into(), None),
+        _ => ("?".into(), None),
+    }
+}
+
+fn pdb_fields(finder: &pdb2::TypeFinder<'_>, mut idx: pdb2::TypeIndex, bits: u32, fields: &mut Vec<Field>, values: &mut Vec<(String, i64)>) {
+    for _ in 0..64 {
+        let Ok(item) = finder.find(idx) else { break };
+        let Ok(pdb2::TypeData::FieldList(list)) = item.parse() else { break };
+        for entry in list.fields {
+            match entry {
+                pdb2::TypeData::Member(m) => {
+                    fields.push(Field {
+                        name: m.name.to_string().into_owned(),
+                        ty: pdb_type(finder, m.field_type, bits, 0).0,
+                        offset: m.offset,
+                    });
+                }
+                pdb2::TypeData::Enumerate(ev) => {
+                    values.push((ev.name.to_string().into_owned(), pdb_variant(ev.value)));
+                }
+                _ => {}
+            }
+        }
+        match list.continuation {
+            Some(next) => idx = next,
+            None => break,
+        }
+    }
+}
+
+fn pdb_signature(
+    tpi: &pdb2::TypeFinder<'_>,
+    ipi: Option<&pdb2::IdFinder<'_>>,
+    type_index: pdb2::TypeIndex,
+    is_id: bool,
+    name: String,
+    param_names: &[String],
+    bits: u32,
+) -> Option<DebugFn> {
+    let proc_type = if is_id {
+        let id = ipi?.find(pdb2::IdIndex(type_index.0)).ok()?.parse().ok()?;
+        match id {
+            pdb2::IdData::Function(f) => f.function_type,
+            pdb2::IdData::MemberFunction(f) => f.function_type,
+            _ => return None,
+        }
+    } else {
+        type_index
+    };
+    let (ret_idx, arg_list) = match tpi.find(proc_type).ok()?.parse().ok()? {
+        pdb2::TypeData::Procedure(p) => (p.return_type, p.argument_list),
+        pdb2::TypeData::MemberFunction(m) => (Some(m.return_type), m.argument_list),
+        _ => return None,
+    };
+    let (returns, rs) = match ret_idx {
+        Some(r) => pdb_type(tpi, r, bits, 0),
+        None => ("void".into(), Some("void".into())),
+    };
+    let arg_types = match tpi.find(arg_list).ok()?.parse().ok()? {
+        pdb2::TypeData::ArgumentList(al) => al.arguments,
+        _ => Vec::new(),
+    };
+    let mut parameters = Vec::new();
+    let mut simple = Some(Vec::new());
+    for (i, a) in arg_types.into_iter().enumerate() {
+        // A trailing `NoType` marks C variadic `...` in CodeView argument lists.
+        if let Ok(item) = tpi.find(a) {
+            if matches!(item.parse(), Ok(pdb2::TypeData::Primitive(p)) if p.kind == pdb2::PrimitiveKind::NoType && p.indirection.is_none()) {
+                simple = None;
+                continue;
+            }
+        }
+        let (ty, s) = pdb_type(tpi, a, bits, 0);
+        match (s, &mut simple) {
+            (Some(s), Some(v)) => v.push(s),
+            _ => simple = None,
+        }
+        let pname = param_names.get(i).cloned().unwrap_or_default();
+        parameters.push(Variable { name: pname, ty });
+    }
+    let simple = simple.zip(rs).map(|(p, r)| (r, p));
+    Some(DebugFn { declared: Declared { name, returns, parameters }, simple })
+}
+
+fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo) -> Result<()> {
     use pdb2::{FallibleIterator, SymbolData};
     let mut pdb = pdb2::PDB::open(std::fs::File::open(path)?)?;
     let info = pdb.pdb_information()?;
@@ -309,26 +554,123 @@ fn read_pdb(path: &str, f: &object::File, p: &mut Program) -> Result<()> {
             anyhow::bail!("this PDB belongs to a different build");
         }
     }
+    let tpi = pdb.type_information()?;
+    let mut type_finder = tpi.finder();
+    {
+        let mut iter = tpi.iter();
+        while let Some(_) = iter.next()? {
+            type_finder.update(&iter);
+        }
+    }
+    let ipi = pdb.id_information().ok();
+    let mut id_finder = ipi.as_ref().map(|i| i.finder());
+    if let (Some(ipi), Some(finder)) = (ipi.as_ref(), id_finder.as_mut()) {
+        let mut iter = ipi.iter();
+        while let Some(_) = iter.next()? {
+            finder.update(&iter);
+        }
+    }
+    // Extract struct, union and enum definitions from the TPI stream.
+    {
+        let mut iter = tpi.iter();
+        while let Some(typ) = iter.next()? {
+            match typ.parse() {
+                Ok(pdb2::TypeData::Class(c)) if !c.properties.forward_reference() && !c.name.is_empty() => {
+                    let Some(fields_idx) = c.fields else { continue };
+                    let mut fields = Vec::new();
+                    let mut values = Vec::new();
+                    pdb_fields(&type_finder, fields_idx, p.bits, &mut fields, &mut values);
+                    debug.types.push(TypeDef { name: c.name.to_string().into_owned(), kind: "struct", size: c.size, fields, values });
+                }
+                Ok(pdb2::TypeData::Union(u)) if !u.properties.forward_reference() && !u.name.is_empty() => {
+                    let mut fields = Vec::new();
+                    let mut values = Vec::new();
+                    pdb_fields(&type_finder, u.fields, p.bits, &mut fields, &mut values);
+                    debug.types.push(TypeDef { name: u.name.to_string().into_owned(), kind: "union", size: u.size, fields, values });
+                }
+                Ok(pdb2::TypeData::Enumeration(e)) if !e.properties.forward_reference() && !e.name.is_empty() => {
+                    let mut fields = Vec::new();
+                    let mut values = Vec::new();
+                    pdb_fields(&type_finder, e.fields, p.bits, &mut fields, &mut values);
+                    let size = pdb_type_size(&type_finder, e.underlying_type, p.bits, 0).unwrap_or(4);
+                    debug.types.push(TypeDef { name: e.name.to_string().into_owned(), kind: "enum", size, fields, values });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    const S_LPROC32_ID: u16 = 0x1146;
+    const S_GPROC32_ID: u16 = 0x1147;
+    const S_LPROC32_DPC_ID: u16 = 0x1156;
+    struct ActiveProc {
+        addr: u64,
+        name: String,
+        type_index: pdb2::TypeIndex,
+        is_id: bool,
+        params: Vec<String>,
+        scope_depth: usize,
+    }
+
     let base = f.relative_address_base();
     let map = pdb.address_map()?;
-    let mut add = |data: SymbolData| {
-        let (name, off, size) = match data {
-            SymbolData::Public(s) if s.function => (s.name.to_string(), s.offset, None),
-            SymbolData::Procedure(s) => (s.name.to_string(), s.offset, Some(s.len as u64)),
-            _ => return,
-        };
-        if let Some(rva) = off.to_rva(&map) {
-            p.seed(base + rva.0 as u64, Some(name.into_owned()), size, "debug_info");
-        }
-    };
     let dbi = pdb.debug_information()?;
     let mut modules = dbi.modules()?;
     while let Some(m) = modules.next()? {
         let Some(mi) = pdb.module_info(&m)? else { continue };
         let mut it = mi.symbols()?;
+        let mut active: Option<ActiveProc> = None;
         while let Some(s) = it.next()? {
-            if let Ok(d) = s.parse() {
-                add(d);
+            let raw_kind = s.raw_kind();
+            let Ok(d) = s.parse() else { continue };
+            match d {
+                SymbolData::Public(sym) if sym.function => {
+                    if let Some(rva) = sym.offset.to_rva(&map) {
+                        p.seed(base + rva.0 as u64, Some(sym.name.to_string().into_owned()), None, "debug_info");
+                    }
+                }
+                SymbolData::Procedure(proc_sym) => {
+                    if let Some(rva) = proc_sym.offset.to_rva(&map) {
+                        let addr = base + rva.0 as u64;
+                        let name = proc_sym.name.to_string().into_owned();
+                        p.seed(addr, Some(name.clone()), Some(proc_sym.len as u64), "debug_info");
+                        let is_id = matches!(raw_kind, S_LPROC32_ID | S_GPROC32_ID | S_LPROC32_DPC_ID);
+                        active = Some(ActiveProc { addr, name, type_index: proc_sym.type_index, is_id, params: Vec::new(), scope_depth: 0 });
+                    }
+                }
+                SymbolData::Local(l) => {
+                    if let Some(a) = active.as_mut().filter(|a| a.scope_depth == 0 && l.flags.isparam) {
+                        a.params.push(l.name.to_string().into_owned());
+                    }
+                }
+                SymbolData::Block(_) | SymbolData::InlineSite(_) => {
+                    if let Some(a) = active.as_mut() {
+                        a.scope_depth += 1;
+                    }
+                }
+                SymbolData::ScopeEnd | SymbolData::InlineSiteEnd => {
+                    if let Some(a) = active.as_mut() {
+                        if a.scope_depth > 0 {
+                            a.scope_depth -= 1;
+                        } else if let Some(done) = active.take() {
+                            if p.is_code(done.addr) {
+                                if let Some(df) = pdb_signature(&type_finder, id_finder.as_ref(), done.type_index, done.is_id, done.name, &done.params, p.bits) {
+                                    debug.functions.entry(done.addr).or_insert(df);
+                                }
+                            }
+                        }
+                    }
+                }
+                SymbolData::ProcedureEnd => {
+                    if let Some(done) = active.take() {
+                        if p.is_code(done.addr) {
+                            if let Some(df) = pdb_signature(&type_finder, id_finder.as_ref(), done.type_index, done.is_id, done.name, &done.params, p.bits) {
+                                debug.functions.entry(done.addr).or_insert(df);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -336,9 +678,97 @@ fn read_pdb(path: &str, f: &object::File, p: &mut Program) -> Result<()> {
     let mut it = globals.iter();
     while let Some(s) = it.next()? {
         if let Ok(d) = s.parse() {
-            add(d);
+            let (name, off, size) = match d {
+                SymbolData::Public(s) if s.function => (s.name.to_string(), s.offset, None),
+                SymbolData::Procedure(s) => (s.name.to_string(), s.offset, Some(s.len as u64)),
+                _ => continue,
+            };
+            if let Some(rva) = off.to_rva(&map) {
+                p.seed(base + rva.0 as u64, Some(name.into_owned()), size, "debug_info");
+            }
         }
     }
     p.stripped = false;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dwarf_cross_cu_debug_info_ref_resolves_types() {
+        // Minimal DWARF v4 with two compilation units:
+        // CU 0 defines `int` (DW_TAG_base_type, 4 bytes, signed) at .debug_info offset 12.
+        // CU 1 defines `subprogram` `foo` at 0x1000 whose DW_AT_type uses DW_FORM_ref_addr -> 12.
+        let abbrev: Vec<u8> = vec![
+            // Table 1 (at offset 0):
+            1, 0x11, 1, 0, 0, // abbrev 1: DW_TAG_compile_unit, has_children=1, no attrs
+            2, 0x24, 0, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, // abbrev 2: DW_TAG_base_type (name:str, byte_size:data1, encoding:data1)
+            3, 0x2e, 0, 0x03, 0x08, 0x11, 0x01, 0x49, 0x10, 0, 0, // abbrev 3: DW_TAG_subprogram (name:str, low_pc:addr, type:ref_addr)
+            0, // end of table
+        ];
+        // CU 0 header (11 bytes): length(4)=12, version(2)=4, abbrev_off(4)=0, addr_size(1)=8
+        // Body (12 bytes):
+        //   offset 11: abbrev 1 (CU)
+        //   offset 12: abbrev 2 (base_type), "int\0" (4), size=4 (1), DW_ATE_signed=5 (1)
+        //   offset 19: 0 (end children of CU 0)
+        // Wait: total body = 1 + 1 + 4 + 1 + 1 + 1 = 9 bytes; unit_length = 2 + 4 + 1 + 9 = 16.
+        let mut info_sec = Vec::new();
+        // CU 0
+        info_sec.extend_from_slice(&16u32.to_le_bytes()); // unit_length
+        info_sec.extend_from_slice(&4u16.to_le_bytes()); // version 4
+        info_sec.extend_from_slice(&0u32.to_le_bytes()); // abbrev_offset 0
+        info_sec.push(8); // address_size 8
+        info_sec.push(1); // offset 11: DW_TAG_compile_unit
+        let base_type_off = info_sec.len() as u32; // offset 12
+        info_sec.push(2); // DW_TAG_base_type
+        info_sec.extend_from_slice(b"int\0");
+        info_sec.push(4); // byte_size = 4
+        info_sec.push(5); // DW_ATE_signed = 5
+        info_sec.push(0); // end of CU 0 children
+
+        // CU 1: body = abbrev 1 (1) + abbrev 3 (1) + "foo\0" (4) + low_pc(8) + ref_addr(4) + end(1) = 19; unit_length = 7 + 19 = 26
+        info_sec.extend_from_slice(&26u32.to_le_bytes());
+        info_sec.extend_from_slice(&4u16.to_le_bytes());
+        info_sec.extend_from_slice(&0u32.to_le_bytes());
+        info_sec.push(8);
+        info_sec.push(1); // DW_TAG_compile_unit
+        info_sec.push(3); // DW_TAG_subprogram
+        info_sec.extend_from_slice(b"foo\0");
+        info_sec.extend_from_slice(&0x1000u64.to_le_bytes()); // low_pc
+        info_sec.extend_from_slice(&base_type_off.to_le_bytes()); // DW_FORM_ref_addr (4 bytes in 32-bit DWARF)
+        info_sec.push(0); // end of CU 1 children
+
+        let sections = gimli::DwarfSections::load(|id| -> Result<Cow<[u8]>, gimli::Error> {
+            Ok(match id {
+                gimli::SectionId::DebugInfo => Cow::Borrowed(&info_sec),
+                gimli::SectionId::DebugAbbrev => Cow::Borrowed(&abbrev),
+                _ => Cow::Borrowed(&[]),
+            })
+        })
+        .unwrap();
+        let dwarf = sections.borrow(|s| EndianSlice::new(s.as_ref(), RunTimeEndian::Little));
+        let mut p = Program {
+            format: "ELF".into(),
+            arch: "x86_64".into(),
+            bits: 64,
+            segments: vec![crate::image::Segment { addr: 0x1000, size: 64, data: vec![0xc3; 64], write: false, exec: true }],
+            ..Default::default()
+        };
+        let mut dbg = DebugInfo::default();
+        read_dwarf(&dwarf, &mut p, &mut dbg);
+        let f = dbg.functions.get(&0x1000).expect("foo resolved across CUs");
+        assert_eq!(f.declared.name, "foo");
+        assert_eq!(f.declared.returns, "int");
+        assert_eq!(f.declaration(0x1000, 64).as_deref(), Some("extern int4 fn_1000(void);"));
+    }
+
+    #[test]
+    fn pdb_primitive_and_variant_mapping() {
+        assert_eq!(pdb_variant(pdb2::Variant::I32(-7)), -7);
+        assert_eq!(pdb_variant(pdb2::Variant::U16(42)), 42);
+        let f64_p = pdb2::PrimitiveType { kind: pdb2::PrimitiveKind::F64, indirection: None };
+        assert_eq!(pdb_primitive(f64_p), ("double", Some("float8"), 8));
+    }
 }

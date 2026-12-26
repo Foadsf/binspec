@@ -38,9 +38,11 @@ public:
   const Segment *find(uintb off) const
   {
     auto it = std::upper_bound(segs.begin(), segs.end(), off, [](uintb o, const Segment &s) { return o < s.addr; });
-    if (it == segs.begin()) return nullptr;
-    --it;
-    return off - it->addr < it->size ? &*it : nullptr;
+    for (int4 back = 0; back < 4 && it != segs.begin(); ++back) {
+      --it;
+      if (off - it->addr < it->size) return &*it;
+    }
+    return nullptr;
   }
 
   void loadFill(uint1 *ptr, int4 size, const Address &addr) override
@@ -65,7 +67,8 @@ public:
       if (s.readonly && s.size != 0)
         list.insertRange(space, s.addr / space->getWordSize(), (s.addr + s.size - 1) / space->getWordSize());
     for (const auto &c : constant)
-      list.insertRange(space, c.first / space->getWordSize(), (c.first + c.second - 1) / space->getWordSize());
+      if (c.second != 0)
+        list.insertRange(space, c.first / space->getWordSize(), (c.first + c.second - 1) / space->getWordSize());
   }
 
   string getArchType(void) const override { return "binspec"; }
@@ -259,11 +262,21 @@ public:
   }
 };
 
+struct FormatSpec {
+  char ret;
+  std::vector<char> fixed;
+  size_t fmtIndex;
+  bool isScanf;
+  bool isWindows;
+  int4 bits;
+};
+
 struct Session {
   ostringstream log;
   DocumentStorage store;
   std::unique_ptr<MemoryArchitecture> arch;
   std::map<uintb, bool> functions; // word address -> noreturn
+  std::map<uintb, FormatSpec> formatFns; // word address -> format-string variadic spec
   std::map<uintb, std::vector<Address>> tables; // jump tables of the last function, by position of the jump
   std::set<uintb> cut; // those that were shortened
   string error;
@@ -293,6 +306,208 @@ template <typename F> int guard(Session *s, F f)
   }
   if (s->error.empty()) s->error = "unspecified decompiler error";
   return -1;
+}
+
+Datatype *specType(Architecture *arch, char c, int4 bits, bool windows)
+{
+  TypeFactory *tf = arch->types;
+  int4 ptrSize = arch->getDefaultCodeSpace()->getAddrSize();
+  auto ptrTo = [&](Datatype *base) { return tf->getTypePointer(ptrSize, base, 1); };
+  switch (c) {
+  case 'v': return tf->getTypeVoid();
+  case 'i': return tf->getBase(bits < 32 ? 2 : 4, TYPE_INT);
+  case 'u': return tf->getBase(bits < 32 ? 2 : 4, TYPE_UINT);
+  case 'l': return tf->getBase((bits >= 64 && !windows) ? 8 : 4, TYPE_INT);
+  case 'z': return tf->getBase(bits >= 64 ? 8 : (bits < 32 ? 2 : 4), TYPE_UINT);
+  case 'q': return tf->getBase(8, TYPE_INT);
+  case 'd': return tf->getBase(8, TYPE_FLOAT);
+  case 's': return ptrTo(tf->getBase(1, TYPE_INT));
+  case 'w': return ptrTo(tf->getBase(windows ? 2 : 4, TYPE_UINT));
+  default: return ptrTo(tf->getTypeVoid());
+  }
+}
+
+bool resolveConstAddr(const Varnode *vn, AddrSpace *spc, uintb &out, int depth = 0)
+{
+  if (vn == nullptr || depth > 6) return false;
+  if (vn->isConstant()) {
+    out = AddrSpace::addressToByte(vn->getOffset(), spc->getWordSize());
+    return true;
+  }
+  if (!vn->isWritten()) return false;
+  const PcodeOp *def = vn->getDef();
+  switch (def->code()) {
+  case CPUI_COPY:
+  case CPUI_CAST:
+  case CPUI_INT_ZEXT:
+  case CPUI_INT_SEXT:
+    return resolveConstAddr(def->getIn(0), spc, out, depth + 1);
+  case CPUI_PTRSUB:
+    if (def->getIn(0)->isConstant() && def->getIn(0)->getOffset() == 0 && def->getIn(1)->isConstant()) {
+      out = AddrSpace::addressToByte(def->getIn(1)->getOffset(), spc->getWordSize());
+      return true;
+    }
+    return false;
+  case CPUI_INT_ADD: {
+    uintb a = 0, b = 0;
+    if (resolveConstAddr(def->getIn(0), spc, a, depth + 1) && resolveConstAddr(def->getIn(1), spc, b, depth + 1)) {
+      out = a + b;
+      return true;
+    }
+    return false;
+  }
+  default:
+    return false;
+  }
+}
+
+bool isReadonlyAddr(const MemoryImage *img, uintb off)
+{
+  const Segment *seg = img->find(off);
+  if (seg == nullptr) return false;
+  if (seg->readonly) return true;
+  for (const auto &c : img->constant)
+    if (c.second != 0 && off >= c.first && off - c.first < c.second) return true;
+  return false;
+}
+
+bool readReadonlyCString(const MemoryImage *img, uintb addr, string &out)
+{
+  out.clear();
+  if (!isReadonlyAddr(img, addr)) return false;
+  for (size_t i = 0; i < 1024; ++i) {
+    const Segment *seg = img->find(addr + i);
+    if (seg == nullptr) return false;
+    uintb rel = addr + i - seg->addr;
+    uint1 b = rel < seg->bytes.size() ? seg->bytes[rel] : 0;
+    if (b == 0) return !out.empty();
+    if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') return false;
+    out.push_back((char)b);
+  }
+  return false;
+}
+
+bool parseFormatArgs(const string &fmt, const FormatSpec &fs, Architecture *arch, std::vector<Datatype *> &args)
+{
+  TypeFactory *tf = arch->types;
+  int4 ptrSize = arch->getDefaultCodeSpace()->getAddrSize();
+  Datatype *voidPtr = tf->getTypePointer(ptrSize, tf->getTypeVoid(), 1);
+  Datatype *charPtr = tf->getTypePointer(ptrSize, tf->getBase(1, TYPE_INT), 1);
+  Datatype *intT = tf->getBase(fs.bits < 32 ? 2 : 4, TYPE_INT);
+  Datatype *uintT = tf->getBase(fs.bits < 32 ? 2 : 4, TYPE_UINT);
+  Datatype *longT = tf->getBase((fs.bits >= 64 && !fs.isWindows) ? 8 : 4, TYPE_INT);
+  Datatype *ulongT = tf->getBase((fs.bits >= 64 && !fs.isWindows) ? 8 : 4, TYPE_UINT);
+  Datatype *int64T = tf->getBase(8, TYPE_INT);
+  Datatype *uint64T = tf->getBase(8, TYPE_UINT);
+  Datatype *sizeT = tf->getBase(fs.bits >= 64 ? 8 : (fs.bits < 32 ? 2 : 4), TYPE_UINT);
+  Datatype *ssizeT = tf->getBase(fs.bits >= 64 ? 8 : (fs.bits < 32 ? 2 : 4), TYPE_INT);
+  Datatype *doubleT = tf->getBase(8, TYPE_FLOAT);
+
+  for (size_t i = 0; i < fmt.size(); ++i) {
+    if (fmt[i] != '%') continue;
+    ++i;
+    if (i >= fmt.size()) return false;
+    if (fmt[i] == '%') continue;
+
+    bool suppress = false;
+    if (fs.isScanf) {
+      if (fmt[i] == '*') {
+        suppress = true;
+        ++i;
+      }
+      while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') ++i;
+    } else {
+      while (i < fmt.size() && std::strchr("-+ #0'", fmt[i]) != nullptr) ++i;
+      if (i < fmt.size() && fmt[i] == '*') {
+        args.push_back(intT);
+        ++i;
+      } else {
+        while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') ++i;
+      }
+      if (i < fmt.size() && fmt[i] == '.') {
+        ++i;
+        if (i < fmt.size() && fmt[i] == '*') {
+          args.push_back(intT);
+          ++i;
+        } else {
+          while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') ++i;
+        }
+      }
+    }
+    if (i >= fmt.size()) return false;
+    int lenMod = 0; // 1 = l, 2 = ll/j, 3 = z/t
+    if (fmt[i] == 'h') {
+      ++i;
+      if (i < fmt.size() && fmt[i] == 'h') ++i;
+    } else if (fmt[i] == 'l') {
+      ++i;
+      if (i < fmt.size() && fmt[i] == 'l') {
+        lenMod = 2;
+        ++i;
+      } else {
+        lenMod = 1;
+      }
+    } else if (fmt[i] == 'j') {
+      lenMod = 2;
+      ++i;
+    } else if (fmt[i] == 'z' || fmt[i] == 't') {
+      lenMod = 3;
+      ++i;
+    } else if (fmt[i] == 'L') {
+      ++i;
+    }
+    if (i >= fmt.size()) return false;
+    char spec = fmt[i];
+    if (fs.isScanf) {
+      if (spec == '[') {
+        ++i;
+        if (i < fmt.size() && fmt[i] == '^') ++i;
+        if (i < fmt.size() && fmt[i] == ']') ++i;
+        while (i < fmt.size() && fmt[i] != ']') ++i;
+        if (i >= fmt.size()) return false;
+      } else if (std::strchr("diuoxXfFeEgGaAcspn", spec) == nullptr) {
+        return false;
+      }
+      if (!suppress) args.push_back((spec == 's' || spec == 'c' || spec == '[') ? charPtr : voidPtr);
+      continue;
+    }
+    switch (spec) {
+    case 'd':
+    case 'i':
+      args.push_back(lenMod == 2 ? int64T : (lenMod == 3 ? ssizeT : (lenMod == 1 ? longT : intT)));
+      break;
+    case 'u':
+    case 'o':
+    case 'x':
+    case 'X':
+      args.push_back(lenMod == 2 ? uint64T : (lenMod == 3 ? sizeT : (lenMod == 1 ? ulongT : uintT)));
+      break;
+    case 'c':
+      args.push_back(intT);
+      break;
+    case 'f':
+    case 'F':
+    case 'e':
+    case 'E':
+    case 'g':
+    case 'G':
+    case 'a':
+    case 'A':
+      args.push_back(doubleT);
+      break;
+    case 's':
+      args.push_back(lenMod == 1 ? voidPtr : charPtr);
+      break;
+    case 'p':
+    case 'n':
+      args.push_back(voidPtr);
+      break;
+    default:
+      return false;
+    }
+    if (args.size() > 16) return false;
+  }
+  return !args.empty();
 }
 
 typedef void (*EmitFn)(void *ctx, int kind, uint64_t value, const char *text, size_t len);
@@ -376,7 +591,8 @@ int bs_add_function(Session *s, uint64_t addr, int noreturn, const char *fixup)
       int4 id = s->arch->pcodeinjectlib->getPayloadId(InjectPayload::CALLFIXUP_TYPE, fixup);
       if (id >= 0) fd->getFuncProto().setInjectId(id);
     }
-    s->functions[a.getOffset()] = noreturn != 0;
+    bool &nr = s->functions[a.getOffset()];
+    if (noreturn) nr = true;
   });
 }
 
@@ -416,6 +632,23 @@ int bs_set_entry_register(Session *s, uint64_t addr, const char *reg, uint64_t v
     s->arch->context->createSet(a, a + 1) = set;
   });
 }
+int bs_add_format_fn(Session *s, uint64_t addr, const char *sig, size_t fmt_index, int is_scanf, int is_windows, int bits)
+{
+  return guard(s, [&] {
+    if (sig == nullptr || sig[0] == 0 || sig[1] != '(') return;
+    FormatSpec fs;
+    fs.ret = sig[0];
+    for (size_t i = 2; sig[i] != 0 && sig[i] != ')'; ++i) {
+      if (sig[i] != 'v' && sig[i] != '.') fs.fixed.push_back(sig[i]);
+    }
+    fs.fmtIndex = fmt_index;
+    fs.isScanf = is_scanf != 0;
+    fs.isWindows = is_windows != 0;
+    fs.bits = bits;
+    s->formatFns[s->code(addr).getOffset()] = fs;
+  });
+}
+
 int bs_declare(Session *s, const char *text)
 {
   return guard(s, [&] {
@@ -524,6 +757,54 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     Action *act = arch->allacts.getCurrent();
     act->reset(*fd);
     act->perform(*fd);
+
+    // Refine call-site prototypes for printf/scanf-family calls with constant format strings.
+    // This recovers floating-point variadic arguments on all targets and stack-passed variadic
+    // arguments on Apple silicon.
+    if (!s->formatFns.empty()) {
+      bool addedProto = false;
+      for (int4 i = 0; i < fd->numCalls(); ++i) {
+        FuncCallSpecs *fc = fd->getCallSpecs(i);
+        const Address &target = fc->getEntryAddress();
+        if (target.isInvalid()) continue;
+        auto it = s->formatFns.find(target.getOffset());
+        if (it == s->formatFns.end()) continue;
+        const FormatSpec &fs = it->second;
+        PcodeOp *op = fc->getOp();
+        if (op == nullptr || op->numInput() <= (int4)(1 + fs.fmtIndex)) continue;
+        uintb strAddr = 0;
+        if (!resolveConstAddr(op->getIn(1 + fs.fmtIndex), spc, strAddr)) continue;
+        string fmt;
+        if (!readReadonlyCString(arch->image, strAddr, fmt)) continue;
+        std::vector<Datatype *> varargs;
+        if (!parseFormatArgs(fmt, fs, arch, varargs)) continue;
+        PrototypePieces pieces;
+        pieces.model = arch->defaultfp;
+        pieces.outtype = specType(arch, fs.ret, fs.bits, fs.isWindows);
+        for (size_t k = 0; k < fs.fixed.size(); ++k) {
+          pieces.intypes.push_back(specType(arch, fs.fixed[k], fs.bits, fs.isWindows));
+          pieces.innames.push_back("a" + std::to_string(k));
+        }
+        pieces.firstVarArgSlot = (int4)fs.fixed.size();
+        for (size_t k = 0; k < varargs.size(); ++k) {
+          pieces.intypes.push_back(varargs[k]);
+          pieces.innames.push_back("a" + std::to_string(fs.fixed.size() + k));
+        }
+        std::unique_ptr<FuncProto> fp(new FuncProto());
+        fp->setInternal(pieces.model, pieces.outtype);
+        fp->updateAllTypes(pieces);
+        fp->setInputLock(true);
+        fp->setOutputLock(true);
+        fp->setDotdotdot(false);
+        fd->getOverride().insertProtoOverride(op->getAddr(), fp.release());
+        addedProto = true;
+      }
+      if (addedProto) {
+        arch->clearAnalysis(fd);
+        act->reset(*fd);
+        act->perform(*fd);
+      }
+    }
 
     ostringstream out;
     arch->print->setOutputStream(&out);

@@ -82,6 +82,7 @@ package 'binspec 55ff20bcd396' {
             in a1 : 'char *';
             in a2 : unknown [0..1];
             in a3 : unknown [0..1];
+            in a4 : unknown [0..1];
             out result : int32_t;
         }
         action def qsort {
@@ -90,9 +91,8 @@ package 'binspec 55ff20bcd396' {
             in a3 : uint64_t;
             in a4 : 'void *';
         }
-        action def stderr {
-            doc /* Signature inferred from the call sites. */
-            out result : unknown;
+        attribute def stderr :> unknown {
+            doc /* Imported data symbol. */
         }
         action def strlen {
             in a1 : 'char *';
@@ -111,7 +111,7 @@ package 'binspec 55ff20bcd396' {
             ref action 'call malloc' : 'libc.so.6'::malloc;
             ref action 'call printf' : 'libc.so.6'::printf;
             ref action 'call qsort' : 'libc.so.6'::qsort;
-            ref action 'call stderr' : 'libc.so.6'::stderr;
+            attribute 'data stderr' : 'libc.so.6'::stderr;
             ref action 'call strlen' : 'libc.so.6'::strlen;
             ref action 'call strncpy' : 'libc.so.6'::strncpy;
         }
@@ -376,10 +376,11 @@ package 'binspec 55ff20bcd396' {
             in param_1 : uint32_t;
             in param_2 : 'undefined8 *';
             out result : int32_t;
-            attribute a0 : 'char *';
             attribute uVar1 : uint32_t;
-            attribute xVar2 : undefined8;
-            attribute uVar3 : uint64_t;
+            attribute iVar2 : int32_t;
+            attribute pcVar3 : 'char *';
+            attribute uVar4 : uint64_t;
+            attribute fVar5 : double;
             attribute xStack_58 : undefined8;
             attribute fStack_50 : double;
             attribute xStack_48 : undefined8;
@@ -394,24 +395,25 @@ package 'binspec 55ff20bcd396' {
             then action s4 : Store { in address = addressOf("auStack_38"); in bytes = 4; in value = param_1; }
             then action c1 : 'libc.so.6'::qsort { in a1 = addressOf("auStack_38"); in a2 = 4; in a3 = 4; in a4 = addressOf("fn_1001fb0"); }
             then if 0 < toSigned(param_1, 32) {
-                assign uVar3 := 0;
+                assign uVar4 := 0;
                 then loop {
-                    action c2 : fn_1001cf0 { in param_1 = bitAnd(uVar3, 4294967295); in param_2 = load(param_2 + (uVar3 * 8), 8); }
-                    then assign uVar3 := uVar3 + 1;
-                } until not (param_1 != uVar3);
+                    action c2 : fn_1001cf0 { in param_1 = bitAnd(uVar4, 4294967295); in param_2 = load(param_2 + (uVar4 * 8), 8); }
+                    then assign uVar4 := uVar4 + 1;
+                } until not (param_1 != uVar4);
             }
-            then assign a0 := load(param_2, 8);
-            then action c3 : 'libc.so.6'::strlen { in a1 = a0; }
-            then assign uVar3 := c3.result;
-            then action c4 : fn_1001c70 { in param_1 = a0; in param_2 = bitAnd(uVar3, 4294967295); }
+            then assign pcVar3 := load(param_2, 8);
+            then action c3 : 'libc.so.6'::strlen { in a1 = pcVar3; }
+            then assign uVar4 := c3.result;
+            then action c4 : fn_1001c70 { in param_1 = pcVar3; in param_2 = bitAnd(uVar4, 4294967295); }
             then assign uVar1 := c4.result;
             then action c5 : 'libc.so.6'::printf { in a1 = literal("crc %08x\n"); in a2 = uVar1; }
             then action c6 : fn_1001dc0 { in param_1 = param_1; }
-            then assign xVar2 := c6.result;
+            then assign pcVar3 := c6.result;
             then action c7 : fn_1001d80 { in param_1 = param_1; }
-            then assign uVar1 := c7.result;
+            then assign iVar2 := c7.result;
             then action c8 : fn_1001df0 { in param_1 = addressOf("xStack_58"); in param_2 = 3; }
-            then action c9 : 'libc.so.6'::printf { in a1 = literal("%s at %d, mean %f\n"); in a2 = xVar2; in a3 = uVar1; }
+            then assign fVar5 := c8.result;
+            then action c9 : 'libc.so.6'::printf { in a1 = literal("%s at %d, mean %f\n"); in a2 = pcVar3; in a3 = iVar2; in a4 = fVar5; }
             then assign result := data_1004270 + load(addressOf("auStack_38"), 4);
             then done;
         }

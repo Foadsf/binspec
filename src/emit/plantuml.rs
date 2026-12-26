@@ -34,9 +34,29 @@ fn text(s: &str) -> String {
     o
 }
 
-/// Text inside the parentheses of a condition.
+/// Text inside the parentheses of a condition, with balanced parentheses.
 fn condition(e: &Expr) -> String {
-    clip(&text(&c::expr(e)))
+    let s = clip(&text(&c::expr(e)));
+    let mut depth = 0usize;
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                out.push(ch);
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                out.push(ch);
+            }
+            ')' => out.push_str("<U+0029>"),
+            _ => out.push(ch),
+        }
+    }
+    for _ in 0..depth {
+        out.push(')');
+    }
+    out
 }
 
 fn clip(s: &str) -> String {
@@ -174,7 +194,14 @@ pub fn render(m: &Model) -> String {
     }
     let _ = writeln!(o, "end note");
     for (i, (l, list)) in libraries.iter().enumerate() {
-        let _ = writeln!(o, "component \"{}\" as l{i}\nprogram ..> l{i} : uses {} functions", text(l), list.len());
+        let funcs = list.iter().filter(|x| x.kind != "data").count();
+        let data = list.len() - funcs;
+        let label = match (funcs, data) {
+            (f, 0) => format!("uses {f} functions"),
+            (0, d) => format!("uses {d} data symbols"),
+            (f, d) => format!("uses {f} functions, {d} data"),
+        };
+        let _ = writeln!(o, "component \"{}\" as l{i}\nprogram ..> l{i} : {label}", text(l));
     }
     let exports: Vec<&Export> = m.exports.iter().filter(|e| e.kind == "function").collect();
     if !exports.is_empty() {
@@ -195,9 +222,13 @@ pub fn render(m: &Model) -> String {
     for (i, (l, list)) in libraries.iter().enumerate().filter(|l| !l.1 .1.is_empty()) {
         let _ = writeln!(o, "interface \"{}\" as l{i} {{", text(l));
         for x in list {
-            let ps: Vec<String> = x.parameters.iter().map(|p| member(p)).collect();
-            let r = x.returns.as_ref().map_or(String::new(), |r| format!(" : {}", member(r)));
-            let _ = writeln!(o, "  {{method}} +{}({}){r}", member(&x.name), ps.join(", "));
+            if x.kind == "data" {
+                let _ = writeln!(o, "  {{field}} +{}", member(&x.name));
+            } else {
+                let ps: Vec<String> = x.parameters.iter().map(|p| member(p)).collect();
+                let r = x.returns.as_ref().map_or(String::new(), |r| format!(" : {}", member(r)));
+                let _ = writeln!(o, "  {{method}} +{}({}){r}", member(&x.name), ps.join(", "));
+            }
         }
         let _ = writeln!(o, "}}\nProgram ..> l{i} : <<use>>");
     }
@@ -216,7 +247,19 @@ pub fn render(m: &Model) -> String {
         }
         let _ = writeln!(o, "}}");
         for f in &t.fields {
-            let base = f.ty.split(['*', '[', '(']).next().unwrap_or("").trim();
+            let mut base = f.ty.split(['*', '[', '(']).next().unwrap_or("").trim();
+            loop {
+                let next = base
+                    .strip_prefix("const ")
+                    .or_else(|| base.strip_prefix("volatile "))
+                    .or_else(|| base.strip_prefix("struct "))
+                    .or_else(|| base.strip_prefix("union "))
+                    .or_else(|| base.strip_prefix("enum "));
+                match next {
+                    Some(rest) => base = rest.trim_start(),
+                    None => break,
+                }
+            }
             if let Some(j) = ids.get(base) {
                 let _ = writeln!(o, "t{i} {} t{j} : {}", if f.ty.contains('*') { "-->" } else { "*--" }, text(&f.name));
             }
@@ -253,4 +296,33 @@ pub fn render(m: &Model) -> String {
         let _ = writeln!(o, "@enduml");
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn struct_relationships_link_c_tagged_types() {
+        let mut m = crate::analyze::empty_model();
+        m.kind = "executable".into();
+        m.types.push(TypeDef {
+            name: "node".into(),
+            kind: "struct",
+            size: 24,
+            fields: vec![Field { name: "next".into(), ty: "struct node *".into(), offset: 0 }],
+            values: Vec::new(),
+        });
+        let out = render(&m);
+        assert!(out.contains("t0 --> t0 : next"), "{out}");
+    }
+
+    #[test]
+    fn clipped_condition_balances_parentheses() {
+        let nested = (0..120).fold("a".to_string(), |acc, _| format!("({acc} + 1)"));
+        let l = crate::clift::lift(&format!("void f(int4 a)\n{{\n if ({nested}) return;\n}}\n")).unwrap();
+        let Stmt::If { condition: cond, .. } = &l.body[0] else { panic!() };
+        let rendered = condition(cond);
+        assert_eq!(rendered.chars().filter(|&c| c == '(').count(), rendered.chars().filter(|&c| c == ')').count(), "{rendered}");
+    }
 }

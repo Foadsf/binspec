@@ -59,7 +59,7 @@ fn end_labels(src: &str) -> String {
     let mut lines = src.lines().peekable();
     while let Some(l) = lines.next() {
         out.push_str(l);
-        let label = l.trim_end().strip_suffix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && n != "default");
+        let label = l.trim().strip_suffix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && n != "default");
         if label && lines.peek().is_some_and(|n| n.trim_start().starts_with('}')) {
             out.push(';');
         }
@@ -77,7 +77,18 @@ fn mark_types(src: &str) -> String {
     while i < b.len() {
         let c = b[i];
         let start = i;
-        if c == b'"' || c == b'\'' {
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'"' || c == b'\'' {
             i += 1;
             while i < b.len() && b[i] != c {
                 i += if b[i] == b'\\' { 2 } else { 1 };
@@ -204,7 +215,7 @@ fn unparen(mut n: Node) -> Node {
 
 fn int(text: &str) -> Option<String> {
     let t = text.trim_end_matches(['u', 'U', 'l', 'L']);
-    let v = match t.strip_prefix("0x") {
+    let v = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         Some(h) => u128::from_str_radix(h, 16).ok()?,
         None => t.parse().ok()?,
     };
@@ -311,20 +322,24 @@ impl Ctx<'_> {
 
     fn variable(&self, decl: Node, declarator: Option<Node>) -> Option<Variable> {
         let mut ty = plain_type(&self.text(decl.child_by_field_name("type")?));
-        let mut suffix = String::new();
+        let mut dims: Vec<String> = Vec::new();
         let mut to_array = String::new();
         let mut d = declarator?;
         loop {
             match d.kind() {
-                "pointer_declarator" if !suffix.is_empty() => to_array.push('*'),
+                "pointer_declarator" if !dims.is_empty() => to_array.push('*'),
                 "pointer_declarator" => ty.push_str(if ty.ends_with('*') { "*" } else { " *" }),
                 "array_declarator" => {
                     let n = d.child_by_field_name("size").map(|s| self.text(s)).unwrap_or_default();
-                    suffix.push_str(&format!("[{}]", int(&n).unwrap_or(n)));
+                    dims.push(format!("[{}]", int(&n).unwrap_or(n)));
                 }
                 // `T (*)[4]` is a pointer to an array, `T *[4]` an array of pointers.
-                "identifier" if !to_array.is_empty() => return Some(Variable { name: self.text(d), ty: format!("{ty} ({to_array}){suffix}") }),
-                "identifier" => return Some(Variable { name: self.text(d), ty: ty + &suffix }),
+                "identifier" => {
+                    dims.reverse();
+                    let suffix: String = dims.concat();
+                    let full = if !to_array.is_empty() { format!("{ty} ({to_array}){suffix}") } else { ty + &suffix };
+                    return Some(Variable { name: self.text(d), ty: full });
+                }
                 "init_declarator" | "parenthesized_declarator" | "function_declarator" => {}
                 _ => return None,
             }
@@ -561,18 +576,31 @@ impl Ctx<'_> {
                     _ => literal(&t).unwrap_or_else(|| Expr::Real(t.trim_end_matches(['f', 'F', 'l', 'L']).to_string())),
                 }
             }
-            "string_literal" | "concatenated_string" => {
+            "string_literal" => {
                 let t = self.text(n);
                 let inner = t.trim_start_matches(['L', 'u', 'U', '8']);
                 Expr::Text(unescape(inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(inner)))
+            }
+            "concatenated_string" => {
+                let mut joined = String::new();
+                for k in kids(n) {
+                    let t = self.text(k);
+                    let inner = t.trim_start_matches(['L', 'u', 'U', '8']);
+                    joined.push_str(&unescape(inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(inner)));
+                }
+                Expr::Text(joined)
             }
             "char_literal" => {
                 let t = self.text(n);
                 let body = t.trim_start_matches(['L', 'u', 'U']);
                 let body = body.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(body);
-                let v = match body.strip_prefix("\\x") {
-                    Some(h) => u32::from_str_radix(h, 16).unwrap_or(0),
-                    None => unescape(body).chars().next().map_or(0, |c| c as u32),
+                let v = if let Some(h) = body.strip_prefix("\\x") {
+                    u32::from_str_radix(h, 16).unwrap_or(0)
+                } else if let Some(rest) = body.strip_prefix('\\').filter(|r| r.starts_with(|c: char| ('0'..='7').contains(&c))) {
+                    let oct: String = rest.chars().take(3).take_while(|c| ('0'..='7').contains(c)).collect();
+                    u32::from_str_radix(&oct, 8).unwrap_or(0)
+                } else {
+                    unescape(body).chars().next().map_or(0, |c| c as u32)
                 };
                 Expr::Int(v.to_string())
             }
@@ -660,9 +688,16 @@ impl Ctx<'_> {
                 Expr::After { first, value }
             }
             "assignment_expression" | "update_expression" => {
+                let text = self.text(n);
+                let postfix = n.kind() == "update_expression" && (text.ends_with("++") || text.ends_with("--"));
                 let mut first = Vec::new();
                 self.effect(n, &mut first);
                 let value = match first.last() {
+                    Some(Stmt::Assign { target, .. }) if postfix => Expr::Binary {
+                        op: if text.ends_with("++") { "-" } else { "+" },
+                        left: Box::new(target.clone()),
+                        right: Box::new(Expr::Int("1".into())),
+                    },
                     Some(Stmt::Assign { target, .. }) => target.clone(),
                     _ => Expr::Raw(self.raw_text(n)),
                 };
@@ -744,5 +779,51 @@ mod tests {
         let b = body("puts(\"int4 \\\"q\\\"\\n\");");
         let Stmt::Call(c) = &b[0] else { panic!() };
         assert_eq!(c.arguments[0], Expr::Text("int4 \"q\"\n".into()));
+    }
+
+    #[test]
+    fn comments_with_quotes_do_not_break_type_marking() {
+        let b = body("/* WARNING: don't lose casts */\n y = (int4)-x;");
+        assert!(matches!(&b[0], Stmt::Assign { value: Expr::Cast { to, value }, .. } if to == "int32_t" && matches!(**value, Expr::Unary { op: "-", .. })));
+    }
+
+    #[test]
+    fn indented_labels_before_closing_brace() {
+        let l = lift("void fn_1(int4 a)\n{\n if (a) {\n  goto done_lbl;\n  done_lbl:\n }\n return;\n}\n").unwrap();
+        assert_eq!(l.raw, 0, "{:?}", l.body);
+    }
+
+    #[test]
+    fn multidimensional_arrays_keep_dimension_order() {
+        let l = lift("void fn_1(void)\n{\n int4 grid[2][3];\n return;\n}\n").unwrap();
+        assert_eq!(l.locals[0].ty, "int32_t[2][3]");
+    }
+
+    #[test]
+    fn postfix_and_prefix_updates_differ() {
+        let b = body("a = i++; b = ++j;");
+        match &b[0] {
+            Stmt::Assign { value: Expr::After { first, value }, .. } => {
+                assert_eq!(first.len(), 1);
+                assert!(matches!(**value, Expr::Binary { op: "-", .. }), "{value:?}");
+            }
+            o => panic!("{o:?}"),
+        }
+        match &b[1] {
+            Stmt::Assign { value: Expr::After { first, value }, .. } => {
+                assert_eq!(first.len(), 1);
+                assert_eq!(**value, Expr::Var("j".into()));
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn concatenated_strings_octal_chars_and_uppercase_hex() {
+        let b = body("puts(\"foo\" \"bar\"); x = '\\200'; y = 0X1A;");
+        let Stmt::Call(c) = &b[0] else { panic!() };
+        assert_eq!(c.arguments[0], Expr::Text("foobar".into()));
+        assert_eq!(b[1], Stmt::Assign { target: Expr::Var("x".into()), value: Expr::Int("128".into()) });
+        assert_eq!(b[2], Stmt::Assign { target: Expr::Var("y".into()), value: Expr::Int("26".into()) });
     }
 }

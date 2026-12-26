@@ -231,6 +231,7 @@
     {
       "library": "libc.so.6",
       "name": "__libc_start_main",
+      "kind": "function",
       "returns": "int32_t",
       "parameters": [
         "void *",
@@ -245,6 +246,7 @@
     {
       "library": "libc.so.6",
       "name": "exit",
+      "kind": "function",
       "returns": "void",
       "parameters": [
         "int32_t"
@@ -254,6 +256,7 @@
     {
       "library": "libc.so.6",
       "name": "fprintf",
+      "kind": "function",
       "returns": "int32_t",
       "parameters": [
         "void *",
@@ -265,6 +268,7 @@
     {
       "library": "libc.so.6",
       "name": "malloc",
+      "kind": "function",
       "returns": "void *",
       "parameters": [
         "uint64_t"
@@ -274,16 +278,18 @@
     {
       "library": "libc.so.6",
       "name": "printf",
+      "kind": "function",
       "returns": "int32_t",
       "parameters": [
         "char *",
         "..."
       ],
-      "arity": 3
+      "arity": 4
     },
     {
       "library": "libc.so.6",
       "name": "qsort",
+      "kind": "function",
       "returns": "void",
       "parameters": [
         "void *",
@@ -295,11 +301,13 @@
     },
     {
       "library": "libc.so.6",
-      "name": "stderr"
+      "name": "stderr",
+      "kind": "data"
     },
     {
       "library": "libc.so.6",
       "name": "strlen",
+      "kind": "function",
       "returns": "uint64_t",
       "parameters": [
         "char *"
@@ -309,6 +317,7 @@
     {
       "library": "libc.so.6",
       "name": "strncpy",
+      "kind": "function",
       "returns": "char *",
       "parameters": [
         "char *",
@@ -2229,20 +2238,24 @@
       ],
       "locals": [
         {
-          "name": "a0",
-          "type": "char *"
-        },
-        {
           "name": "uVar1",
           "type": "uint32_t"
         },
         {
-          "name": "xVar2",
-          "type": "undefined8"
+          "name": "iVar2",
+          "type": "int32_t"
         },
         {
-          "name": "uVar3",
+          "name": "pcVar3",
+          "type": "char *"
+        },
+        {
+          "name": "uVar4",
           "type": "uint64_t"
+        },
+        {
+          "name": "fVar5",
+          "type": "double"
         },
         {
           "name": "xStack_58",
@@ -2435,7 +2448,7 @@
               {
                 "assign": {
                   "target": {
-                    "var": "uVar3"
+                    "var": "uVar4"
                   },
                   "value": {
                     "int": "0"
@@ -2455,7 +2468,7 @@
                             "binary": {
                               "op": "&",
                               "left": {
-                                "var": "uVar3"
+                                "var": "uVar4"
                               },
                               "right": {
                                 "int": "4294967295"
@@ -2468,7 +2481,7 @@
                                 "var": "param_2"
                               },
                               "index": {
-                                "var": "uVar3"
+                                "var": "uVar4"
                               }
                             }
                           }
@@ -2478,13 +2491,13 @@
                     {
                       "assign": {
                         "target": {
-                          "var": "uVar3"
+                          "var": "uVar4"
                         },
                         "value": {
                           "binary": {
                             "op": "+",
                             "left": {
-                              "var": "uVar3"
+                              "var": "uVar4"
                             },
                             "right": {
                               "int": "1"
@@ -2501,7 +2514,7 @@
                         "var": "param_1"
                       },
                       "right": {
-                        "var": "uVar3"
+                        "var": "uVar4"
                       }
                     }
                   }
@@ -2514,7 +2527,7 @@
         {
           "assign": {
             "target": {
-              "var": "a0"
+              "var": "pcVar3"
             },
             "value": {
               "cast": {
@@ -2531,7 +2544,7 @@
         {
           "assign": {
             "target": {
-              "var": "uVar3"
+              "var": "uVar4"
             },
             "value": {
               "call": {
@@ -2540,7 +2553,7 @@
                 },
                 "arguments": [
                   {
-                    "var": "a0"
+                    "var": "pcVar3"
                   }
                 ]
               }
@@ -2559,13 +2572,13 @@
                 },
                 "arguments": [
                   {
-                    "var": "a0"
+                    "var": "pcVar3"
                   },
                   {
                     "binary": {
                       "op": "&",
                       "left": {
-                        "var": "uVar3"
+                        "var": "uVar4"
                       },
                       "right": {
                         "int": "4294967295"
@@ -2587,12 +2600,7 @@
                 "text": "crc %08x\n"
               },
               {
-                "cast": {
-                  "to": "uint64_t",
-                  "value": {
-                    "var": "uVar1"
-                  }
-                }
+                "var": "uVar1"
               }
             ]
           }
@@ -2600,18 +2608,23 @@
         {
           "assign": {
             "target": {
-              "var": "xVar2"
+              "var": "pcVar3"
             },
             "value": {
-              "call": {
-                "target": {
-                  "function": "fn_1001dc0"
-                },
-                "arguments": [
-                  {
-                    "var": "param_1"
+              "cast": {
+                "to": "char *",
+                "value": {
+                  "call": {
+                    "target": {
+                      "function": "fn_1001dc0"
+                    },
+                    "arguments": [
+                      {
+                        "var": "param_1"
+                      }
+                    ]
                   }
-                ]
+                }
               }
             }
           }
@@ -2619,7 +2632,7 @@
         {
           "assign": {
             "target": {
-              "var": "uVar1"
+              "var": "iVar2"
             },
             "value": {
               "call": {
@@ -2636,20 +2649,32 @@
           }
         },
         {
-          "call": {
+          "assign": {
             "target": {
-              "function": "fn_1001df0"
+              "var": "fVar5"
             },
-            "arguments": [
-              {
-                "address_of": {
-                  "var": "xStack_58"
+            "value": {
+              "cast": {
+                "to": "double",
+                "value": {
+                  "call": {
+                    "target": {
+                      "function": "fn_1001df0"
+                    },
+                    "arguments": [
+                      {
+                        "address_of": {
+                          "var": "xStack_58"
+                        }
+                      },
+                      {
+                        "int": "3"
+                      }
+                    ]
+                  }
                 }
-              },
-              {
-                "int": "3"
               }
-            ]
+            }
           }
         },
         {
@@ -2662,15 +2687,13 @@
                 "text": "%s at %d, mean %f\n"
               },
               {
-                "var": "xVar2"
+                "var": "pcVar3"
               },
               {
-                "cast": {
-                  "to": "uint64_t",
-                  "value": {
-                    "var": "uVar1"
-                  }
-                }
+                "var": "iVar2"
+              },
+              {
+                "var": "fVar5"
               }
             ]
           }

@@ -97,6 +97,23 @@ pub fn signature(name: &str, bits: u32, windows: bool) -> Option<(String, Vec<St
     Some((c99(known.chars().next()?), parameters.collect()))
 }
 
+/// Format-string variadic function metadata: `(compact_signature, fmt_arg_index, is_scanf)`.
+pub fn format_spec(name: &str) -> Option<(&'static str, usize, bool)> {
+    let b = bare(name);
+    let (fmt_index, is_scanf) = match b {
+        "printf" => (0, false),
+        "fprintf" | "dprintf" | "sprintf" | "__printf_chk" | "syslog" => (1, false),
+        "snprintf" | "__fprintf_chk" | "__syslog_chk" => (2, false),
+        "__sprintf_chk" => (3, false),
+        "__snprintf_chk" => (4, false),
+        "scanf" => (0, true),
+        "fscanf" | "sscanf" => (1, true),
+        _ => return None,
+    };
+    let sig = find(PROTOTYPES, b)?;
+    Some((sig, fmt_index, is_scanf))
+}
+
 /// A declaration in the decompiler's C dialect for the stand-in function at `addr`.
 pub fn prototype(name: &str, addr: u64, bits: u32, windows: bool) -> Option<String> {
     let known = find(PROTOTYPES, name).or_else(|| {
@@ -137,5 +154,9 @@ mod tests {
         assert!(prototype("print", 0x10, 64, false).is_none());
         assert!(prototype("ReadFile", 0x10, 32, true).is_none());
         assert_eq!(bare("__isoc99_sscanf"), "sscanf");
+        assert_eq!(format_spec("printf"), Some(("i(s.)", 0, false)));
+        assert_eq!(format_spec("snprintf"), Some(("i(szs.)", 2, false)));
+        assert_eq!(format_spec("__isoc99_sscanf"), Some(("i(ss.)", 1, true)));
+        assert_eq!(format_spec("malloc"), None);
     }
 }

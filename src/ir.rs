@@ -76,6 +76,7 @@ pub struct Import {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
     pub name: String,
+    pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub demangled: Option<String>,
     /// Known C signature.

@@ -332,6 +332,7 @@ class Machine:
             if m[2] == "%":
                 return "%"
             if m[2] in "feg":
+                next(it, None)
                 return "?"
             v = next(it, (0, "int32_t"))[0]
             if m[2] == "s":

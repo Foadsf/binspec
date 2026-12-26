@@ -48,7 +48,11 @@ impl Types<'_> {
             return Some(self.pointer);
         }
         if let Some(i) = ty.find('[') {
-            let n = ty[i..].split(['[', ']']).filter(|s| !s.is_empty()).map(|s| s.parse::<u64>().ok()).product::<Option<u64>>()?;
+            let dims: Vec<&str> = ty[i..].split(['[', ']']).filter(|s| !s.is_empty()).collect();
+            if dims.is_empty() {
+                return None;
+            }
+            let n = dims.into_iter().map(|s| s.parse::<u64>().ok()).product::<Option<u64>>()?;
             return n.checked_mul(self.size(ty[..i].trim_end())?);
         }
         if let Some(&n) = self.sizes.get(ty) {
@@ -65,7 +69,8 @@ impl Types<'_> {
         let n: u64 = digits.parse().ok()?;
         match &bare[..bare.len() - digits.len()] {
             "int" | "uint" | "char" | "float" if ty.ends_with("_t") || n >= 80 => Some(n / 8),
-            _ => Some(n),
+            "int" | "uint" | "float" | "undefined" | "xunknown" | "unkbyte" | "unkuint" | "unkint" | "unkfloat" | "wchar" => Some(n),
+            _ => None,
         }
     }
 
@@ -174,6 +179,10 @@ pub fn settle_unsigned(body: &mut [Stmt], types: &Types) {
                     **right = convert(right);
                 }
             }
+        } else if let Expr::Unary { op: "-" | "~", value } = e {
+            if let Some(v) = literal(value) {
+                **value = Expr::Cast { to: "uint32_t".into(), value: Box::new(v) };
+            }
         } else if let Some(v) = literal(e) {
             *e = v;
         }
@@ -200,14 +209,20 @@ fn negate(e: Expr) -> Expr {
 struct Purify<'a, 't> {
     types: &'a mut Types<'t>,
     temps: Vec<Variable>,
+    next_temp: usize,
 }
 
 impl Purify<'_, '_> {
     fn temp(&mut self, ty: String) -> Expr {
-        let name = format!("t{}", self.temps.len() + 1);
-        self.types.vars.insert(name.clone(), ty.clone());
-        self.temps.push(Variable { name: name.clone(), ty });
-        Expr::Var(name)
+        loop {
+            self.next_temp += 1;
+            let name = format!("t{}", self.next_temp);
+            if !self.types.vars.contains_key(&name) {
+                self.types.vars.insert(name.clone(), ty.clone());
+                self.temps.push(Variable { name: name.clone(), ty });
+                return Expr::Var(name);
+            }
+        }
     }
 
     fn boxed(&mut self, e: &Expr, out: &mut Vec<Stmt>) -> Box<Expr> {
@@ -355,7 +370,7 @@ impl Purify<'_, '_> {
 
 /// Side-effect free form of a function body, with the temporaries it introduces.
 pub fn purify(body: &[Stmt], types: &mut Types) -> (Vec<Variable>, Vec<Stmt>) {
-    let mut p = Purify { types, temps: Vec::new() };
+    let mut p = Purify { types, temps: Vec::new(), next_temp: 0 };
     let out = p.list(body);
     (p.temps, out)
 }
@@ -762,5 +777,33 @@ mod tests {
     fn endless_loops_do_not_hang() {
         let g = graph(&lift("do { } while (true);"));
         assert_eq!(g.edges[g.start], [(Guard::Always, g.start)]);
+    }
+
+    #[test]
+    fn unsized_arrays_and_unknown_structs_have_no_guessed_size() {
+        let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
+        let t = Types { vars: BTreeMap::new(), pointer: 8, sizes: &sizes, returns: &returns };
+        assert_eq!(t.size("int32_t[]"), None);
+        assert_eq!(t.size("sha256"), None);
+        assert_eq!(t.size("int32_t[2][3]"), Some(24));
+    }
+
+    #[test]
+    fn unary_unsigned_literals_stay_unsigned() {
+        let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
+        let vars = BTreeMap::from([("i".to_string(), "int32_t".to_string())]);
+        let t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns };
+        let mut b = lift("x = i < -1U;");
+        settle_unsigned(&mut b, &t);
+        assert_eq!(simple(&b[0]), "x = i < -((uint32_t)1)");
+    }
+
+    #[test]
+    fn purify_temp_avoids_existing_variable_names() {
+        let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
+        let vars = BTreeMap::from([("t1".to_string(), "int32_t".to_string()), ("t2".to_string(), "int32_t".to_string())]);
+        let mut t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns };
+        let (temps, _) = purify(&lift("if (a && g(1) == 2) t1 = 1;"), &mut t);
+        assert!(temps.iter().all(|v| v.name != "t1" && v.name != "t2"), "{temps:?}");
     }
 }

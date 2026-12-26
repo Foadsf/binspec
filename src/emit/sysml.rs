@@ -219,6 +219,7 @@ struct Body<'e, 'a, 't> {
     e: &'e mut Emitter<'a>,
     types: Types<'t>,
     names: BTreeMap<String, String>,
+    used: BTreeSet<String>,
     calls: usize,
     stores: usize,
 }
@@ -240,6 +241,14 @@ fn wrap(t: &Text) -> String {
 }
 
 impl Body<'_, '_, '_> {
+    fn step_name(&mut self, prefix: char, index: usize) -> String {
+        let mut n = format!("{prefix}{index}");
+        while !self.used.insert(n.clone()) {
+            n.push('_');
+        }
+        n
+    }
+
     fn name(&self, n: &str) -> String {
         self.names.get(n).or_else(|| self.e.names.get(n)).cloned().unwrap_or_else(|| quote(n))
     }
@@ -306,10 +315,17 @@ impl Body<'_, '_, '_> {
     /// The value of `e` as something of type `ty`.
     fn coerced(&mut self, e: &Expr, ty: &str) -> String {
         match self.types.kind(ty) {
-            _ if ty == "unknown" => self.num(e).0,
+            _ if ty == "unknown" => {
+                let t = self.num(e);
+                self.settle(e, t).0
+            }
             Kind::Bool => self.boolean(e).0,
             Kind::Real => self.real(e).0,
-            _ => self.integer(e).0,
+            _ => {
+                let t = self.integer(e);
+                let widening = self.types.size(ty).is_none_or(|dst| dst > self.size(Some(self.types.of(e))));
+                if widening && !self.fits(e) { self.settle(e, t).0 } else { t.0 }
+            }
         }
     }
 
@@ -492,13 +508,25 @@ impl Body<'_, '_, '_> {
             return (format!("{} {op} {}", wrap(&l), wrap(&r)), Kind::Bool, false);
         }
         let real = l.1 == Kind::Real || r.1 == Kind::Real;
-        let (l, r) = match op {
+        let (mut l, mut r) = match op {
             _ if real => (self.as_real(left, l), self.as_real(right, r)),
             "/" | "%" => (self.settle(left, l), self.settle(right, r)),
             ">>" => (self.settle(left, l), as_number(r)),
             _ if comparison => (self.settle(left, l), self.settle(right, r)),
             _ => (as_number(l), as_number(r)),
         };
+        // C usual arithmetic conversions: when a signed and unsigned integer meet in a comparison,
+        // division or remainder, the signed operand converts to unsigned if its type is no wider.
+        if !real && (comparison || matches!(op, "/" | "%")) {
+            let ls = self.types.size(&lt).unwrap_or(4).max(4);
+            let rs = self.types.size(&rt).unwrap_or(4).max(4);
+            let nonneg_lit = |e: &Expr, t: &Text| matches!(e, Expr::Int(_)) && !t.0.starts_with('-');
+            if l.1 == Kind::Signed && r.1 == Kind::Unsigned && rs >= ls && !nonneg_lit(left, &l) {
+                l = (format!("toUnsigned({}, {})", l.0, rs * 8), Kind::Unsigned, true);
+            } else if r.1 == Kind::Signed && l.1 == Kind::Unsigned && ls >= rs && !nonneg_lit(right, &r) {
+                r = (format!("toUnsigned({}, {})", r.0, ls * 8), Kind::Unsigned, true);
+            }
+        }
         let kind = if comparison {
             Kind::Bool
         } else if real {
@@ -539,7 +567,7 @@ impl Body<'_, '_, '_> {
     /// Writes a call as an action and returns its name.
     fn call(&mut self, call: &Call, pad: &str, then: &str, o: &mut String) -> String {
         self.calls += 1;
-        let name = format!("c{}", self.calls);
+        let name = self.step_name('c', self.calls);
         let mut inputs = Vec::new();
         let target = match &call.target {
             Target::Function(n) => self.name(n),
@@ -607,14 +635,16 @@ impl Body<'_, '_, '_> {
                 let n = self.size(Some(ty.clone()));
                 let (a, v) = (self.address(t), self.coerced(value, &ty));
                 self.stores += 1;
-                let _ = writeln!(o, "{pad}{then}action s{} : Store {{ in address = {a}; in bytes = {n}; in value = {v}; }}", self.stores);
+                let sname = self.step_name('s', self.stores);
+                let _ = writeln!(o, "{pad}{then}action {sname} : Store {{ in address = {a}; in bytes = {n}; in value = {v}; }}");
             }
         }
     }
 
     fn unmodelled(&mut self, text: &str, pad: &str, then: &str, o: &mut String) {
         self.stores += 1;
-        let _ = writeln!(o, "{pad}{then}action s{} : Unmodelled {{ in text = {}; }}", self.stores, string(text));
+        let sname = self.step_name('s', self.stores);
+        let _ = writeln!(o, "{pad}{then}action {sname} : Unmodelled {{ in text = {}; }}", string(text));
     }
 
     /// A statement without control flow.
@@ -674,25 +704,26 @@ impl Body<'_, '_, '_> {
                     let _ = writeln!(o, "{pad}}} until not {};", wrap(&c));
                 }
                 Stmt::Switch { value, cases } => {
-                    let v = self.integer(value);
                     let default = cases.iter().find(|c| c.values.is_empty()).map_or(&[][..], |c| &c.body);
                     let listed: Vec<&Case> = cases.iter().filter(|c| !c.values.is_empty()).collect();
-                    let _ = write!(o, "{pad}{then}");
-                    for (i, c) in listed.iter().enumerate() {
-                        let test = self.equals(&v, &c.values);
-                        let _ = writeln!(o, "{}if {test} {{", if i > 0 { " else " } else { "" });
-                        self.structured(&c.body, returns, depth + 1, "", o);
-                        let _ = write!(o, "{pad}}}");
-                    }
                     if listed.is_empty() {
-                        let _ = write!(o, "if true {{\n{pad}}}");
+                        self.structured(default, returns, depth, then, o);
+                    } else {
+                        let v = self.integer(value);
+                        let _ = write!(o, "{pad}{then}");
+                        for (i, c) in listed.iter().enumerate() {
+                            let test = self.equals(&v, &c.values);
+                            let _ = writeln!(o, "{}if {test} {{", if i > 0 { " else " } else { "" });
+                            self.structured(&c.body, returns, depth + 1, "", o);
+                            let _ = write!(o, "{pad}}}");
+                        }
+                        if !default.is_empty() {
+                            let _ = writeln!(o, " else {{");
+                            self.structured(default, returns, depth + 1, "", o);
+                            let _ = write!(o, "{pad}}}");
+                        }
+                        let _ = writeln!(o);
                     }
-                    if !default.is_empty() {
-                        let _ = writeln!(o, " else {{");
-                        self.structured(default, returns, depth + 1, "", o);
-                        let _ = write!(o, "{pad}}}");
-                    }
-                    let _ = writeln!(o);
                 }
                 s => self.step(s, returns, &pad, then, o),
             }
@@ -729,20 +760,31 @@ impl Body<'_, '_, '_> {
         for (_, t) in g.edges.iter().flatten() {
             incoming[*t] += 1;
         }
-        let own = |n: usize| match &g.nodes[n] {
-            Node::Block(_) => format!("b{}", n + 1),
-            Node::Merge => format!("m{}", n + 1),
-            _ => format!("d{}", n + 1),
-        };
+        let mut own_names = Vec::with_capacity(g.nodes.len());
+        let mut merge_names = vec![String::new(); g.nodes.len()];
+        for (i, node) in g.nodes.iter().enumerate() {
+            let p = match node {
+                Node::Block(_) => 'b',
+                Node::Merge => 'm',
+                _ => 'd',
+            };
+            let own = self.step_name(p, i + 1);
+            if *node == Node::Merge {
+                merge_names[i] = own.clone();
+            } else if incoming[i] > 1 {
+                merge_names[i] = self.step_name('m', i + 1);
+            }
+            own_names.push(own);
+        }
         // An action waits for all its predecessors, so paths have to be merged in front of it.
-        let entry = |n: usize| if incoming[n] > 1 { format!("m{}", n + 1) } else { own(n) };
+        let entry = |n: usize| if incoming[n] > 1 { &merge_names[n] } else { &own_names[n] };
         let _ = writeln!(o, "{pad}first start then {};", entry(g.start));
         for (i, node) in g.nodes.iter().enumerate() {
-            let name = own(i);
+            let name = own_names[i].clone();
             if incoming[i] > 1 || *node == Node::Merge {
-                let _ = writeln!(o, "{pad}merge m{};", i + 1);
+                let _ = writeln!(o, "{pad}merge {};", merge_names[i]);
                 if *node != Node::Merge {
-                    let _ = writeln!(o, "{pad}first m{} then {name};", i + 1);
+                    let _ = writeln!(o, "{pad}first {} then {name};", merge_names[i]);
                 }
             }
             match node {
@@ -970,7 +1012,8 @@ impl<'a> Emitter<'a> {
         // Some call sites pass more than the function was found to use.
         for k in f.parameters.len()..extra {
             let t = self.ty("unknown");
-            let _ = writeln!(o, "{pad}in a{} : {t} [0..1];", k + 1);
+            let aname = local.add(&format!("a{}", k + 1));
+            let _ = writeln!(o, "{pad}in {aname} : {t} [0..1];");
         }
         if f.returns != "void" {
             let t = self.ty(&f.returns);
@@ -1001,7 +1044,7 @@ impl<'a> Emitter<'a> {
             });
             let _ = writeln!(o, "{pad}attribute {n} : {t}{count};");
         }
-        let mut b = Body { e: self, types, names: local.map, calls: 0, stores: 0 };
+        let mut b = Body { e: self, types, names: local.map, used: local.used, calls: 0, stores: 0 };
         if lower::is_structured(&nested, true) && lower::depth(&nested) <= 12 {
             let _ = writeln!(o, "{pad}first start;");
             b.structured(&nested, &f.returns, pad.len() / 4, "then ", o);
@@ -1113,12 +1156,26 @@ pub fn render(m: &Model) -> String {
         let _ = writeln!(packages, "    package {} {{", quote(l));
         let _ = writeln!(packages, "        private import Types::*;");
         for i in list {
-            let a = e.import_action(i);
-            e.action(&quote(&i.name), &a, "        ", &mut packages);
+            if i.kind == "data" {
+                let mut d = Vec::new();
+                d.extend(i.demangled.clone());
+                d.push("Imported data symbol.".into());
+                let t = e.ty("unknown");
+                let _ = writeln!(packages, "        attribute def {} :> {t} {{", quote(&i.name));
+                doc(&mut packages, "            ", &d);
+                let _ = writeln!(packages, "        }}");
+            } else {
+                let a = e.import_action(i);
+                e.action(&quote(&i.name), &a, "        ", &mut packages);
+            }
         }
         let _ = writeln!(packages, "        port def Services {{");
         for i in list {
-            let _ = writeln!(packages, "            ref action {} : {}::{};", quote(&format!("call {}", i.name)), quote(l), quote(&i.name));
+            if i.kind == "data" {
+                let _ = writeln!(packages, "            attribute {} : {}::{};", quote(&format!("data {}", i.name)), quote(l), quote(&i.name));
+            } else {
+                let _ = writeln!(packages, "            ref action {} : {}::{};", quote(&format!("call {}", i.name)), quote(l), quote(&i.name));
+            }
         }
         let _ = writeln!(packages, "        }}\n        part def Library {{ port services : Services; }}\n    }}");
     }
@@ -1317,6 +1374,7 @@ fn initial(bytes: &str, ty: &str, m: &Model) -> Option<String> {
             };
             Some(format!("{r:?}")).filter(|_| r.is_finite())?
         }
+        Kind::Signed if b.len() == 16 && v >> 127 != 0 => (v as i128).to_string(),
         Kind::Signed if b.len() < 16 && v >> (b.len() * 8 - 1) != 0 => (v as i128 - (1i128 << (b.len() * 8))).to_string(),
         _ => v.to_string(),
     })
@@ -1376,7 +1434,7 @@ mod tests {
         let mut e = Emitter::new(&m);
         let vars = l.parameters.iter().map(|v| (v.name.clone(), v.ty.clone())).collect();
         let types = Types { vars, pointer: 8, sizes: &sizes, returns: &returns };
-        let mut b = Body { e: &mut e, types, names: BTreeMap::new(), calls: 0, stores: 0 };
+        let mut b = Body { e: &mut e, types, names: BTreeMap::new(), used: BTreeSet::new(), calls: 0, stores: 0 };
         let mut o = String::new();
         b.structured(&l.body, "int32_t", 0, "", &mut o);
         o
@@ -1417,5 +1475,54 @@ mod tests {
     #[test]
     fn memory_writes_state_their_width() {
         assert_eq!(body("int8 p", "*(uint2 *)(p + 6) = 7;"), "action s1 : Store { in address = p + 6; in bytes = 2; in value = 7; }\n");
+    }
+
+    #[test]
+    fn mixed_signed_unsigned_and_widening_are_exact() {
+        assert_eq!(body("int4 a, uint4 u, bool b", "b = a < u;"), "assign b := toUnsigned(a, 32) < u;\n");
+        assert_eq!(body("int4 a, uint4 u, uint4 q", "q = a / u;"), "assign q := quotient(toUnsigned(a, 32), u);\n");
+        assert_eq!(body("int8 a, uint4 u, bool b", "b = a < u;"), "assign b := a < u;\n");
+        assert_eq!(body("uint4 a, uint4 b, uint8 w", "w = a - b;"), "assign w := toUnsigned(a - b, 32);\n");
+    }
+
+    #[test]
+    fn default_only_switch_runs_its_body() {
+        let out = body("int4 x, int4 y", "switch (x) { default: y = 1; }");
+        assert_eq!(out, "assign y := 1;\n");
+    }
+
+    #[test]
+    fn step_names_avoid_dwarf_variable_collisions() {
+        let mut m = crate::analyze::empty_model();
+        let l = crate::clift::lift("void f(int4 c1, int8 s1)\n{\n *(int4 *)s1 = 1;\n g(c1);\n}\n").unwrap();
+        m.functions.push(Function {
+            name: "f".into(),
+            demangled: None,
+            address: 0x1000,
+            size: 16,
+            instructions: 4,
+            cyclomatic_complexity: 1,
+            found_by: "debug_info",
+            entry_point: false,
+            exported: false,
+            never_returns: false,
+            recovery: "complete",
+            warnings: Vec::new(),
+            returns: l.returns,
+            parameters: l.parameters,
+            declared: None,
+            locals: l.locals,
+            globals: Vec::new(),
+            calls: Vec::new(),
+            uses: Vec::new(),
+            calls_through_pointers: false,
+            strings: Vec::new(),
+            body: l.body,
+        });
+        let out = render(&m);
+        assert!(out.contains("in c1 : int32_t;"));
+        assert!(out.contains("in s1 : int64_t;"));
+        assert!(out.contains("action s1_ : Store"), "{out}");
+        assert!(out.contains("action c1_ : "), "{out}");
     }
 }

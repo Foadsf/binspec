@@ -92,7 +92,7 @@ action def fn_1001d80 {
 The complete output also has:
 - **Structure**: format, processor, sections, libraries, imports and exports as parts, ports and connections.
 - **Behaviour**: each function is an `action def` with typed parameters. Code that only nests uses `if`, `while` and `loop`; code that jumps becomes a graph of `decide` and `merge` nodes. Pointer arithmetic is in bytes, memory accesses state their width, and unsigned wrap-around is written out.
-- **Data**: global variables with their initial values, read-only tables and text, structures and enumerations from DWARF.
+- **Data**: global variables with their initial values, read-only tables and text, structures and enumerations from DWARF or PDB.
 - **Call graph**, complexity per function, and a `recovery` mark: `complete`, `partial` or `failed`, always with the reason.
 
 [docs/example](docs/example) has the complete output for [tests/programs/sample.c](tests/programs/sample.c).
@@ -117,14 +117,14 @@ The complete output also has:
 
 ## How far to trust it
 
-The test suite compiles one C program for 17 platforms, recovers the specification from each binary and checks the facts. For 16 of them it also *executes* the recovered model with a small interpreter ([tests/replay.py](tests/replay.py)) and compares the output with that of the original program: checksum, linked list, sorting through a callback and text lookup are identical. All SysML output is validated by [Open-MBEE's checker](https://github.com/Open-MBEE/sysml-toolkit) in strict mode.
+The test suite compiles one C program for 17 platforms, recovers the specification from each binary and checks the facts. For all 17 of them it also *executes* the recovered model with a small interpreter ([tests/replay.py](tests/replay.py)) and compares the output with that of the original program: checksum, linked list, sorting through a callback and text lookup are identical. All SysML output is validated by [Open-MBEE's checker](https://github.com/Open-MBEE/sysml-toolkit) in strict mode.
 
 Still, compiling destroys information that no tool can bring back:
 
 - Names, comments, intent and original types are gone unless there is debug information. The specification says *how* the program works, not *why*.
 - Decompilation is a reconstruction. A `partial` function has a reason next to it; `complete` means that nothing suspicious was noticed, not that it was proven right. Check what matters against the program.
 - Packed, encrypted, self-modifying, virtualised (VMProtect and the like) or JIT-compiled code is not unpacked. High entropy and UPX are reported. .NET, Java and Python bytecode is not decompiled; use a decompiler for those.
-- Floating-point arguments of functions like `printf`, all variable arguments on Apple silicon, and vector instructions are often recovered incompletely.
+- Variable arguments whose format string is not a compile-time constant (and non-format variadic functions on Apple silicon), and vector instructions, are often recovered incompletely.
 - Parameters and results are inferred from use. A result that is only passed on from the last call, and that nothing in the file uses, can be missing; an unused parameter can too, or a leftover register can look like one.
 - C++ classes, virtual calls and exceptions appear as the pointer operations they compile to.
 - The time limit per function counts real time. On a much slower computer a huge function may hit it, and the output then differs and says so.

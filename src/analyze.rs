@@ -185,6 +185,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
     }
     pool.tell(d.thunks.iter().map(|(&a, t)| Known { addr: a, noreturn: d.noreturn.contains(&a), thumb: None, like: externals.get(t).copied(), declare: None }));
+    d.known.extend(d.thunks.keys());
 
     let wanted: Option<BTreeSet<u64>> = (!o.only.is_empty()).then(|| {
         let by_name = |n: &str| p.seeds.iter().filter(|s| s.1.name.as_deref() == Some(n)).map(|s| *s.0).collect::<Vec<_>>();
@@ -436,7 +437,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             let own = format!("fn_{callee:x}(");
             for at in calls.iter().map(|c| c.1).chain([*callee]).collect::<BTreeSet<u64>>() {
                 let text = format!("extern {};", header.replacen(&own, &format!("fn_{at:x}("), 1));
-                declare.push(Known { addr: at, noreturn: false, thumb: None, like: None, declare: Some(text) });
+                declare.push(Known { addr: at, noreturn: d.noreturn.contains(&at), thumb: None, like: None, declare: Some(text) });
             }
         }
         if again.is_empty() {
@@ -587,7 +588,7 @@ impl Resolver<'_> {
         Expr::Global(format!("data_{a:x}"))
     }
 
-    fn fix(&self, e: &mut Expr, vars: &BTreeSet<&str>) {
+    fn fix(&self, e: &mut Expr, vars: &BTreeSet<&str>, addresses: &mut BTreeMap<String, u64>) {
         let new = match e {
             Expr::Var(n) if vars.contains(n.as_str()) => return,
             Expr::Var(n) => {
@@ -603,7 +604,13 @@ impl Resolver<'_> {
                     // The loader's pointer to an import holds the address of the import.
                     match self.slots.get(&a) {
                         Some(i) => Expr::Function(i.to_string()),
-                        None => self.global(a),
+                        None => {
+                            let g = self.global(a);
+                            if let Expr::Global(name) = &g {
+                                addresses.entry(name.clone()).or_insert(a);
+                            }
+                            g
+                        }
                     }
                 } else {
                     Expr::Global(n.clone())
@@ -668,7 +675,7 @@ fn strings(p: &Program, quoted: &BTreeSet<&str>) -> Vec<StringRef> {
         let mut start = 0;
         for end in (0..b.len()).filter(|&i| b[i] == 0) {
             // The text starts after the last byte that cannot be part of it.
-            let from = (start..end).rev().find(|&i| b[i] < 0x20 && !b"\\t\\n\\r".contains(&b[i])).map_or(start, |i| i + 1);
+            let from = (start..end).rev().find(|&i| b[i] < 0x20 && !b"\t\n\r".contains(&b[i])).map_or(start, |i| i + 1);
             if let Some(value) = p.string_at(s.addr + from as u64, 4).filter(|t| !quoted.contains(t.as_str())) {
                 out.push(StringRef { address: s.addr + from as u64, value });
             }
@@ -695,21 +702,90 @@ fn constants(p: &Program, at: &BTreeSet<u64>) -> Vec<Constant> {
 /// C runtime routines that are handed `main`, and the position of that argument.
 const START: &[(&str, usize)] = &[("__libc_start_main", 0), ("__uClibc_main", 0), ("__libc_start1", 4), ("__libc_start1_gcrt", 4), ("__libc_init", 2)];
 
-/// Does this program's code compute the targets of indirect calls, as a jump table does?
-/// Otherwise an "unrecovered jump table" is simply a tail call through a pointer.
-fn computed_calls(body: &[Stmt]) -> bool {
-    let mut found = false;
+/// True only when every indirect call in `body` (at least one) targets a plain function pointer
+/// rather than a computed jump-table address (including through a local variable).
+fn is_simple_indirect_tail_call(body: &[Stmt]) -> bool {
+    let expr_computed = |e: &Expr| -> bool {
+        let mut bad = false;
+        walk_expr(
+            &mut e.clone(),
+            &mut |x| match x {
+                Expr::Binary { op: "*" | "<<", .. } | Expr::Raw(_) => bad = true,
+                Expr::Index { index, .. } if !matches!(**index, Expr::Int(_)) => bad = true,
+                _ => {}
+            },
+            &mut |_| {},
+        );
+        bad
+    };
+    let mut computed_vars = BTreeSet::new();
+    let collect_assigns = |stmts: &[Stmt]| {
+        fn visit(stmts: &[Stmt], out: &mut Vec<(String, Expr)>) {
+            for s in stmts {
+                match s {
+                    Stmt::Assign { target: Expr::Var(v), value } => out.push((v.clone(), value.clone())),
+                    Stmt::If { then, otherwise, .. } => {
+                        visit(then, out);
+                        visit(otherwise, out);
+                    }
+                    Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => visit(body, out),
+                    Stmt::Switch { cases, .. } => cases.iter().for_each(|c| visit(&c.body, out)),
+                    _ => {}
+                }
+            }
+        }
+        let mut assigns = Vec::new();
+        visit(stmts, &mut assigns);
+        assigns
+    };
+    let assigns = collect_assigns(body);
+    for (v, val) in &assigns {
+        if expr_computed(val) {
+            computed_vars.insert(v.clone());
+        }
+    }
+    // Propagate computed-ness across simple variable copies.
+    for _ in 0..4 {
+        let before = computed_vars.len();
+        for (v, val) in &assigns {
+            let mut uses_computed = false;
+            walk_expr(&mut val.clone(), &mut |x| {
+                if let Expr::Var(n) = x {
+                    if computed_vars.contains(n) {
+                        uses_computed = true;
+                    }
+                }
+            }, &mut |_| {});
+            if uses_computed {
+                computed_vars.insert(v.clone());
+            }
+        }
+        if computed_vars.len() == before {
+            break;
+        }
+    }
+    let mut saw_pointer = false;
+    let mut computed = false;
     walk(&mut body.to_vec(), &mut |_| {}, &mut |c| {
         if let Target::Pointer(t) = &mut c.target {
-            let mut look = |e: &mut Expr| match e {
-                Expr::Binary { op: "*" | "<<", .. } | Expr::Raw(_) => found = true,
-                Expr::Index { index, .. } if !matches!(**index, Expr::Int(_)) => found = true,
-                _ => {}
-            };
-            walk_expr(t, &mut look, &mut |_| {});
+            saw_pointer = true;
+            if expr_computed(t) {
+                computed = true;
+            }
+            walk_expr(
+                t,
+                &mut |x| {
+                    if let Expr::Var(n) = x {
+                        if computed_vars.contains(n) {
+                            computed = true;
+                        }
+                    }
+                },
+                &mut |_| {},
+            );
         }
     });
-    found
+    saw_pointer && !computed
 }
 
 /// One line instead of hundreds for blocks that constant conditions make unreachable.
@@ -803,13 +879,29 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         } else if out.error.is_none() {
             out.error = Some("the decompiler output could not be read".into());
         }
+        // The value of the global pointer register is a convention, not part of the algorithm.
+        fn strip_register_inits(stmts: &mut Vec<Stmt>, registers: &[(&str, u64)]) {
+            stmts.retain(|s| !matches!(s, Stmt::Assign { target: Expr::Var(n) | Expr::Global(n), value: Expr::Int(_) } if registers.iter().any(|r| r.0 == n)));
+            for s in stmts {
+                match s {
+                    Stmt::If { then, otherwise, .. } => {
+                        strip_register_inits(then, registers);
+                        strip_register_inits(otherwise, registers);
+                    }
+                    Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => strip_register_inits(body, registers),
+                    Stmt::Switch { cases, .. } => cases.iter_mut().for_each(|c| strip_register_inits(&mut c.body, registers)),
+                    _ => {}
+                }
+            }
+        }
+        strip_register_inits(&mut body, &p.registers);
         let vars: BTreeSet<&str> = parameters.iter().chain(&locals).map(|v: &Variable| v.name.as_str()).collect();
         let (mut calls, mut uses, mut strings) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut touched = BTreeSet::new();
         walk(
             &mut body,
             &mut |e| {
-                r.fix(e, &vars);
+                r.fix(e, &vars, &mut addresses);
                 if let Expr::Text(t) = e {
                     strings.insert(t.clone());
                 }
@@ -844,7 +936,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         for v in clift::globals(&out.globals) {
             let address = ram_address(&v.name);
             let mut e = Expr::Var(v.name);
-            r.fix(&mut e, &vars);
+            r.fix(&mut e, &vars, &mut addresses);
             if let Expr::Global(n) = e {
                 addresses.extend(address.map(|a| (n.clone(), a)));
                 types.entry(n).or_insert(v.ty);
@@ -858,12 +950,10 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         let (sizes, returned) = (BTreeMap::new(), BTreeMap::new());
         let known = parameters.iter().chain(&locals).chain(&touched).map(|v| (v.name.clone(), v.ty.clone())).collect();
         crate::lower::settle_unsigned(&mut body, &crate::lower::Types { vars: known, pointer: (p.bits as u64 / 8).max(1), sizes: &sizes, returns: &returned });
-        // The value of the global pointer register is a convention, not part of the algorithm.
-        body.retain(|s| !matches!(s, Stmt::Assign { target: Expr::Var(n) | Expr::Global(n), value: Expr::Int(_) } if p.registers.iter().any(|r| r.0 == n)));
         let mut warnings = out.warnings;
         tidy(&mut warnings);
         warnings.retain(|w| !NOISE.iter().any(|n| w.contains(n)));
-        if !computed_calls(&body) {
+        if is_simple_indirect_tail_call(&body) {
             warnings.retain(|w| !w.contains("Could not recover jumptable") && !w.contains("Treating indirect jump as call"));
         }
         if raw > 0 {
@@ -919,28 +1009,36 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         m.strings = strings(p, &quoted);
     }
     // Functions may see one variable differently; describe it the way most of them do.
+    let type_sizes: BTreeMap<String, u64> = info.types.iter().map(|t| (t.name.clone(), t.size)).collect();
     m.globals = globals
         .into_iter()
         .map(|(name, seen)| {
             let ty = seen.into_iter().max_by_key(|(t, n)| (t != "unknown", *n)).map(|s| s.0).unwrap_or_default();
-            let address = addresses.get(&name).copied().unwrap_or(0);
-            let size = crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &BTreeMap::new(), returns: &BTreeMap::new() }.size(&ty);
-            let bytes = p.bytes(address, size.unwrap_or(1).clamp(1, 256) as usize).filter(|b| b.iter().any(|x| *x != 0));
+            let known_addr = addresses.get(&name).copied();
+            let address = known_addr.unwrap_or(0);
+            let size = crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &BTreeMap::new() }.size(&ty);
+            let bytes = known_addr.and_then(|a| p.bytes(a, size.unwrap_or(1).clamp(1, 256) as usize)).filter(|b| b.iter().any(|x| *x != 0));
             GlobalVariable { name, address, ty, initial: bytes.map(hex) }
         })
         .collect();
 
+    const KNOWN_DATA_IMPORTS: &[&str] = &["stdin", "stdout", "stderr", "__stdinp", "__stdoutp", "__stderrp", "environ", "optarg", "optind", "opterr", "optopt", "__progname"];
+    let called_imports: BTreeSet<&str> = m.functions.iter().flat_map(|f| f.uses.iter().map(String::as_str)).collect();
     let signature = |n: &str| libc::signature(n, p.bits, p.format == "PE" || p.format == "COFF");
     m.imports = p
         .imports
         .iter()
-        .map(|i| Import {
-            returns: signature(&i.name).map(|s| s.0),
-            parameters: signature(&i.name).map(|s| s.1).unwrap_or_default(),
-            library: i.library.clone(),
-            demangled: demangle(&i.name),
-            arity: arity.get(&i.name).copied().map(|n| n.max(libc::parameters(&i.name).unwrap_or(0))),
-            name: i.name.clone(),
+        .map(|i| {
+            let is_data = (i.is_data || KNOWN_DATA_IMPORTS.contains(&libc::bare(&i.name))) && !called_imports.contains(i.name.as_str());
+            Import {
+                returns: (!is_data).then(|| signature(&i.name).map(|s| s.0)).flatten(),
+                parameters: if is_data { Vec::new() } else { signature(&i.name).map(|s| s.1).unwrap_or_default() },
+                library: i.library.clone(),
+                demangled: demangle(&i.name),
+                arity: (!is_data).then(|| arity.get(&i.name).copied().map(|n| n.max(libc::parameters(&i.name).unwrap_or(0)))).flatten(),
+                kind: if is_data { "data" } else { "function" },
+                name: i.name.clone(),
+            }
         })
         .collect();
     let described: BTreeSet<u64> = m.functions.iter().map(|f| f.address).collect();
@@ -986,5 +1084,47 @@ mod tests {
         assert_eq!(demangle("_ZN3foo3barEv").unwrap(), "foo::bar()");
         assert_eq!(demangle("_ZN4core3fmt9Formatter3pad17h0123456789abcdefE").unwrap(), "core::fmt::Formatter::pad");
         assert!(demangle("printf").is_none());
+    }
+
+    #[test]
+    fn indirect_tail_call_filter_preserves_real_jumptable_failures() {
+        // Empty body (dropped switch): must NOT suppress jumptable warnings.
+        assert!(!is_simple_indirect_tail_call(&[]));
+        // Indirect call via local computed from a jump table: must NOT suppress.
+        let computed = clift::lift("void f(int8 i)\n{\n code *p;\n p = *(code **)(0x4000 + i * 8);\n (*p)();\n}\n").unwrap().body;
+        assert!(!is_simple_indirect_tail_call(&computed));
+        // Plain tail call through a function pointer parameter: safe to suppress.
+        let plain = clift::lift("void f(code *cb)\n{\n (*cb)();\n}\n").unwrap().body;
+        assert!(is_simple_indirect_tail_call(&plain));
+    }
+
+    #[test]
+    fn rodata_strings_preserve_tabs_and_newlines() {
+        let mut p = Program {
+            format: "ELF".into(),
+            segments: vec![image::Segment {
+                addr: 0x2000,
+                size: 16,
+                data: b"line1\n\tline2\0\0\0\0".to_vec(),
+                write: false,
+                exec: false,
+            }],
+            sections: vec![image::Section {
+                name: ".rodata".into(),
+                addr: 0x2000,
+                size: 16,
+                kind: "strings",
+                write: false,
+                exec: false,
+                entropy: 0.0,
+                mapped: true,
+            }],
+            ..Default::default()
+        };
+        let _ = &mut p;
+        let found = strings(&p, &BTreeSet::new());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].address, 0x2000);
+        assert_eq!(found[0].value, "line1\n\tline2");
     }
 }

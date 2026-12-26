@@ -35,6 +35,7 @@ pub struct Section {
 pub struct Import {
     pub library: Option<String>,
     pub name: String,
+    pub is_data: bool,
     /// Pointers the OS loader fills with the address of this import.
     pub slots: Vec<u64>,
     /// Stand-in address outside the program.
@@ -120,7 +121,7 @@ impl Program {
     pub fn is_table(&self, a: u64) -> bool {
         a >= 0x1000
             && self.format != "raw"
-            && self.sections.iter().any(|s| s.mapped && (matches!(s.kind, "read_only_data" | "strings") || s.name == ".data.rel.ro") && a >= s.addr && a - s.addr < s.size)
+            && self.sections.iter().any(|s| s.mapped && (matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const")) && a >= s.addr && a - s.addr < s.size)
             && !self.is_writable(a)
     }
 
@@ -552,6 +553,17 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
             import(&mut p, lib, name);
         }
     }
+    let data_imports: BTreeSet<String> = f
+        .dynamic_symbols()
+        .chain(f.symbols())
+        .filter(|s| s.is_undefined() && s.kind() == SymbolKind::Data)
+        .filter_map(|s| s.name().ok().map(|n| clean(n)))
+        .collect();
+    for imp in &mut p.imports {
+        if data_imports.contains(&imp.name) {
+            imp.is_data = true;
+        }
+    }
     if format == BinaryFormat::Elf {
         elf_relocations(f, &mut p);
         if arch.starts_with("mips") {
@@ -719,23 +731,7 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
     // Give every import a stand-in address in unused space next to the program.
     p.imports.sort_by(|a, b| (&a.library, &a.name).cmp(&(&b.library, &b.name)));
     let need = 16 * (p.imports.len() as u64 + 1);
-    let top = p.segments.iter().map(|s| s.addr.saturating_add(s.size)).max().unwrap_or(0);
-    let limit = if p.bits >= 64 { u64::MAX } else { (1u64 << p.bits) - 1 };
-    let mut base = (top | 0xffff).saturating_add(0x10001);
-    if base.checked_add(need).is_none_or(|e| e > limit) {
-        let mut prev = 0x1000;
-        base = 0;
-        for s in &p.segments {
-            if s.addr > prev && s.addr - prev > need + 0x20 {
-                base = (prev + 15) & !15;
-                break;
-            }
-            prev = prev.max(s.addr + s.size);
-        }
-        if base == 0 && !p.imports.is_empty() {
-            bail!("no free address space for {} imports", p.imports.len());
-        }
-    }
+    let base = import_base(&p, need)?;
     for (i, imp) in p.imports.iter_mut().enumerate() {
         imp.addr = base + 16 * i as u64;
         imp.slots.sort_unstable();
@@ -751,7 +747,7 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
     }
     const LOADER_ONLY: &[&str] = &[".got", ".data.rel.ro", ".init_array", ".fini_array", ".dynamic", ".toc", "__got", "__const", "__auth_got"];
     let fixed = |s: &&Section| s.size > 0 && s.mapped && (LOADER_ONLY.contains(&s.name.as_str()) || !s.write && s.kind != "debug");
-    p.constant = p.sections.iter().filter(fixed).map(|s| (s.addr, s.size)).collect();
+    p.constant.extend(p.sections.iter().filter(fixed).map(|s| (s.addr, s.size)));
     if p.arch.starts_with("riscv") {
         // `jalr` clears bit 0 of its target, which hides that the target is an import.
         let tables: Vec<(u64, u64)> = p.sections.iter().filter(|s| s.name == ".got.plt" || s.name == ".got").map(|s| (s.addr, s.size)).collect();
@@ -764,6 +760,31 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
     p.libraries.sort();
     p.libraries.dedup();
     Ok(p)
+}
+
+fn import_base(p: &Program, need: u64) -> Result<u64> {
+    let top = p.segments.iter().map(|s| s.addr.saturating_add(s.size)).max().unwrap_or(0);
+    let limit = if p.bits >= 64 { u64::MAX } else { (1u64 << p.bits) - 1 };
+    let base = (top | 0xffff).saturating_add(0x10001);
+    if base.checked_add(need).is_some_and(|e| e <= limit) {
+        return Ok(base);
+    }
+    let mut prev = 0x1000u64;
+    for s in &p.segments {
+        if s.addr > prev && s.addr - prev > need + 0x20 {
+            return Ok((prev + 15) & !15);
+        }
+        prev = prev.max(s.addr.saturating_add(s.size));
+    }
+    if need > 16 {
+        bail!("no free address space for {} imports", need / 16 - 1);
+    }
+    Ok(0)
+}
+
+/// Look up an ELF/COFF `.name` section or its Mach-O `__name` counterpart.
+pub(crate) fn section_by_name<'a>(f: &'a object::File<'a>, name: &str) -> Option<object::Section<'a, 'a>> {
+    f.section_by_name(name).or_else(|| name.strip_prefix('.').and_then(|s| f.section_by_name(&format!("__{s}"))))
 }
 
 fn os_name(f: &object::File, data: &[u8]) -> String {
@@ -869,20 +890,21 @@ fn relocate_object(
     clean: &dyn Fn(&str) -> String,
 ) {
     // Slots for undefined symbols and GOT entries, in one synthetic segment.
-    let undefined: BTreeMap<object::SymbolIndex, String> = f
+    let undefined: BTreeMap<object::SymbolIndex, (String, bool)> = f
         .symbols()
         .filter(|s| s.is_undefined() || s.is_common())
-        .filter_map(|s| s.name().ok().filter(|n| !n.is_empty()).map(|n| (s.index(), clean(n))))
+        .filter_map(|s| s.name().ok().filter(|n| !n.is_empty()).map(|n| (s.index(), (clean(n), s.kind() == SymbolKind::Data))))
         .collect();
-    let top = p.segments.iter().map(|s| s.addr + s.size).max().unwrap_or(0x10_0000);
-    let table = (top | 0xfff) + 1;
+    let top = p.segments.iter().map(|s| s.addr.saturating_add(s.size)).max().unwrap_or(0x10_0000);
+    let table = (top | 0xfff).saturating_add(1);
     let ptr = p.ptr().max(2) as u64;
     let mut slots: BTreeMap<object::SymbolIndex, u64> = BTreeMap::new();
-    let mut names: BTreeMap<String, u64> = BTreeMap::new();
-    for (i, n) in &undefined {
+    let mut names: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+    for (i, (n, is_data)) in &undefined {
         let next = names.len() as u64;
-        let a = *names.entry(n.clone()).or_insert(table + next * ptr);
-        slots.insert(*i, a);
+        let entry = names.entry(n.clone()).or_insert((table + next * ptr, *is_data));
+        entry.1 |= *is_data;
+        slots.insert(*i, entry.0);
     }
     // Final import addresses must be known before relocating: mirror the scheme of `finish`.
     let mut got: BTreeMap<object::SymbolIndex, u64> = BTreeMap::new();
@@ -891,7 +913,7 @@ fn relocate_object(
     for s in &sections {
         for (_, r) in s.relocations() {
             if let RelocationTarget::Symbol(i) = r.target() {
-                if is_got(&r) && !undefined.contains_key(&i) && !got.contains_key(&i) {
+                if is_got(&p.arch, &r) && !undefined.contains_key(&i) && !got.contains_key(&i) {
                     got.insert(i, got_next);
                     got_next += ptr;
                 }
@@ -901,12 +923,12 @@ fn relocate_object(
     if got_next > table {
         p.segments.push(Segment { addr: table, size: got_next - table, data: vec![0; (got_next - table) as usize], write: false, exec: false });
     }
-    let ext_top = p.segments.iter().map(|s| s.addr + s.size).max().unwrap_or(0);
-    let ext_base = (ext_top | 0xffff) + 0x10001;
+    let ext_base = import_base(p, 16 * (names.len() as u64 + 1)).unwrap_or(0);
     let ext: BTreeMap<&String, u64> = names.keys().enumerate().map(|(i, n)| (n, ext_base + 16 * i as u64)).collect();
-    for (n, slot) in &names {
+    for (n, &(slot, is_data)) in &names {
         let i = import(p, None, n.clone());
-        p.imports[i].slots.push(*slot);
+        p.imports[i].slots.push(slot);
+        p.imports[i].is_data |= is_data;
     }
 
     let mut skipped = 0;
@@ -915,9 +937,9 @@ fn relocate_object(
         for (off, r) in s.relocations() {
             let at = base + off;
             let target = match r.target() {
-                RelocationTarget::Symbol(i) if is_got(&r) => slots.get(&i).or(got.get(&i)).copied(),
+                RelocationTarget::Symbol(i) if is_got(&p.arch, &r) => slots.get(&i).or(got.get(&i)).copied(),
                 RelocationTarget::Symbol(i) => match undefined.get(&i) {
-                    Some(n) => ext.get(n).copied(),
+                    Some((n, _)) => ext.get(n).copied(),
                     None => f.symbol_by_index(i).ok().and_then(|y| {
                         let si = y.section_index()?;
                         let sec = f.section_by_index(si).ok()?.address();
@@ -935,8 +957,11 @@ fn relocate_object(
     }
     for (i, a) in &got {
         if let Ok(y) = f.symbol_by_index(*i) {
-            if let Some(b) = y.section_index().and_then(|si| bases.get(&si.0)) {
-                p.write(*a, b + y.address(), ptr as usize);
+            if let Some(si) = y.section_index() {
+                if let Some(b) = bases.get(&si.0) {
+                    let sec = f.section_by_index(si).map_or(0, |s| s.address());
+                    p.write(*a, b + y.address().wrapping_sub(sec), ptr as usize);
+                }
             }
         }
     }
@@ -964,8 +989,10 @@ fn elf_type(r: &object::Relocation) -> u32 {
     }
 }
 
-fn is_got(r: &object::Relocation) -> bool {
-    matches!(r.kind(), RelocationKind::GotRelative | RelocationKind::Got) || matches!(elf_type(r), 41 | 42 | 311 | 312)
+fn is_got(arch: &str, r: &object::Relocation) -> bool {
+    matches!(r.kind(), RelocationKind::GotRelative | RelocationKind::Got)
+        || (arch == "x86_64" && matches!(elf_type(r), 41 | 42))
+        || (arch == "aarch64" && matches!(elf_type(r), 311 | 312))
 }
 
 fn apply(p: &mut Program, at: u64, s: u64, r: &object::Relocation) -> bool {
@@ -1032,6 +1059,7 @@ fn elf_relocations(f: &object::File, p: &mut Program) {
     let table = f.dynamic_symbol_table();
     let by_name: BTreeMap<String, usize> = p.imports.iter().enumerate().map(|(i, x)| (x.name.clone(), i)).collect();
     let n = p.ptr();
+    let got_plt = f.section_by_name(".got.plt").map(|s| (s.address(), s.size()));
     for (at, r) in it {
         match r.target() {
             RelocationTarget::Symbol(i) => {
@@ -1046,10 +1074,16 @@ fn elf_relocations(f: &object::File, p: &mut Program) {
                         None => import(p, None, name.to_string()),
                     };
                     p.imports[k].slots.push(at);
+                    if s.kind() == SymbolKind::Data {
+                        p.imports[k].is_data = true;
+                    }
                 } else {
                     let v = s.address().wrapping_add(r.addend() as u64);
                     p.write(at, v, n);
                     p.pointers.insert(v);
+                    if got_plt.is_some_and(|(a, sz)| at >= a && at - a < sz) {
+                        p.constant.push((at, n as u64));
+                    }
                 }
             }
             _ if relative.contains(&elf_type(&r)) => {
@@ -1087,11 +1121,14 @@ fn mips_got(f: &object::File, p: &mut Program) {
         if i < first {
             continue;
         }
-        let slot = got + (local + i - first) * n;
+        let slot = got.wrapping_add(local.saturating_add(i - first).saturating_mul(n));
         if s.is_undefined() {
             let Ok(name) = s.name() else { continue };
             let k = import(p, None, name.to_string());
             p.imports[k].slots.push(slot);
+            if s.kind() == SymbolKind::Data {
+                p.imports[k].is_data = true;
+            }
         } else {
             p.write(slot, s.address(), n as usize);
         }
@@ -1100,16 +1137,16 @@ fn mips_got(f: &object::File, p: &mut Program) {
 
 fn eh_frame(f: &object::File, p: &mut Program) {
     use gimli::{BaseAddresses, CieOrFde, EhFrame, EndianSlice, RunTimeEndian, UnwindSection};
-    let Some(s) = f.section_by_name(".eh_frame") else { return };
+    let Some(s) = section_by_name(f, ".eh_frame") else { return };
     let Ok(data) = s.data() else { return };
     let endian = if p.big { RunTimeEndian::Big } else { RunTimeEndian::Little };
     let mut eh = EhFrame::from(EndianSlice::new(data, endian));
     eh.set_address_size((p.bits / 8) as u8);
     let mut bases = BaseAddresses::default().set_eh_frame(s.address());
-    if let Some(t) = f.section_by_name(".text") {
+    if let Some(t) = section_by_name(f, ".text") {
         bases = bases.set_text(t.address());
     }
-    if let Some(t) = f.section_by_name(".got") {
+    if let Some(t) = section_by_name(f, ".got") {
         bases = bases.set_got(t.address());
     }
     let mut found = Vec::new();
@@ -1160,7 +1197,7 @@ fn init_arrays(f: &object::File, p: &mut Program) {
     }
     for name in [".init", ".fini"] {
         if let Some(s) = f.section_by_name(name) {
-            p.seed(s.address(), Some(name.trim_start_matches('.').replace("ini", "_ini")), None, "init_section");
+            p.seed(s.address(), Some(format!("_{}", name.trim_start_matches('.'))), None, "init_section");
         }
     }
 }

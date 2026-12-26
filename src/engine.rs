@@ -35,6 +35,7 @@ extern "C" {
     fn bs_set_context(s: *mut c_void, var: *const c_char, addr: u64, value: u32) -> c_int;
     fn bs_get_context(s: *mut c_void, var: *const c_char, addr: u64, value: *mut u32) -> c_int;
     fn bs_set_entry_register(s: *mut c_void, addr: u64, reg: *const c_char, value: u64) -> c_int;
+    fn bs_add_format_fn(s: *mut c_void, addr: u64, sig: *const c_char, fmt_index: usize, is_scanf: c_int, is_windows: c_int, bits: c_int) -> c_int;
     fn bs_declare(s: *mut c_void, text: *const c_char) -> c_int;
     fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, emit: EmitFn, ctx: *mut c_void) -> c_int;
 }
@@ -76,10 +77,14 @@ pub struct Output {
 struct Engine {
     s: *mut c_void,
     arm: bool,
+    windows: bool,
+    bits: u32,
     registers: Vec<(CString, u64)>,
     self_register: Option<CString>,
     /// Declarations of the imports, by position.
     prototypes: Vec<Option<String>>,
+    /// Format-string variadic metadata of imports, by position.
+    formats: Vec<Option<(&'static str, usize, bool)>>,
     fixups: Vec<(u64, CString)>,
     /// Known ends of functions.
     ends: std::collections::BTreeMap<u64, u64>,
@@ -140,9 +145,12 @@ impl Engine {
         let mut e = Engine {
             s,
             arm: lang.starts_with("ARM:"),
+            windows: p.format == "PE" || p.format == "COFF",
+            bits: p.bits,
             registers: p.registers.iter().map(|r| (CString::new(r.0).unwrap(), r.1)).collect(),
             self_register: p.self_register.map(|r| CString::new(r).unwrap()),
             prototypes: p.imports.iter().map(|i| prototype(p, &i.name, 0)).collect(),
+            formats: p.imports.iter().map(|i| crate::libc::format_spec(&i.name)).collect(),
             fixups: Vec::new(),
             ends: p.seeds.iter().filter_map(|(a, s)| Some((*a, a.checked_add(s.size?)?))).collect(),
         };
@@ -178,17 +186,24 @@ impl Engine {
             if unsafe { bs_address_ok(s, i.addr) } == 0 {
                 continue;
             }
-            let bare = crate::libc::bare(&i.name);
-            e.function(&Known { addr: i.addr, noreturn: crate::libc::never_returns(bare), thumb: None, like: None, declare: None }, false)?;
+            if !i.is_data {
+                let bare = crate::libc::bare(&i.name);
+                e.function(&Known { addr: i.addr, noreturn: crate::libc::never_returns(bare), thumb: None, like: None, declare: None }, false)?;
+            }
             for &slot in &i.slots {
                 if p.constant.contains(&(slot, p.bits as u64 / 8)) {
                     continue; // its contents, the import's address, say the same
                 }
                 e.check(unsafe { bs_add_import_slot(s, slot, i.addr) })?;
             }
-            if let Some(d) = prototype(p, &i.name, i.addr) {
-                // A prototype is a hint; the program is analysed without it if it does not fit.
-                let _ = e.check(unsafe { bs_declare(s, CString::new(d)?.as_ptr()) });
+            if !i.is_data {
+                if let Some(d) = prototype(p, &i.name, i.addr) {
+                    // A prototype is a hint; the program is analysed without it if it does not fit.
+                    let _ = e.check(unsafe { bs_declare(s, CString::new(d)?.as_ptr()) });
+                }
+                if let Some((sig, idx, is_scanf)) = crate::libc::format_spec(&i.name) {
+                    let _ = e.check(unsafe { bs_add_format_fn(s, i.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, e.windows as c_int, e.bits as c_int) });
+                }
             }
         }
         for (&a, on) in &p.thumb {
@@ -218,6 +233,9 @@ impl Engine {
         if let Some(d) = k.like.and_then(|i| self.prototypes[i].as_ref()) {
             let d = CString::new(d.replacen(" fn_0(", &format!(" fn_{:x}(", k.addr), 1))?;
             let _ = self.check(unsafe { bs_declare(self.s, d.as_ptr()) });
+        }
+        if let Some((sig, idx, is_scanf)) = k.like.and_then(|i| self.formats[i]) {
+            let _ = self.check(unsafe { bs_add_format_fn(self.s, k.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, self.windows as c_int, self.bits as c_int) });
         }
         if let Some(d) = &k.declare {
             let _ = self.check(unsafe { bs_declare(self.s, CString::new(d.as_str())?.as_ptr()) });

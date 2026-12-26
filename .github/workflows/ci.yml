@@ -71,7 +71,6 @@ jobs:
           for m in out/sample.*/*.json out/unoptimised.*/*.json out/object.*/*.json; do
             case "$m" in
               *s390x*|*wasm32*) continue;;       # structure only
-              *aarch64-macos*) continue;;        # variable arguments are not recovered there
             esac
             if python3 -I tests/replay.py "$m" ./program alpha beta gamma | diff expected.txt - ; then echo "same: $m"; else echo "DIFFERENT: $m"; bad=1; fi
           done
