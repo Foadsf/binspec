@@ -228,3 +228,39 @@ fn format_string_variadic_arguments_are_recovered() {
     let mac = json(&fixture("sample.aarch64-macos"), &[]);
     assert!(mac["constants"].as_array().unwrap().len() >= 2, "expected __const table on aarch64-macos");
 }
+
+#[test]
+fn pdb_information_supplies_names_types_and_signatures() {
+    let pdb = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdb/pdb_sample.pdb");
+    let m = json(&fixture("pdb_sample.x86_64-windows-msvc"), &["--pdb", pdb.to_str().unwrap()]);
+    let types = m["types"].as_array().unwrap();
+    let point = types.iter().find(|t| t["name"] == "Point").expect("struct Point");
+    assert_eq!(point["kind"], "struct");
+    assert_eq!(point["size"], 16);
+    assert_eq!(names(&point["fields"]), ["x", "y", "next"]);
+    let val = types.iter().find(|t| t["name"] == "Value").expect("union Value");
+    assert_eq!(val["kind"], "union");
+    let color = types.iter().find(|t| t["name"] == "Color").expect("enum Color");
+    assert_eq!(color["kind"], "enum");
+    let compute = m["functions"].as_array().unwrap().iter().find(|f| f["name"] == "compute").expect("compute");
+    assert_eq!(compute["declared"]["returns"], "int");
+    assert_eq!(names(&compute["declared"]["parameters"]), ["pt", "c", "scale"]);
+    assert_eq!(names(&compute["parameters"]), ["pt", "c", "scale"]);
+}
+
+#[test]
+fn semantic_diff_reports_identical_and_changed_binaries() {
+    let a = fixture("sample.x86_64-linux-gnu");
+    let b = fixture("unoptimised.x86_64-linux-gnu");
+    let same = json(&a, &["--diff", a.to_str().unwrap()]);
+    assert_eq!(same["schema"], "binspec-diff/1");
+    assert_eq!(same["identical"], true);
+    assert!(same["functions"]["changed"].is_null());
+
+    let diff = json(&a, &["--diff", b.to_str().unwrap()]);
+    assert_eq!(diff["identical"], false);
+    let types_added = diff["types"]["added"].as_array().unwrap();
+    assert!(types_added.iter().any(|t| t == "node"), "{types_added:?}");
+    let md = text(&a, &["--diff", b.to_str().unwrap()]);
+    assert!(md.contains("# binspec semantic diff") && md.contains("## Functions"), "{md}");
+}

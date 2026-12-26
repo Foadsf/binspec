@@ -51,7 +51,7 @@ const RESERVED: &[&str] = &[
 type R<'a> = EndianSlice<'a, RunTimeEndian>;
 type Unit<'a> = gimli::Unit<R<'a>>;
 
-pub fn read(data: &[u8], p: &mut Program, o: &LoadOptions, pdb: Option<&str>) -> Result<DebugInfo> {
+pub fn read(data: &[u8], p: &mut Program, o: &LoadOptions, pdb: Option<&str>, dsym: Option<&str>, binary_path: Option<&str>) -> Result<DebugInfo> {
     let mut info = DebugInfo::default();
     if p.language.is_none() || p.format == "raw" {
         return Ok(info);
@@ -72,16 +72,63 @@ pub fn read(data: &[u8], p: &mut Program, o: &LoadOptions, pdb: Option<&str>) ->
         return Ok(info);
     }
     if crate::image::section_by_name(&f, ".debug_info").is_some() {
-        let endian = if p.big { RunTimeEndian::Big } else { RunTimeEndian::Little };
-        let sections = gimli::DwarfSections::load(|id| -> Result<Cow<[u8]>, gimli::Error> {
-            Ok(crate::image::section_by_name(&f, id.name()).and_then(|s| s.uncompressed_data().ok()).unwrap_or_default())
-        })?;
-        let dwarf = sections.borrow(|s| EndianSlice::new(s.as_ref(), endian));
-        read_dwarf(&dwarf, p, &mut info);
+        load_dwarf(&f, p, &mut info)?;
+    } else if let Some(dsym_path) = resolve_dsym(dsym, binary_path, p.format == "Mach-O") {
+        read_dsym(&dsym_path, &f, p, o, &mut info).with_context(|| format!("cannot use '{}'", dsym_path.display()))?;
     }
     info.types.sort();
     info.types.dedup();
     Ok(info)
+}
+
+fn load_dwarf(f: &object::File, p: &mut Program, info: &mut DebugInfo) -> Result<()> {
+    let endian = if p.big { RunTimeEndian::Big } else { RunTimeEndian::Little };
+    let sections = gimli::DwarfSections::load(|id| -> Result<Cow<[u8]>, gimli::Error> {
+        Ok(crate::image::section_by_name(f, id.name()).and_then(|s| s.uncompressed_data().ok()).unwrap_or_default())
+    })?;
+    let dwarf = sections.borrow(|s| EndianSlice::new(s.as_ref(), endian));
+    read_dwarf(&dwarf, p, info);
+    Ok(())
+}
+
+/// Resolve an explicit `--dsym` file/bundle or an adjacent `<binary>.dSYM` bundle on Mach-O.
+fn resolve_dsym(explicit: Option<&str>, binary_path: Option<&str>, is_macho: bool) -> Option<std::path::PathBuf> {
+    use std::path::Path;
+    if let Some(p) = explicit {
+        let path = Path::new(p);
+        if path.is_dir() {
+            let dwarf_dir = path.join("Contents/Resources/DWARF");
+            if let Ok(mut entries) = std::fs::read_dir(&dwarf_dir) {
+                if let Some(Ok(first)) = entries.next() {
+                    return Some(first.path());
+                }
+            }
+        }
+        return Some(path.to_path_buf());
+    }
+    if !is_macho {
+        return None;
+    }
+    let bin = Path::new(binary_path?);
+    let name = bin.file_name()?.to_str()?;
+    let candidate = bin.with_file_name(format!("{name}.dSYM")).join("Contents/Resources/DWARF").join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+fn read_dsym(path: &std::path::Path, main_obj: &object::File, p: &mut Program, o: &LoadOptions, info: &mut DebugInfo) -> Result<()> {
+    let raw = std::fs::read(path)?;
+    let inner = crate::image::object_bytes(&raw, o).unwrap_or(&raw);
+    let dsym_obj = object::File::parse(inner)?;
+    if let (Ok(Some(want)), Ok(Some(got))) = (main_obj.mach_uuid(), dsym_obj.mach_uuid()) {
+        if want != got {
+            anyhow::bail!("this dSYM belongs to a different build");
+        }
+    }
+    if crate::image::section_by_name(&dsym_obj, ".debug_info").is_some() {
+        load_dwarf(&dsym_obj, p, info)?;
+        p.stripped = false;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

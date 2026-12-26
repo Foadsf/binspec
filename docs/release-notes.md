@@ -1,4 +1,13 @@
-Point `binspec` at any binary and get its architecture, interfaces and algorithms as SysML v2, PlantUML, Mermaid, JSON or C-like pseudocode. Each file below is the complete program: download the one for your computer and run it.
+Point `binspec` at any binary and get its architecture, interfaces and algorithms as SysML v2, PlantUML, Mermaid, JSON or C-like pseudocode, or compare two binaries semantically with `--diff`. Each file below is the complete program: download the one for your computer and run it.
+
+### Highlights in this release
+
+- **Semantic binary diff (`--diff OTHER`)**: compares libraries, sections, imports, exports, data types, globals, and function signatures/bodies (including moved stripped functions) in Markdown or JSON (`binspec-diff/1`).
+- **Format-string variadic argument recovery**: recovers floating-point `printf`/`scanf` arguments on all targets and stack-passed variadic arguments on Apple silicon (`sample.aarch64-macos` now passes replay alongside all other 16 platforms).
+- **Full PDB types and signatures (`--pdb`)**: extracts structs, unions, enums, field offsets, return types, and parameter names/types from TPI/IPI streams.
+- **Data vs. function imports (`kind: "data" | "function"`)**: distinguishes imported data symbols such as `stderr` from callable functions across JSON, SysML v2, PlantUML, and Mermaid.
+- **Mach-O and DWARF fixes**: supports Mach-O `__eh_frame`, `__debug_*`, `__const` pointer tables, `.dSYM` bundles (`--dsym` and automatic discovery), cross-CU DWARF `DW_FORM_ref_addr`, and DWARF 2/3 `DW_OP_plus_uconst` member offsets.
+- **Correctness and hardening**: fixes C-lifter comments/2D arrays/postfix updates, SysML mixed signed/unsigned conversions and step-name collisions, PlantUML C struct links and clipped condition parentheses, `.rodata` string newline/tab truncation, `.fini` naming, RISC-V `gp` phantom globals, `noreturn` preservation, and jump-table warning reporting.
 
 | System | File |
 |---|---|

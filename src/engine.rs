@@ -291,6 +291,7 @@ impl Engine {
 pub struct Job {
     pub path: String,
     pub pdb: Option<String>,
+    pub dsym: Option<String>,
     pub sha256: String,
     pub arch: Option<String>,
     pub base: u64,
@@ -336,7 +337,7 @@ fn worker_loop() -> Result<()> {
     }
     let Loaded::Program(p) = crate::image::load(&data, &specs, &job.options())? else { bail!("not a program") };
     let mut p = *p;
-    let debug = crate::debug::read(&data, &mut p, &job.options(), job.pdb.as_deref())?;
+    let debug = crate::debug::read(&data, &mut p, &job.options(), job.pdb.as_deref(), job.dsym.as_deref(), Some(&job.path))?;
     drop(data);
     let engine = Engine::new(&p, &debug, &specs);
     match &engine {

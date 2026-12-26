@@ -175,6 +175,21 @@ pub fn signature(f: &Function) -> String {
     declare(&Variable { name: format!("{}({ps})", f.name), ty: f.returns.clone() })
 }
 
+pub fn function_body(f: &Function) -> String {
+    let mut o = String::new();
+    if f.body.is_empty() {
+        let _ = writeln!(o, "{};", signature(f));
+        return o;
+    }
+    let _ = writeln!(o, "{}\n{{", signature(f));
+    for l in &f.locals {
+        let _ = writeln!(o, "    {};", declare(l));
+    }
+    block(&f.body, 1, &mut o);
+    let _ = writeln!(o, "}}");
+    o
+}
+
 pub fn render(m: &Model) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "// {}\n// SHA-256 {}\n// Pseudocode recovered by {}; it is not meant to be compiled.", m.title(), m.sha256, m.generator);

@@ -101,7 +101,7 @@ The complete output also has:
 
 - **Files**: ELF, PE, Mach-O (also universal files, `--slice`), object files, static libraries (`--member`), raw machine code (`--arch`, `--base`, `--entry`). WebAssembly and XCOFF are described without function bodies. Anything else is profiled as data: entropy, regions, embedded files, text.
 - **Processors**: all 164 processor variants of Ghidra 12.2 that decompile machine code, among them x86, ARM, AArch64, MIPS, PowerPC, RISC-V, LoongArch, SPARC, AVR, MSP430, 68000, SuperH, Xtensa, Hexagon, 6502, Z80 and 8051; see `binspec --list-archs`. The tests cover x86, x86_64, ARM, AArch64, MIPS, MIPS64, PowerPC64, RISC-V and LoongArch; expect more rough edges elsewhere.
-- **Names**: symbol tables, C++, Rust and MSVC name mangling, DWARF, and PDB files passed with `--pdb`.
+- **Names**: symbol tables, C++, Rust and MSVC name mangling, DWARF (including cross-unit references and Mach-O `.dSYM` bundles via `--dsym` or automatic discovery), and PDB files (names, types and signatures via `--pdb`).
 
 ## Options
 
@@ -112,6 +112,7 @@ The complete output also has:
 | `--detail interface` | leave out the function bodies |
 | `--function NAME` | only this function, by name or address; Mermaid then shows its control flow |
 | `--max-functions N`, `--timeout SECONDS`, `-j JOBS` | limits; default 120 seconds per function, one process per processor core, at most 16 |
+| `--diff OTHER` | semantic diff against a second binary (Markdown or `-f json`) |
 
 `binspec --help` lists the rest. Exit code 0 means that a specification was written, 1 that it was not.
 

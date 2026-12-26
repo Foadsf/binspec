@@ -2,6 +2,7 @@ mod analyze;
 mod blob;
 mod clift;
 mod debug;
+mod diff;
 mod emit;
 mod engine;
 mod image;
@@ -73,9 +74,25 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     member: Option<String>,
 
-    /// Program database with names for a Windows program
+    /// Program database with names and types for a Windows program
     #[arg(long, value_name = "FILE")]
     pdb: Option<PathBuf>,
+
+    /// Separate DWARF debug bundle or file for a Mach-O program
+    #[arg(long, value_name = "FILE")]
+    dsym: Option<PathBuf>,
+
+    /// Compare the binary against a second binary and emit a semantic diff
+    #[arg(long, value_name = "OTHER")]
+    diff: Option<PathBuf>,
+
+    /// Program database for the second binary in --diff
+    #[arg(long, value_name = "FILE", requires = "diff")]
+    diff_pdb: Option<PathBuf>,
+
+    /// Separate DWARF debug bundle or file for the second binary in --diff
+    #[arg(long, value_name = "FILE", requires = "diff")]
+    diff_dsym: Option<PathBuf>,
 
     /// Treat the file as plain data
     #[arg(long)]
@@ -187,31 +204,56 @@ fn run() -> Result<()> {
         return print(include_str!("../THIRD-PARTY-LICENSES.txt"));
     }
     let path = cli.binary.unwrap();
-    let data = std::fs::read(&path).with_context(|| format!("cannot read '{}'", path.display()))?;
-    let full = std::path::absolute(&path)?;
-    let text = |p: &Path| p.to_str().map(String::from).context("the path is not valid Unicode");
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
-    let options = analyze::Options {
-        job: engine::Job {
-            path: text(&full)?,
-            pdb: cli.pdb.map(|p| text(&std::path::absolute(p)?)).transpose()?,
-            sha256: sha256(&data),
-            arch: cli.arch,
-            base: cli.base,
-            entries: cli.entries,
-            slice: cli.slice,
-            member: cli.member,
-            max_insns: cli.max_instructions,
-        },
-        jobs: cli.jobs.unwrap_or(cores).max(1),
-        timeout: Duration::from_secs(cli.timeout.max(1)),
-        max_functions: cli.max_functions,
-        only: cli.functions,
-        interface_only: cli.detail == Detail::Interface,
-        data_only: cli.data,
-        quiet: cli.quiet,
+    let jobs = cli.jobs.unwrap_or(cores).max(1);
+    let timeout = Duration::from_secs(cli.timeout.max(1));
+    let text = |p: &Path| p.to_str().map(String::from).context("the path is not valid Unicode");
+    let build_model = |bin: &Path, pdb: Option<&Path>, dsym: Option<&Path>| -> Result<ir::Model> {
+        let data = std::fs::read(bin).with_context(|| format!("cannot read '{}'", bin.display()))?;
+        let full = std::path::absolute(bin)?;
+        let options = analyze::Options {
+            job: engine::Job {
+                path: text(&full)?,
+                pdb: pdb.map(|p| text(&std::path::absolute(p)?)).transpose()?,
+                dsym: dsym.map(|p| text(&std::path::absolute(p)?)).transpose()?,
+                sha256: sha256(&data),
+                arch: cli.arch.clone(),
+                base: cli.base,
+                entries: cli.entries.clone(),
+                slice: cli.slice.clone(),
+                member: cli.member.clone(),
+                max_insns: cli.max_instructions,
+            },
+            jobs,
+            timeout,
+            max_functions: cli.max_functions,
+            only: cli.functions.clone(),
+            interface_only: cli.detail == Detail::Interface,
+            data_only: cli.data,
+            quiet: cli.quiet,
+        };
+        analyze::analyze(&data, &options)
     };
-    let model = analyze::analyze(&data, &options)?;
+    let model = build_model(&path, cli.pdb.as_deref(), cli.dsym.as_deref())?;
+    if let Some(other) = cli.diff.as_deref() {
+        let after = build_model(other, cli.diff_pdb.as_deref(), cli.diff_dsym.as_deref())?;
+        let report = diff::compare(&model, &after);
+        if let Some(dir) = cli.output_dir {
+            std::fs::create_dir_all(&dir).with_context(|| format!("cannot create '{}'", dir.display()))?;
+            write_file(&dir.join("diff.md"), &diff::render_markdown(&report))?;
+            write_file(&dir.join("diff.json"), &(serde_json::to_string_pretty(&report)? + "\n"))?;
+            return Ok(());
+        }
+        let out = if cli.format == Format::Json {
+            serde_json::to_string_pretty(&report)? + "\n"
+        } else {
+            diff::render_markdown(&report)
+        };
+        return match cli.output {
+            Some(p) => write_file(&p, &out),
+            None => print(&out),
+        };
+    }
     if let Some(dir) = cli.output_dir {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot create '{}'", dir.display()))?;
         let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("binary");

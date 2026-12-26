@@ -93,7 +93,7 @@ struct Discovery {
 }
 
 fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Model) -> Result<()> {
-    let info = debug::read(data, &mut p, &o.job.options(), o.job.pdb.as_deref())?;
+    let info = debug::read(data, &mut p, &o.job.options(), o.job.pdb.as_deref(), o.job.dsym.as_deref(), Some(&o.job.path))?;
     m.kind = p.kind.into();
     m.format = p.format.clone();
     m.os = p.os.clone();
