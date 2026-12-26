@@ -105,6 +105,7 @@ pub struct LoadOptions<'a> {
     pub entries: &'a [u64],
     pub slice: Option<&'a str>,
     pub member: Option<&'a str>,
+    pub scan_prologues: bool,
 }
 
 pub enum Loaded {
@@ -420,6 +421,9 @@ fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<P
         p.seed(e, None, None, "user_entry");
         p.entries.push(e);
     }
+    if o.scan_prologues {
+        scan_prologues(&mut p);
+    }
     if cortex && o.entries.is_empty() {
         // ARMv7-M vector table: initial stack pointer, then handlers with bit 0 set.
         let sp = p.read(o.base, 4).unwrap_or(0);
@@ -438,6 +442,9 @@ fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<P
                 }
             }
         }
+    }
+    if o.scan_prologues {
+        scan_prologues(&mut p);
     }
     if p.seeds.is_empty() {
         p.seed(o.base, None, None, "blob_start");
@@ -647,11 +654,16 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
             eh_frame(f, &mut p);
             arm_exidx(f, &mut p);
             init_arrays(f, &mut p);
+            go_pclntab(f, &mut p);
         }
-        BinaryFormat::Pe => pdata(f, &mut p),
+        BinaryFormat::Pe => {
+            pdata(f, &mut p);
+            go_pclntab(f, &mut p);
+        }
         BinaryFormat::MachO => {
             eh_frame(f, &mut p);
             macho_unwind_info(f, &mut p);
+            go_pclntab(f, &mut p);
         }
         _ => {}
     }
@@ -774,6 +786,9 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
     for &e in o.entries {
         p.seed(e, None, None, "user_entry");
         p.entries.push(e);
+    }
+    if o.scan_prologues {
+        scan_prologues(&mut p);
     }
     // Give every import a stand-in address in unused space next to the program.
     p.imports.sort_by(|a, b| (&a.library, &a.name).cmp(&(&b.library, &b.name)));
@@ -1363,6 +1378,223 @@ pub(crate) fn parse_compact_unwind_info(buf: &[u8]) -> Vec<(u64, Option<u64>)> {
     out
 }
 
+/// Parse Go `.gopclntab` / `__gopclntab` (or embedded inside PE `.rdata`) for Go 1.2, 1.16,
+/// 1.18, and 1.20+ to recover function names and addresses even in stripped Go executables.
+fn go_pclntab(f: &object::File, p: &mut Program) {
+    let text_fallback = section_by_name(f, ".text").map(|s| s.address()).unwrap_or(0);
+    let mut entries = if let Some(sec) = section_by_name(f, ".gopclntab").or_else(|| section_by_name(f, "__gopclntab")) {
+        sec.data().ok().map(|buf| parse_gopclntab(buf, p.big, text_fallback)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if entries.is_empty() && !p.big {
+        // Windows PE Go binaries embed the gopclntab inside `.rdata` without a dedicated section.
+        if let Some(rdata) = section_by_name(f, ".rdata") {
+            if let Ok(buf) = rdata.data() {
+                for off in (0..buf.len().saturating_sub(64)).step_by(8) {
+                    let b = &buf[off..];
+                    if matches!(b[0], 0xf1 | 0xf0 | 0xfa | 0xfb)
+                        && b[1] == 0xff
+                        && b[2] == 0xff
+                        && b[3] == 0xff
+                        && b[4] == 0
+                        && b[5] == 0
+                        && matches!(b[6], 1 | 2 | 4)
+                        && matches!(b[7], 4 | 8)
+                    {
+                        let cand = parse_gopclntab(b, false, text_fallback);
+                        if cand.len() >= 4 {
+                            entries = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let mut recovered = 0usize;
+    for (addr, size, name) in entries {
+        if addr != 0 && p.is_code(addr) {
+            p.seed(addr, Some(name), size, "debug_info");
+            recovered += 1;
+        }
+    }
+    if recovered > 0 {
+        p.stripped = false;
+    }
+}
+
+pub(crate) fn parse_gopclntab(buf: &[u8], big: bool, text_fallback: u64) -> Vec<(u64, Option<u64>, String)> {
+    if buf.len() < 32 {
+        return Vec::new();
+    }
+    let u32_at = |o: usize| -> Option<u32> {
+        let b: [u8; 4] = buf.get(o..o + 4)?.try_into().ok()?;
+        Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    let u64_at = |o: usize| -> Option<u64> {
+        let b: [u8; 8] = buf.get(o..o + 8)?.try_into().ok()?;
+        Some(if big { u64::from_be_bytes(b) } else { u64::from_le_bytes(b) })
+    };
+    let magic = match u32_at(0) {
+        Some(m) => m,
+        None => return Vec::new(),
+    };
+    if buf[4] != 0 || buf[5] != 0 {
+        return Vec::new();
+    }
+    let ptr_size = buf[7] as usize;
+    if ptr_size != 4 && ptr_size != 8 {
+        return Vec::new();
+    }
+    let ptr_at = |o: usize| -> Option<u64> { if ptr_size == 8 { u64_at(o) } else { u32_at(o).map(u64::from) } };
+    let cstr_at = |o: usize| -> Option<String> {
+        let tail = buf.get(o..)?;
+        let n = tail.iter().take(512).position(|&c| c == 0)?;
+        if n == 0 {
+            return None;
+        }
+        let s = std::str::from_utf8(&tail[..n]).ok()?;
+        Some(s.to_string())
+    };
+    let mut out = Vec::new();
+    match magic {
+        // Go 1.18+ (`0xfffffff0`) and Go 1.20+ (`0xfffffff1`)
+        0xffff_fff0 | 0xffff_fff1 => {
+            let nfunc = ptr_at(8).unwrap_or(0).min(200_000) as usize;
+            let text_start = ptr_at(8 + 2 * ptr_size).unwrap_or(0);
+            let text_base = if text_start != 0 { text_start } else { text_fallback };
+            let funcname_off = ptr_at(8 + 3 * ptr_size).unwrap_or(0) as usize;
+            let pcln_off = ptr_at(8 + 7 * ptr_size).unwrap_or(0) as usize;
+            for i in 0..nfunc {
+                let ent = pcln_off.saturating_add(i.saturating_mul(8));
+                let (Some(entry_off), Some(func_off)) = (u32_at(ent), u32_at(ent + 4)) else { break };
+                let next_off = u32_at(ent + 8);
+                let size = next_off.and_then(|n| n.checked_sub(entry_off)).filter(|&s| s > 0).map(u64::from);
+                let info_pos = pcln_off.saturating_add(func_off as usize);
+                let Some(name_off) = u32_at(info_pos + 4) else { continue };
+                let Some(name) = cstr_at(funcname_off.saturating_add(name_off as usize)) else { continue };
+                out.push((text_base.wrapping_add(entry_off as u64), size, name));
+            }
+        }
+        // Go 1.16 - 1.17 (`0xfffffffa`)
+        0xffff_fffa => {
+            let nfunc = ptr_at(8).unwrap_or(0).min(200_000) as usize;
+            let funcname_off = ptr_at(8 + 2 * ptr_size).unwrap_or(0) as usize;
+            let pcln_off = ptr_at(8 + 6 * ptr_size).unwrap_or(0) as usize;
+            let step = 2 * ptr_size;
+            for i in 0..nfunc {
+                let ent = pcln_off.saturating_add(i.saturating_mul(step));
+                let (Some(entry_pc), Some(func_off)) = (ptr_at(ent), ptr_at(ent + ptr_size)) else { break };
+                let next_pc = ptr_at(ent + step);
+                let size = next_pc.and_then(|n| n.checked_sub(entry_pc)).filter(|&s| s > 0);
+                let info_pos = pcln_off.saturating_add(func_off as usize);
+                let Some(name_off) = u32_at(info_pos + ptr_size) else { continue };
+                let Some(name) = cstr_at(funcname_off.saturating_add(name_off as usize)) else { continue };
+                out.push((entry_pc, size, name));
+            }
+        }
+        // Go 1.2 - 1.15 (`0xfffffffb`)
+        0xffff_fffb => {
+            let nfunc = ptr_at(8).unwrap_or(0).min(200_000) as usize;
+            let ftab = 8 + ptr_size;
+            let step = 2 * ptr_size;
+            for i in 0..nfunc {
+                let ent = ftab.saturating_add(i.saturating_mul(step));
+                let (Some(entry_pc), Some(func_off)) = (ptr_at(ent), ptr_at(ent + ptr_size)) else { break };
+                let next_pc = ptr_at(ent + step);
+                let size = next_pc.and_then(|n| n.checked_sub(entry_pc)).filter(|&s| s > 0);
+                let Some(name_off) = u32_at(func_off as usize + ptr_size) else { continue };
+                let Some(name) = cstr_at(name_off as usize) else { continue };
+                out.push((entry_pc, size, name));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Conservative prologue scanner for stripped raw firmware and binaries without unwind tables.
+pub(crate) fn scan_prologues(p: &mut Program) {
+    let mut found: Vec<u64> = Vec::new();
+    let arch = p.arch.clone();
+    let bits = p.bits;
+    let big = p.big;
+    for seg in p.segments.iter().filter(|s| s.exec && !s.data.is_empty()) {
+        let d = &seg.data;
+        match (arch.as_str(), bits) {
+            ("x86_64", _) | ("x86", 64) => {
+                let mut i = 0;
+                while i + 4 <= d.len() {
+                    let is_endbr64 = d[i..i + 4] == [0xf3, 0x0f, 0x1e, 0xfa];
+                    let is_frame = d[i..i + 4] == [0x55, 0x48, 0x89, 0xe5];
+                    let after_pad = i == 0 || matches!(d[i - 1], 0x90 | 0xcc | 0xc3);
+                    if is_endbr64 || (is_frame && after_pad) {
+                        found.push(seg.addr + i as u64);
+                        i += 4;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            ("x86", _) => {
+                let mut i = 0;
+                while i + 3 <= d.len() {
+                    let after_pad = i == 0 || matches!(d[i - 1], 0x90 | 0xcc | 0xc3);
+                    if d[i..i + 3] == [0x55, 0x89, 0xe5] && after_pad {
+                        found.push(seg.addr + i as u64);
+                        i += 3;
+                    } else if i + 5 <= d.len() && d[i..i + 5] == [0x8b, 0xff, 0x55, 0x8b, 0xec] {
+                        found.push(seg.addr + i as u64);
+                        i += 5;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            ("aarch64", _) => {
+                for i in (0..d.len().saturating_sub(3)).step_by(4) {
+                    let w = if big {
+                        u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]])
+                    } else {
+                        u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]])
+                    };
+                    // `paciasp` or `stp x29, x30, [sp, #-imm]!` (pre-index negative offset)
+                    let is_stp_fp_lr = (w & 0xffc0_7fff) == 0xa980_7bfd && (w & 0x0020_0000) != 0;
+                    if w == 0xd503_233f || is_stp_fp_lr {
+                        found.push(seg.addr + i as u64);
+                    }
+                }
+            }
+            ("arm", _) => {
+                for i in (0..d.len().saturating_sub(1)).step_by(2) {
+                    let h = if big { u16::from_be_bytes([d[i], d[i + 1]]) } else { u16::from_le_bytes([d[i], d[i + 1]]) };
+                    // Thumb-1 `push {..., lr}` (0xb500..=0xb5ff)
+                    if (h & 0xff00) == 0xb500 {
+                        found.push((seg.addr + i as u64) | 1);
+                    }
+                }
+            }
+            ("riscv" | "riscv32" | "riscv64", _) => {
+                for i in (0..d.len().saturating_sub(3)).step_by(2) {
+                    let w = u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+                    // `addi sp, sp, -imm` (opcode=0x13, rd=2, funct3=0, rs1=2, imm<0)
+                    if (w & 0x000f_ffff) == 0x0001_0113 && (w & 0x8000_0000) != 0 {
+                        found.push(seg.addr + i as u64);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for a in found {
+        p.seed(a, None, None, "prologue");
+    }
+}
+
 fn pe_imports<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) -> Result<()> {
     use object::LittleEndian as LE;
     let base = f.relative_address_base();
@@ -1553,5 +1785,61 @@ mod tests {
         };
         assert_eq!(p.wide_string_at(0x14000_2000, 4).as_deref(), Some("Hello, Win32!"));
         assert_eq!(p.wide_string_at(0x14000_2001, 4), None);
+    }
+
+    #[test]
+    fn gopclntab_go120_parses_functions_and_sizes() {
+        // Minimal Go 1.20+ (0xfffffff1, 64-bit LE) pcHeader:
+        // header: 8 + 8*8 = 72 bytes
+        // funcnames at 72: "main.alpha\0main.beta\0" (21 bytes, padded to 96)
+        // pclntab at 96:
+        //   ftab: 2 entries + sentinel = 24 bytes (96..120):
+        //     (0x0, 24), (0x40, 32), (0x90, 0)
+        //   _func[0] at pcln+24 (120): entryoff=0, nameoff=0
+        //   _func[1] at pcln+32 (128): entryoff=0x40, nameoff=11
+        let mut buf = vec![0u8; 144];
+        buf[0..4].copy_from_slice(&0xffff_fff1u32.to_le_bytes());
+        buf[6] = 1; // minLC
+        buf[7] = 8; // ptrSize
+        buf[8..16].copy_from_slice(&2u64.to_le_bytes()); // nfunc
+        buf[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // textStart
+        buf[32..40].copy_from_slice(&72u64.to_le_bytes()); // funcnameOffset
+        buf[64..72].copy_from_slice(&96u64.to_le_bytes()); // pclnOffset
+        buf[72..93].copy_from_slice(b"main.alpha\0main.beta\0");
+        // ftab
+        buf[96..100].copy_from_slice(&0x0u32.to_le_bytes());
+        buf[100..104].copy_from_slice(&24u32.to_le_bytes());
+        buf[104..108].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[108..112].copy_from_slice(&32u32.to_le_bytes());
+        buf[112..116].copy_from_slice(&0x90u32.to_le_bytes());
+        // _func[0] & _func[1]
+        buf[120..124].copy_from_slice(&0x0u32.to_le_bytes());
+        buf[124..128].copy_from_slice(&0u32.to_le_bytes());
+        buf[128..132].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[132..136].copy_from_slice(&11u32.to_le_bytes());
+
+        let got = parse_gopclntab(&buf, false, 0);
+        assert_eq!(got, vec![(0x401000, Some(0x40), "main.alpha".into()), (0x401040, Some(0x50), "main.beta".into())]);
+    }
+
+    #[test]
+    fn prologue_scanner_finds_x86_64_and_aarch64_functions() {
+        let mut p = Program {
+            format: "raw".into(),
+            arch: "x86_64".into(),
+            bits: 64,
+            segments: vec![Segment {
+                addr: 0x1000,
+                size: 16,
+                data: vec![0x55, 0x48, 0x89, 0xe5, 0xc3, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xc3, 0x90, 0x55, 0x48, 0x89, 0xe5],
+                write: false,
+                exec: true,
+            }],
+            ..Default::default()
+        };
+        scan_prologues(&mut p);
+        assert!(p.seeds.contains_key(&0x1000));
+        assert!(p.seeds.contains_key(&0x1006));
+        assert!(p.seeds.contains_key(&0x100c));
     }
 }

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, diff, emit, engine, ir, parse_number, sha256, specs};
+use binspec::{analyze, cache, diff, emit, engine, ir, mcp, parse_number, sha256, specs};
 use clap::{Parser, ValueEnum};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::time::Duration;
 #[command(name = "binspec", version, max_term_width = 100)]
 struct Cli {
     /// File to analyse
-    #[arg(required_unless_present_any = ["list_archs", "licenses"])]
+    #[arg(required_unless_present_any = ["list_archs", "licenses", "mcp"])]
     binary: Option<PathBuf>,
 
     /// Output format
@@ -93,6 +93,14 @@ struct Cli {
     #[arg(long)]
     skip_runtime: bool,
 
+    /// Scan executable segments for function prologues (useful for stripped raw firmware)
+    #[arg(long)]
+    scan_prologues: bool,
+
+    /// Run as a stdio Model Context Protocol (MCP) JSON-RPC server
+    #[arg(long)]
+    mcp: bool,
+
     /// Treat the file as plain data
     #[arg(long)]
     data: bool,
@@ -136,6 +144,11 @@ enum Format {
     Dot,
     /// SARIF v2.1.0 diagnostic or diff report
     Sarif,
+    /// Self-contained interactive HTML report
+    Html,
+    /// SysML v2 Systems Modeling API JSON payload
+    #[value(name = "sysml-json")]
+    SysmlJson,
     /// The complete model, for other tools
     Json,
     /// C-like pseudocode
@@ -157,6 +170,8 @@ fn render(m: &ir::Model, f: Format) -> Result<String> {
         Format::Mermaid => emit::mermaid::render(m),
         Format::Dot => emit::dot::render(m),
         Format::Sarif => emit::sarif::render_model(m),
+        Format::Html => emit::html::render_model(m),
+        Format::SysmlJson => emit::sysml_json::render(m),
         Format::Json => serde_json::to_string_pretty(m)? + "\n",
         Format::C => emit::c::render(m),
     })
@@ -195,6 +210,9 @@ fn run() -> Result<()> {
     if cli.licenses {
         return print(include_str!("../THIRD-PARTY-LICENSES.txt"));
     }
+    if cli.mcp {
+        return mcp::serve_stdio();
+    }
     let path = cli.binary.unwrap();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     let jobs = cli.jobs.unwrap_or(cores).max(1);
@@ -221,6 +239,7 @@ fn run() -> Result<()> {
                 interface_only: cli.detail == Detail::Interface,
                 data_only: cli.data,
                 skip_runtime: cli.skip_runtime,
+                scan_prologues: cli.scan_prologues,
             }
             .digest()
         });
@@ -242,6 +261,7 @@ fn run() -> Result<()> {
                 entries: cli.entries.clone(),
                 slice: cli.slice.clone(),
                 member: cli.member.clone(),
+                scan_prologues: cli.scan_prologues,
                 max_insns: cli.max_instructions,
             },
             jobs,
@@ -268,11 +288,13 @@ fn run() -> Result<()> {
             write_file(&dir.join("diff.md"), &diff::render_markdown(&report))?;
             write_file(&dir.join("diff.json"), &(serde_json::to_string_pretty(&report)? + "\n"))?;
             write_file(&dir.join("diff.sarif"), &emit::sarif::render_diff(&report))?;
+            write_file(&dir.join("diff.html"), &emit::html::render_diff(&report))?;
             return Ok(());
         }
         let out = match cli.format {
             Format::Json => serde_json::to_string_pretty(&report)? + "\n",
             Format::Sarif => emit::sarif::render_diff(&report),
+            Format::Html => emit::html::render_diff(&report),
             _ => diff::render_markdown(&report),
         };
         return match cli.output {
@@ -289,6 +311,7 @@ fn run() -> Result<()> {
             (Format::Mermaid, "mmd"),
             (Format::Dot, "dot"),
             (Format::Sarif, "sarif"),
+            (Format::Html, "html"),
             (Format::Json, "json"),
             (Format::C, "c"),
         ] {

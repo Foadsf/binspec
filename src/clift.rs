@@ -2,8 +2,30 @@
 
 use crate::ir::{Call, Case, Expr, Stmt, Target, Variable};
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use tree_sitter::{Node, Parser};
 
+thread_local! {
+    static C_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
+
+fn parse_c(src: &str) -> Result<tree_sitter::Tree> {
+    C_PARSER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let mut p = Parser::new();
+            p.set_language(&tree_sitter_c::LANGUAGE.into())?;
+            *slot = Some(p);
+        }
+        slot.as_mut()
+            .unwrap()
+            .parse(src, None)
+            .ok_or_else(|| anyhow!("C parser gave up"))
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Lifted {
     pub returns: String,
     pub parameters: Vec<Variable>,
@@ -152,9 +174,7 @@ pub fn lift(code: &str) -> Result<Lifted> {
 
 pub fn lift_with_types(code: &str, extra: &std::collections::BTreeSet<String>) -> Result<Lifted> {
     let src = mark_types(&end_labels(code), extra);
-    let mut parser = Parser::new();
-    parser.set_language(&tree_sitter_c::LANGUAGE.into())?;
-    let tree = parser.parse(&src, None).ok_or_else(|| anyhow!("C parser gave up"))?;
+    let tree = parse_c(&src)?;
     let mut cur = tree.root_node().walk();
     let def = tree
         .root_node()
@@ -198,9 +218,7 @@ pub fn globals(code: &str) -> Vec<Variable> {
 
 pub fn globals_with_types(code: &str, extra: &std::collections::BTreeSet<String>) -> Vec<Variable> {
     let src = mark_types(code, extra);
-    let mut parser = Parser::new();
-    let ready = parser.set_language(&tree_sitter_c::LANGUAGE.into()).is_ok();
-    let Some(tree) = parser.parse(&src, None).filter(|_| ready) else { return Vec::new() };
+    let Ok(tree) = parse_c(&src) else { return Vec::new() };
     let c = Ctx { src: &src, locals: Vec::new(), raw: 0 };
     let declarations = kids(tree.root_node()).into_iter().filter(|n| n.kind() == "declaration");
     declarations.filter_map(|n| c.variable(n, n.child_by_field_name("declarator"))).collect()

@@ -265,6 +265,16 @@ pub fn render(m: &Model) -> String {
             }
         }
     }
+    for (i, vt) in m.vtables.iter().enumerate() {
+        let _ = writeln!(o, "class \"vtable: {}\" as vt{i} <<vtable>> {{", text(&vt.class));
+        for (slot, meth) in vt.methods.iter().enumerate() {
+            let _ = writeln!(o, "  {{method}} [{slot}] {}()", member(meth));
+        }
+        let _ = writeln!(o, "}}");
+        if let Some(j) = ids.get(vt.class.as_str()) {
+            let _ = writeln!(o, "t{j} ..> vt{i} : vtable");
+        }
+    }
     let _ = writeln!(o, "@enduml");
 
     let edges: usize = m.functions.iter().map(|f| f.calls.len()).sum();

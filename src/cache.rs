@@ -36,6 +36,7 @@ pub struct CacheKey<'a> {
     pub interface_only: bool,
     pub data_only: bool,
     pub skip_runtime: bool,
+    pub scan_prologues: bool,
 }
 
 impl CacheKey<'_> {
@@ -77,6 +78,7 @@ impl CacheKey<'_> {
         feed(&mut h, "interface_only", &self.interface_only.to_string());
         feed(&mut h, "data_only", &self.data_only.to_string());
         feed(&mut h, "skip_runtime", &self.skip_runtime.to_string());
+        feed(&mut h, "scan_prologues", &self.scan_prologues.to_string());
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 }
@@ -134,6 +136,7 @@ mod tests {
             interface_only: false,
             data_only: false,
             skip_runtime: false,
+            scan_prologues: false,
         }
         .digest();
         let m = Model {

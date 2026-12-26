@@ -41,6 +41,7 @@ extern "C" {
     fn bs_add_format_fn(s: *mut c_void, addr: u64, sig: *const c_char, fmt_index: usize, is_scanf: c_int, is_windows: c_int, bits: c_int) -> c_int;
     fn bs_add_enum(s: *mut c_void, name: *const c_char, size: u32, names: *const *const c_char, vals: *const i64, n: usize) -> c_int;
     fn bs_add_record_stub(s: *mut c_void, name: *const c_char, is_union: c_int) -> c_int;
+    fn bs_add_global(s: *mut c_void, addr: u64, name: *const c_char, type_str: *const c_char) -> c_int;
     fn bs_set_record_fields(
         s: *mut c_void,
         name: *const c_char,
@@ -87,6 +88,9 @@ pub struct Output {
     pub end: u64,
     pub decisions: u64,
     pub error: Option<String>,
+    /// Pre-lifted C AST produced inside the worker process so the coordinator avoids serial C parsing.
+    #[serde(default)]
+    pub lifted: Option<crate::clift::Lifted>,
 }
 
 struct Engine {
@@ -103,6 +107,8 @@ struct Engine {
     fixups: Vec<(u64, CString)>,
     /// Known ends of functions.
     ends: std::collections::BTreeMap<u64, u64>,
+    /// Known C-identifier debug type names for worker-side `clift::lift_with_types`.
+    extra_types: std::collections::BTreeSet<String>,
 }
 
 impl Drop for Engine {
@@ -168,6 +174,7 @@ impl Engine {
             formats: p.imports.iter().map(|i| crate::libc::format_spec(&i.name)).collect(),
             fixups: Vec::new(),
             ends: p.seeds.iter().filter_map(|(a, s)| Some((*a, a.checked_add(s.size?)?))).collect(),
+            extra_types: debug.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect(),
         };
         if unsafe { *bs_error(s) } != 0 {
             e.check(-1)?;
@@ -327,6 +334,24 @@ impl Engine {
                 break;
             }
         }
+        for (&a, g) in &debug.globals {
+            if crate::debug::is_c_ident(&g.name) && unsafe { bs_address_ok(s, a) } != 0 {
+                if let (Ok(cn), Ok(ct)) = (CString::new(g.name.as_str()), CString::new(g.ty.as_str())) {
+                    let _ = unsafe { bs_add_global(s, a, cn.as_ptr(), ct.as_ptr()) };
+                }
+            }
+        }
+        // Register format-string call-site recovery for statically linked printf/scanf wrappers too.
+        for (&a, seed) in &p.seeds {
+            if let Some(name) = &seed.name {
+                let norm = name.strip_prefix("__mingw_").unwrap_or(name);
+                if let Some((sig, idx, is_scanf)) = crate::libc::format_spec(norm) {
+                    if let Ok(csig) = CString::new(sig) {
+                        let _ = unsafe { bs_add_format_fn(s, a, csig.as_ptr(), idx, is_scanf as c_int, e.windows as c_int, e.bits as c_int) };
+                    }
+                }
+            }
+        }
         for (&a, f) in &debug.functions {
             if p.seeds.contains_key(&a) {
                 e.function(&Known { addr: a, noreturn: false, thumb: None, like: None, declare: None }, true)?;
@@ -373,13 +398,20 @@ impl Engine {
     }
 
     fn decompile(&self, addr: u64, max_insns: u32, stub: bool) -> Output {
-        let out = self.attempt(addr, max_insns, stub, 0);
+        let mut out = self.attempt(addr, max_insns, stub, 0);
         // Compilers leave out the bounds check when a switch covers all values of an enumeration.
         // The end of the table is then only known from where its entries lead.
         let lost = |o: &Output| o.error.is_some() as usize * 100 + o.warnings.iter().filter(|w| LOST.iter().any(|l| w.contains(l))).count();
-        let Some(&end) = self.ends.get(&addr).filter(|_| lost(&out) > 0) else { return out };
-        let again = self.attempt(addr, max_insns, stub, end);
-        if lost(&again) < lost(&out) { again } else { out }
+        if let Some(&end) = self.ends.get(&addr).filter(|_| lost(&out) > 0) {
+            let again = self.attempt(addr, max_insns, stub, end);
+            if lost(&again) < lost(&out) {
+                out = again;
+            }
+        }
+        if !stub && out.error.is_none() && !out.code.is_empty() {
+            out.lifted = crate::clift::lift_with_types(&out.code, &self.extra_types).ok();
+        }
+        out
     }
 
     fn attempt(&self, addr: u64, max_insns: u32, stub: bool, last: u64) -> Output {
@@ -423,6 +455,8 @@ pub struct Job {
     pub entries: Vec<u64>,
     pub slice: Option<String>,
     pub member: Option<String>,
+    #[serde(default)]
+    pub scan_prologues: bool,
     pub max_insns: u32,
 }
 
@@ -550,6 +584,7 @@ impl Job {
             entries: &self.entries,
             slice: self.slice.as_deref(),
             member: self.member.as_deref(),
+            scan_prologues: self.scan_prologues,
         }
     }
 }

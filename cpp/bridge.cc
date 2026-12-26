@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <set>
 
 using namespace ghidra;
@@ -327,7 +328,9 @@ Datatype *specType(Architecture *arch, char c, int4 bits, bool windows)
   }
 }
 
-bool resolveConstAddr(const Varnode *vn, AddrSpace *spc, uintb &out, int depth = 0)
+bool isReadonlyAddr(const MemoryImage *img, uintb off);
+
+bool resolveConstAddr(const Varnode *vn, AddrSpace *spc, MemoryImage *img, uintb &out, int depth = 0)
 {
   if (vn == nullptr || depth > 6) return false;
   if (vn->isConstant()) {
@@ -341,16 +344,37 @@ bool resolveConstAddr(const Varnode *vn, AddrSpace *spc, uintb &out, int depth =
   case CPUI_CAST:
   case CPUI_INT_ZEXT:
   case CPUI_INT_SEXT:
-    return resolveConstAddr(def->getIn(0), spc, out, depth + 1);
+    return resolveConstAddr(def->getIn(0), spc, img, out, depth + 1);
   case CPUI_PTRSUB:
     if (def->getIn(0)->isConstant() && def->getIn(0)->getOffset() == 0 && def->getIn(1)->isConstant()) {
       out = AddrSpace::addressToByte(def->getIn(1)->getOffset(), spc->getWordSize());
       return true;
     }
     return false;
+  case CPUI_LOAD: {
+    if (img == nullptr || def->numInput() < 2) return false;
+    uintb ptrAddr = 0;
+    if (!resolveConstAddr(def->getIn(1), spc, img, ptrAddr, depth + 1)) return false;
+    if (!isReadonlyAddr(img, ptrAddr)) return false;
+    int4 sz = vn->getSize();
+    if (sz != 4 && sz != 8) return false;
+    uint1 buf[8] = {0};
+    try {
+      img->loadFill(buf, sz, Address(spc, AddrSpace::byteToAddress(ptrAddr, spc->getWordSize())));
+    } catch (...) {
+      return false;
+    }
+    uintb v = 0;
+    bool big = spc->isBigEndian();
+    for (int4 i = 0; i < sz; ++i) {
+      v = (v << 8) | buf[big ? i : (sz - 1 - i)];
+    }
+    out = v;
+    return true;
+  }
   case CPUI_INT_ADD: {
     uintb a = 0, b = 0;
-    if (resolveConstAddr(def->getIn(0), spc, a, depth + 1) && resolveConstAddr(def->getIn(1), spc, b, depth + 1)) {
+    if (resolveConstAddr(def->getIn(0), spc, img, a, depth + 1) && resolveConstAddr(def->getIn(1), spc, img, b, depth + 1)) {
       out = a + b;
       return true;
     }
@@ -615,16 +639,15 @@ extern "C" {
 
 Session *bs_new(const char *id, const char *pspec, size_t pn, const char *cspec, size_t cn, const uint8_t *sla, size_t sn)
 {
-  static bool started = false;
+  static std::once_flag started;
   Session *s = new Session();
   guard(s, [&] {
-    if (!started) {
+    std::call_once(started, [] {
       AttributeId::initialize();
       ElementId::initialize();
       CapabilityPoint::initializeAll();
       ArchitectureCapability::sortCapabilities();
-      started = true;
-    }
+    });
     s->arch.reset(new MemoryArchitecture(id, &s->log));
     s->arch->pspec.assign(pspec, pn);
     s->arch->cspec.assign(cspec, cn);
@@ -840,9 +863,24 @@ int bs_set_record_fields(Session *s, const char *name, int is_union, uint32_t si
   });
 }
 
-int bs_declare(Session *s, const char *text)
+int bs_add_global(Session *s, uint64_t addr, const char *name, const char *type_str)
 {
   return guard(s, [&] {
+    if (name == nullptr || *name == 0 || type_str == nullptr || *type_str == 0) return;
+    Datatype *dt = resolveType(s->arch.get(), type_str);
+    if (dt == nullptr || dt->getSize() <= 0 || dt->isIncomplete()) return;
+    AddrSpace *spc = s->arch->getDefaultDataSpace();
+    Address a(spc, AddrSpace::byteToAddress(addr, spc->getWordSize()));
+    if (s->global()->findAddr(a, Address()) != nullptr) return;
+    s->global()->addSymbol(name, dt, a, Address());
+  });
+}
+
+int bs_declare(Session *s, const char *text)
+{
+  static std::mutex parseCMutex;
+  return guard(s, [&] {
+    std::lock_guard<std::mutex> lock(parseCMutex);
     istringstream in(text);
     parse_C(s->arch.get(), in);
   });
@@ -951,7 +989,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
 
     // Refine call-site prototypes for printf/scanf-family calls with constant format strings.
     // This recovers floating-point variadic arguments on all targets and stack-passed variadic
-    // arguments on Apple silicon.
+    // arguments on Apple silicon. Kept stateless across worker invocations for scheduling determinism.
     if (!s->formatFns.empty()) {
       bool addedProto = false;
       for (int4 i = 0; i < fd->numCalls(); ++i) {
@@ -964,7 +1002,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         PcodeOp *op = fc->getOp();
         if (op == nullptr || op->numInput() <= (int4)(1 + fs.fmtIndex)) continue;
         uintb strAddr = 0;
-        if (!resolveConstAddr(op->getIn(1 + fs.fmtIndex), spc, strAddr)) continue;
+        if (!resolveConstAddr(op->getIn(1 + fs.fmtIndex), spc, arch->image, strAddr)) continue;
         string fmt;
         bool isWide = fs.fmtIndex < fs.fixed.size() && fs.fixed[fs.fmtIndex] == 'w';
         bool okFmt = isWide

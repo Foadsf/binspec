@@ -6,6 +6,39 @@ use crate::clift::{before_continue, UNSIGNED};
 use crate::ir::*;
 use std::collections::BTreeMap;
 
+/// `(record_name, field_name) -> (c99_field_type, byte_offset)`
+pub type FieldMap = BTreeMap<(String, String), (String, u64)>;
+
+/// Build a lookup table of struct/union fields and byte offsets from debug `TypeDef`s.
+pub fn build_field_map(types: &[TypeDef]) -> FieldMap {
+    let mut map = FieldMap::new();
+    for t in types {
+        if matches!(t.kind, "struct" | "union") {
+            for f in &t.fields {
+                let norm_ty = normalize_field_type(&f.ty);
+                map.entry((t.name.clone(), f.name.clone())).or_insert((norm_ty, f.offset));
+            }
+        }
+    }
+    map
+}
+
+fn normalize_field_type(ty: &str) -> String {
+    let t = ty.trim();
+    let t = t.strip_prefix("const ").unwrap_or(t).trim();
+    match t {
+        "int" | "signed int" => "int32_t".into(),
+        "unsigned int" | "unsigned" => "uint32_t".into(),
+        "short" | "short int" => "int16_t".into(),
+        "unsigned short" => "uint16_t".into(),
+        "signed char" => "int8_t".into(),
+        "unsigned char" => "uint8_t".into(),
+        "long long" => "int64_t".into(),
+        "unsigned long long" => "uint64_t".into(),
+        other => crate::clift::c99(other),
+    }
+}
+
 /// What is known about the types in one function.
 pub struct Types<'a> {
     pub vars: BTreeMap<String, String>,
@@ -14,6 +47,8 @@ pub struct Types<'a> {
     pub sizes: &'a BTreeMap<String, u64>,
     /// Result types of functions and imports.
     pub returns: &'a BTreeMap<String, String>,
+    /// Optional struct/union field types and offsets from debug info.
+    pub fields: Option<&'a FieldMap>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -90,6 +125,19 @@ impl Types<'_> {
         if small { "int32_t".into() } else { ty }
     }
 
+    pub fn field_info(&self, base: &Expr, field: &str, arrow: bool) -> Option<(&str, u64)> {
+        let fields = self.fields?;
+        let base_ty = self.of(base);
+        let record_ty = if arrow { pointee(&base_ty)? } else { base_ty };
+        let clean = record_ty
+            .trim()
+            .trim_start_matches("const ")
+            .trim_start_matches("struct ")
+            .trim_start_matches("union ")
+            .trim();
+        fields.get(&(clean.to_string(), field.to_string())).map(|(ty, off)| (ty.as_str(), *off))
+    }
+
     pub fn of(&self, e: &Expr) -> String {
         match e {
             Expr::Var(n) | Expr::Global(n) => self.vars.get(n).cloned().unwrap_or_else(|| "unknown".into()),
@@ -142,7 +190,10 @@ impl Types<'_> {
             Expr::Part { size, .. } => format!("undefined{size}"),
             Expr::Choose { then, .. } => self.of(then),
             Expr::After { value, .. } => self.of(value),
-            Expr::Field { .. } | Expr::Raw(_) => "unknown".into(),
+            Expr::Field { base, field, arrow } => {
+                self.field_info(base, field, *arrow).map_or_else(|| "unknown".into(), |(ty, _)| ty.to_string())
+            }
+            Expr::Raw(_) => "unknown".into(),
         }
     }
 }
@@ -655,14 +706,14 @@ mod tests {
 
     fn pure(code: &str) -> Vec<Stmt> {
         let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
-        purify(&lift(code), &mut Types { vars: BTreeMap::new(), pointer: 8, sizes: &sizes, returns: &returns }).1
+        purify(&lift(code), &mut Types { vars: BTreeMap::new(), pointer: 8, sizes: &sizes, returns: &returns, fields: None }).1
     }
 
     #[test]
     fn sizes_and_pointees() {
         let sizes = BTreeMap::from([("node".to_string(), 24)]);
         let returns = BTreeMap::new();
-        let t = Types { vars: BTreeMap::new(), pointer: 4, sizes: &sizes, returns: &returns };
+        let t = Types { vars: BTreeMap::new(), pointer: 4, sizes: &sizes, returns: &returns, fields: None };
         for (ty, n) in [("uint32_t", 4), ("undefined8", 8), ("char *", 4), ("int16_t[3]", 6), ("node", 24), ("float80", 10), ("undefined1 (*)[16]", 4), ("char16_t", 2)] {
             assert_eq!(t.size(ty), Some(n), "{ty}");
         }
@@ -676,7 +727,7 @@ mod tests {
     fn unsigned_literals_make_the_operation_unsigned() {
         let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
         let vars = BTreeMap::from([("i".to_string(), "int32_t".to_string()), ("u".into(), "uint32_t".into()), ("l".into(), "int64_t".into())]);
-        let t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns };
+        let t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns, fields: None };
         for (code, want) in [
             ("x = i - 1U < 6;", "x = (uint32_t)i - 1 < 6"),
             ("x = u - 1U < 6;", "x = u - 1 < 6"),
@@ -782,7 +833,7 @@ mod tests {
     #[test]
     fn unsized_arrays_and_unknown_structs_have_no_guessed_size() {
         let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
-        let t = Types { vars: BTreeMap::new(), pointer: 8, sizes: &sizes, returns: &returns };
+        let t = Types { vars: BTreeMap::new(), pointer: 8, sizes: &sizes, returns: &returns, fields: None };
         assert_eq!(t.size("int32_t[]"), None);
         assert_eq!(t.size("sha256"), None);
         assert_eq!(t.size("int32_t[2][3]"), Some(24));
@@ -792,7 +843,7 @@ mod tests {
     fn unary_unsigned_literals_stay_unsigned() {
         let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
         let vars = BTreeMap::from([("i".to_string(), "int32_t".to_string())]);
-        let t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns };
+        let t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns, fields: None };
         let mut b = lift("x = i < -1U;");
         settle_unsigned(&mut b, &t);
         assert_eq!(simple(&b[0]), "x = i < -((uint32_t)1)");
@@ -802,8 +853,31 @@ mod tests {
     fn purify_temp_avoids_existing_variable_names() {
         let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
         let vars = BTreeMap::from([("t1".to_string(), "int32_t".to_string()), ("t2".to_string(), "int32_t".to_string())]);
-        let mut t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns };
+        let mut t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns, fields: None };
         let (temps, _) = purify(&lift("if (a && g(1) == 2) t1 = 1;"), &mut t);
         assert!(temps.iter().all(|v| v.name != "t1" && v.name != "t2"), "{temps:?}");
+    }
+
+    #[test]
+    fn field_type_and_offset_resolution() {
+        let typedefs = vec![TypeDef {
+            name: "Point".into(),
+            kind: "struct",
+            size: 16,
+            fields: vec![
+                Field { name: "x".into(), ty: "int".into(), offset: 0 },
+                Field { name: "y".into(), ty: "int".into(), offset: 4 },
+                Field { name: "next".into(), ty: "struct Point *".into(), offset: 8 },
+            ],
+            values: Vec::new(),
+        }];
+        let fmap = build_field_map(&typedefs);
+        let (sizes, returns) = (BTreeMap::from([("Point".into(), 16)]), BTreeMap::new());
+        let vars = BTreeMap::from([("pt".into(), "Point *".into())]);
+        let t = Types { vars, pointer: 8, sizes: &sizes, returns: &returns, fields: Some(&fmap) };
+        let y_expr = Expr::Field { base: Box::new(Expr::Var("pt".into())), field: "y".into(), arrow: true };
+        assert_eq!(t.of(&y_expr), "int32_t");
+        assert_eq!(t.field_info(&Expr::Var("pt".into()), "y", true), Some(("int32_t", 4)));
+        assert_eq!(t.field_info(&Expr::Var("pt".into()), "next", true), Some(("Point *", 8)));
     }
 }

@@ -206,8 +206,9 @@ struct Emitter<'a> {
     imports: BTreeMap<String, String>,
     fn_index: std::collections::HashMap<&'a str, usize>,
     import_index: std::collections::HashMap<&'a str, usize>,
-    sizes: BTreeMap<String, u64>,
-    returns: BTreeMap<String, String>,
+    sizes: std::rc::Rc<BTreeMap<String, u64>>,
+    returns: std::rc::Rc<BTreeMap<String, String>>,
+    fields: std::rc::Rc<lower::FieldMap>,
     /// Types the document refers to.
     types: BTreeSet<String>,
     /// Processor primitives and the largest number of arguments seen.
@@ -359,7 +360,11 @@ impl Body<'_, '_, '_> {
             }
             Expr::Field { base, field, arrow } => {
                 let b = if *arrow { self.integer(base) } else { (self.address(base), Kind::Pointer, false) };
-                format!("{} + fieldOffset({})", wrap_sum(&b), string(field))
+                if let Some((_, off)) = self.types.field_info(base, field, *arrow) {
+                    if off == 0 { b.0 } else { format!("{} + {off}", wrap_sum(&b)) }
+                } else {
+                    format!("{} + fieldOffset({})", wrap_sum(&b), string(field))
+                }
             }
             Expr::Part { base, offset, .. } => {
                 let b = self.address(base);
@@ -886,8 +891,9 @@ impl<'a> Emitter<'a> {
             imports: BTreeMap::new(),
             fn_index,
             import_index,
-            sizes: m.types.iter().map(|t| (t.name.clone(), t.size)).collect(),
-            returns,
+            sizes: std::rc::Rc::new(m.types.iter().map(|t| (t.name.clone(), t.size)).collect()),
+            returns: std::rc::Rc::new(returns),
+            fields: std::rc::Rc::new(lower::build_field_map(&m.types)),
             types: BTreeSet::new(),
             primitives: BTreeMap::new(),
             pointer_calls: None,
@@ -1035,9 +1041,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn body(&mut self, f: &Function, mut local: Names, pad: &str, o: &mut String) {
-        let (sizes, returns) = (self.sizes.clone(), self.returns.clone());
+        let (sizes, returns, fields) = (std::rc::Rc::clone(&self.sizes), std::rc::Rc::clone(&self.returns), std::rc::Rc::clone(&self.fields));
         let vars = f.parameters.iter().chain(&f.locals).chain(&f.globals).map(|v| (v.name.clone(), v.ty.clone())).collect();
-        let mut types = Types { vars, pointer: (self.m.bits as u64 / 8).max(1), sizes: &sizes, returns: &returns };
+        let mut types = Types { vars, pointer: (self.m.bits as u64 / 8).max(1), sizes: &sizes, returns: &returns, fields: Some(&fields) };
         let (temps, stmts) = lower::purify(&f.body, &mut types);
         let nested = lower::nest_returns(stmts.clone());
         for v in f.locals.iter().chain(&temps) {
@@ -1241,7 +1247,7 @@ pub fn render(m: &Model) -> String {
         let _ = writeln!(o, "    package Types {{");
         let sizes = e.sizes.clone();
         let none = BTreeMap::new();
-        let types = Types { vars: BTreeMap::new(), pointer: (m.bits as u64 / 8).max(1), sizes: &sizes, returns: &none };
+        let types = Types { vars: BTreeMap::new(), pointer: (m.bits as u64 / 8).max(1), sizes: &sizes, returns: &none, fields: None };
         for t in e.types.iter().filter(|t| !defined.contains(t.as_str())) {
             let (base, about) = match types.kind(t) {
                 _ if t == "unknown" => ("ScalarValue", "a value whose type was not determined".to_string()),
@@ -1331,6 +1337,23 @@ pub fn render(m: &Model) -> String {
         }
         let _ = writeln!(o, "        attribute {} : Integer = {};", quote_free("addressBits", &e.names), m.bits);
         o += &program;
+        if !m.vtables.is_empty() {
+            let mut vnames = Names::default();
+            vnames.used.extend(TAKEN.iter().map(|s| s.to_string()));
+            vnames.used.extend(e.names.values().map(|s| s.trim_matches('\'').to_string()));
+            let _ = writeln!(o, "\n        // Virtual method tables");
+            for vt in &m.vtables {
+                let vname = vnames.add(&format!("vtable {}", vt.class));
+                let _ = writeln!(o, "        part {vname} {{");
+                doc(&mut o, "            ", &[format!("C++ virtual method table for {} at {:#x}.", vt.class, vt.address)]);
+                for (slot, meth) in vt.methods.iter().enumerate() {
+                    if let Some(target) = e.names.get(meth) {
+                        let _ = writeln!(o, "            ref action {} : {target};", quote(&format!("slot {slot}")));
+                    }
+                }
+                let _ = writeln!(o, "        }}");
+            }
+        }
         if !calls.is_empty() {
             let _ = writeln!(o, "\n        // Call graph\n{}", calls.trim_end());
         }
@@ -1361,7 +1384,7 @@ pub fn render(m: &Model) -> String {
 /// The number a variable starts with, from its bytes in the file.
 fn initial(bytes: &str, ty: &str, m: &Model) -> Option<String> {
     let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
-    let types = Types { vars: BTreeMap::new(), pointer: (m.bits as u64 / 8).max(1), sizes: &sizes, returns: &returns };
+    let types = Types { vars: BTreeMap::new(), pointer: (m.bits as u64 / 8).max(1), sizes: &sizes, returns: &returns, fields: None };
     let mut b: Vec<u8> = (0..bytes.len() / 2).filter_map(|i| u8::from_str_radix(&bytes[2 * i..2 * i + 2], 16).ok()).collect();
     if types.size(ty) != Some(b.len() as u64) || b.len() > 16 {
         return None;
@@ -1439,7 +1462,7 @@ mod tests {
         let m: Model = crate::analyze::empty_model();
         let mut e = Emitter::new(&m);
         let vars = l.parameters.iter().map(|v| (v.name.clone(), v.ty.clone())).collect();
-        let types = Types { vars, pointer: 8, sizes: &sizes, returns: &returns };
+        let types = Types { vars, pointer: 8, sizes: &sizes, returns: &returns, fields: None };
         let mut b = Body { e: &mut e, types, names: BTreeMap::new(), used: BTreeSet::new(), calls: 0, stores: 0 };
         let mut o = String::new();
         b.structured(&l.body, "int32_t", 0, "", &mut o);

@@ -263,6 +263,9 @@ fn pdb_information_supplies_names_types_and_signatures() {
     assert_eq!(names(&compute["parameters"]), ["pt", "c", "scale"]);
     let c_out = text(&fixture("pdb_sample.x86_64-windows-msvc"), &["--pdb", pdb.to_str().unwrap(), "-f", "c"]);
     assert!(c_out.contains("pt->x") && c_out.contains("pt->y"), "expected recovered struct field accesses:\n{c_out}");
+    let sysml_out = text(&fixture("pdb_sample.x86_64-windows-msvc"), &["--pdb", pdb.to_str().unwrap(), "-f", "sysml"]);
+    assert!(sysml_out.contains("load(pt + 4, 4)"), "expected exact 4-byte field offset in SysML:\n{sysml_out}");
+    assert!(!sysml_out.contains("fieldOffset(\"y\")"), "known struct field should use numeric offset");
 }
 
 #[test]
@@ -304,9 +307,50 @@ fn cache_skip_runtime_formats_and_library_api() {
     assert!(dot.contains("digraph binspec") && dot.contains("shape=cylinder"));
     let sarif: Value = serde_json::from_str(&text(&f, &["-f", "sarif"])).unwrap();
     assert_eq!(sarif["version"], "2.1.0");
+    let html = text(&f, &["-f", "html"]);
+    assert!(html.contains("<!DOCTYPE html>") && html.contains("filterFns"));
+    let sysml_json: Value = serde_json::from_str(&text(&f, &["-f", "sysml-json"])).unwrap();
+    assert_eq!(sysml_json["schema"], "sysml-v2-api/1");
+    assert!(!sysml_json["elements"].as_array().unwrap().is_empty());
+
+    // Raw machine code with two functions separated by padding discovered via --scan-prologues.
+    // fn1: push rbp; mov rbp, rsp; mov eax, 1; pop rbp; ret; nop
+    // fn2: endbr64; mov eax, 2; ret
+    let raw = temporary("raw_prologues", &[0x55, 0x48, 0x89, 0xe5, 0xb8, 1, 0, 0, 0, 0x5d, 0xc3, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 2, 0, 0, 0, 0xc3]);
+    let rm = json(&raw, &["--arch", "x86_64", "--base", "0x401000", "--scan-prologues"]);
+    assert!(rm["functions"].as_array().unwrap().len() >= 2, "expected prologue scanner to find >=2 functions");
 
     // Verify programmatic Rust library crate API.
     let lib_model = binspec::analyze_file(&f).unwrap();
     assert_eq!(lib_model.architecture, "x86_64");
     assert!(!lib_model.functions.is_empty());
+
+    // Verify live MCP stdio JSON-RPC server.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_binspec"))
+        .arg("--mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "analyze_binary", "arguments": { "path": f.to_str().unwrap() } }
+        });
+        writeln!(stdin, "{req}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "binspec");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("x86_64"));
 }

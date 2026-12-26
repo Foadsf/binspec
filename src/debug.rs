@@ -129,6 +129,19 @@ fn load_dwarf(f: &object::File, p: &mut Program, info: &mut DebugInfo) -> Result
     Ok(())
 }
 
+/// Parse DWARF sections supplied directly as a name -> bytes map (used for DWARF-in-Wasm custom sections).
+pub fn read_dwarf_sections(secs: &BTreeMap<String, &[u8]>, p: &mut Program, info: &mut DebugInfo) -> Result<()> {
+    let endian = if p.big { RunTimeEndian::Big } else { RunTimeEndian::Little };
+    let sections = gimli::DwarfSections::load(|id| -> Result<Cow<[u8]>, gimli::Error> {
+        Ok(secs.get(id.name()).map(|&b| Cow::Borrowed(b)).unwrap_or_default())
+    })?;
+    let dwarf = sections.borrow(|s| EndianSlice::new(s.as_ref(), endian));
+    read_dwarf(&dwarf, p, info);
+    info.types.sort();
+    info.types.dedup();
+    Ok(())
+}
+
 /// Resolve an explicit `--dsym` file/bundle or an adjacent `<binary>.dSYM` bundle on Mach-O.
 fn resolve_dsym(explicit: Option<&str>, binary_path: Option<&str>, is_macho: bool) -> Option<std::path::PathBuf> {
     use std::path::Path;

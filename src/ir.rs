@@ -80,6 +80,7 @@ fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> 
         "function_starts" => "function_starts",
         "wasm" => "wasm",
         "vtable" => "vtable",
+        "prologue" => "prologue",
         "-" => "-",
         "+" => "+",
         "!" => "!",

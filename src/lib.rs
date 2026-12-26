@@ -16,6 +16,7 @@ pub mod image;
 pub mod ir;
 pub mod libc;
 pub mod lower;
+pub mod mcp;
 pub mod specs;
 pub mod wasm;
 
@@ -55,6 +56,7 @@ pub fn analyze_file(path: &Path) -> Result<ir::Model> {
             entries: Vec::new(),
             slice: None,
             member: None,
+            scan_prologues: false,
             max_insns: 100_000,
         },
         jobs: 1,

@@ -267,7 +267,8 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                     now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
                 }
                 let addr = out.addr;
-                let lifted = clift::lift_with_types(&out.code, &extra_types).ok();
+                let mut out = out;
+                let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
                 d.done.insert(addr, Found { out, lifted });
                 if check_entries && entry_set.contains(&addr) {
                     for a in code_pointers(d.done.get(&addr), p) {
@@ -380,7 +381,8 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                 now_noreturn.insert(out.addr);
                 now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
             }
-            let lifted = clift::lift_with_types(&out.code, &extra_types).ok();
+            let mut out = out;
+            let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
             d.done.insert(out.addr, Found { out, lifted });
         }
         // `main` is only passed as a pointer to the C runtime's start routine.
@@ -587,10 +589,10 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         tried.extend(asked);
         pool.tell(declare.into_iter());
         let again: Vec<u64> = again.into_iter().collect();
-        for out in pool.run(&again, false, &|_| ()) {
+        for mut out in pool.run(&again, false, &|_| ()) {
             // More warnings mean that the declarations confused the decompiler.
             if out.error.is_none() && d.done.get(&out.addr).is_none_or(|f| out.warnings.len() <= f.out.warnings.len()) {
-                let lifted = clift::lift_with_types(&out.code, &extra_types).ok();
+                let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
                 d.done.insert(out.addr, Found { out, lifted });
             }
         }
@@ -1169,7 +1171,26 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     let mut tables: BTreeSet<u64> = BTreeSet::new();
     let extra_types: BTreeSet<String> =
         info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
+    let type_sizes: BTreeMap<String, u64> = info.types.iter().map(|t| (t.name.clone(), t.size)).collect();
+    let field_map = crate::lower::build_field_map(&info.types);
+    let mut returned: BTreeMap<String, String> = BTreeMap::new();
+    for i in &p.imports {
+        if let Some((ret, _)) = libc::signature(&i.name, p.bits, p.format == "PE" || p.format == "COFF") {
+            returned.insert(i.name.clone(), ret);
+        }
+    }
+    for (&a, found) in &d.done {
+        if let (Some(name), Some(l)) = (functions.get(&a), found.lifted.as_ref()) {
+            returned.insert(name.clone(), l.returns.clone());
+        }
+    }
     let mut addresses: BTreeMap<String, u64> = BTreeMap::new();
+    for (&addr, (name, _)) in &p.objects {
+        addresses.entry(name.clone()).or_insert(addr);
+    }
+    for (&addr, g) in &info.globals {
+        addresses.entry(g.name.clone()).or_insert(addr);
+    }
     for a in addrs {
         let f = d.done.remove(&a).unwrap();
         let mut out = f.out;
@@ -1248,9 +1269,11 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         for v in &touched {
             *globals.entry(v.name.clone()).or_default().entry(v.ty.clone()).or_default() += 1;
         }
-        let (sizes, returned) = (BTreeMap::new(), BTreeMap::new());
         let known = parameters.iter().chain(&locals).chain(&touched).map(|v| (v.name.clone(), v.ty.clone())).collect();
-        crate::lower::settle_unsigned(&mut body, &crate::lower::Types { vars: known, pointer: (p.bits as u64 / 8).max(1), sizes: &sizes, returns: &returned });
+        crate::lower::settle_unsigned(
+            &mut body,
+            &crate::lower::Types { vars: known, pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &returned, fields: Some(&field_map) },
+        );
         let mut warnings = out.warnings;
         tidy(&mut warnings);
         warnings.retain(|w| !NOISE.iter().any(|n| w.contains(n)));
@@ -1310,7 +1333,6 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         m.strings = strings(p, &quoted);
     }
     // Functions may see one variable differently; describe it the way most of them do.
-    let type_sizes: BTreeMap<String, u64> = info.types.iter().map(|t| (t.name.clone(), t.size)).collect();
     m.globals = globals
         .into_iter()
         .map(|(name, seen)| {
@@ -1325,7 +1347,9 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             }
             let size = dbg_global
                 .and_then(|dg| (dg.size > 0).then_some(dg.size))
-                .or_else(|| crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &BTreeMap::new() }.size(&ty));
+                .or_else(|| {
+                    crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &BTreeMap::new(), fields: Some(&field_map) }.size(&ty)
+                });
             let bytes = known_addr.and_then(|a| p.bytes(a, size.unwrap_or(1).clamp(1, 256) as usize)).filter(|b| b.iter().any(|x| *x != 0));
             GlobalVariable { name, address, ty, initial: bytes.map(hex) }
         })

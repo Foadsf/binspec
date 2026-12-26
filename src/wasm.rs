@@ -287,6 +287,7 @@ struct Lifter<'a> {
     local_names: Vec<String>,
     extra_locals: Vec<Variable>,
     data_segs: &'a [DataSeg<'a>],
+    elem_tables: &'a BTreeMap<u32, Vec<u32>>,
     stack: Vec<Expr>,
     frames: Vec<Frame>,
     temp_seq: usize,
@@ -651,9 +652,24 @@ impl<'a> Lifter<'a> {
                     }
                     0x11 => {
                         let tidx = r.u32()? as usize;
-                        let _table_idx = r.u32()?;
+                        let table_idx = r.u32()?;
                         let callee_idx = self.pop();
                         self.indirect = true;
+                        // Resolve type-matching function candidates from the Wasm element table.
+                        if let Some(entries) = self.elem_tables.get(&table_idx) {
+                            for &fidx in entries {
+                                let fi = fidx as usize;
+                                if self.fn_types.get(fi).copied() == Some(tidx) {
+                                    if let Some(name) = self.fn_names.get(fi) {
+                                        if fi < self.imported_fn_count {
+                                            self.uses.insert(name.clone());
+                                        } else {
+                                            self.calls.insert(name.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let sig = self.types.get(tidx);
                         let argc = sig.map_or(0, |s| s.params.len());
                         let mut args: Vec<Expr> = (0..argc).map(|_| self.pop()).collect();
@@ -956,6 +972,8 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
     let mut start_fn: Option<u32> = None;
     let mut bodies: Vec<CodeBody<'_>> = Vec::new();
     let mut data_segs: Vec<DataSeg<'_>> = Vec::new();
+    let mut elem_tables: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut dwarf_secs: BTreeMap<String, &[u8]> = BTreeMap::new();
     let mut name_fns: BTreeMap<u32, String> = BTreeMap::new();
     let mut name_locals: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
 
@@ -970,6 +988,8 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
                 if let Ok(cname) = sr.name() {
                     if cname == "name" {
                         parse_name_section(&sec_bytes[sr.pos..], &mut name_fns, &mut name_locals);
+                    } else if cname.starts_with(".debug_") {
+                        dwarf_secs.insert(cname, &sec_bytes[sr.pos..]);
                     }
                 }
             }
@@ -1039,6 +1059,64 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
             }
             8 => {
                 start_fn = Some(sr.u32()?);
+            }
+            9 => {
+                // Element section: map table_idx -> function indices for `call_indirect` resolution.
+                if let Ok(n) = sr.u32() {
+                    for _ in 0..n {
+                        let Ok(flags) = sr.u32() else { break };
+                        let (table_idx, uses_exprs) = match flags {
+                            0 => {
+                                let _ = read_const_expr(&mut sr);
+                                (0u32, false)
+                            }
+                            1 | 3 => {
+                                let _ = sr.u8(); // elemkind
+                                (0u32, false)
+                            }
+                            2 => {
+                                let tid = sr.u32().unwrap_or(0);
+                                let _ = read_const_expr(&mut sr);
+                                let _ = sr.u8(); // elemkind
+                                (tid, false)
+                            }
+                            4 => {
+                                let _ = read_const_expr(&mut sr);
+                                (0u32, true)
+                            }
+                            5 | 7 => {
+                                let _ = sr.u8(); // reftype
+                                (0u32, true)
+                            }
+                            6 => {
+                                let tid = sr.u32().unwrap_or(0);
+                                let _ = read_const_expr(&mut sr);
+                                let _ = sr.u8(); // reftype
+                                (tid, true)
+                            }
+                            _ => break,
+                        };
+                        let Ok(count) = sr.u32() else { break };
+                        let entry = elem_tables.entry(table_idx).or_default();
+                        for _ in 0..count {
+                            if uses_exprs {
+                                // `ref.func <idx>; end`
+                                if let Ok(op) = sr.u8() {
+                                    if op == 0xd2 {
+                                        if let Ok(fidx) = sr.u32() {
+                                            entry.push(fidx);
+                                        }
+                                        let _ = sr.u8(); // 0x0b end
+                                    } else {
+                                        while !sr.eof() && sr.u8().unwrap_or(0x0b) != 0x0b {}
+                                    }
+                                }
+                            } else if let Ok(fidx) = sr.u32() {
+                                entry.push(fidx);
+                            }
+                        }
+                    }
+                }
             }
             10 => {
                 let n = sr.u32()?;
@@ -1219,6 +1297,7 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
             local_names: local_names_vec,
             extra_locals: Vec::new(),
             data_segs: &data_segs,
+            elem_tables: &elem_tables,
             stack: Vec::new(),
             frames: Vec::new(),
             temp_seq: 0,
@@ -1308,6 +1387,13 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
             start = end + 1;
         }
     }
+    if dwarf_secs.contains_key(".debug_info") {
+        let mut fake_p = Program { format: "WebAssembly".into(), arch: "wasm32".into(), bits: 32, ..Default::default() };
+        let mut dbg = crate::debug::DebugInfo::default();
+        if crate::debug::read_dwarf_sections(&dwarf_secs, &mut fake_p, &mut dbg).is_ok() {
+            m.types = dbg.types;
+        }
+    }
     m.strings = strings_out;
     m.stripped = name_fns.is_empty();
     m.processor_specification = Some("wasm:LE:32:native".into());
@@ -1382,6 +1468,7 @@ mod tests {
                 entries: Vec::new(),
                 slice: None,
                 member: None,
+                scan_prologues: false,
                 max_insns: 1000,
             },
             jobs: 1,
@@ -1401,5 +1488,59 @@ mod tests {
         assert_eq!(m.functions[0].parameters.len(), 2);
         let c = crate::emit::c::function_body(&m.functions[0]);
         assert!(c.contains("if (param_1 > param_2)"), "{c}");
+    }
+
+    #[test]
+    fn element_section_resolves_call_indirect_targets() {
+        // type 0: (i32) -> i32
+        // func 0 ("target"): return param_1 + 1
+        // func 1 ("dispatch"): return call_indirect(type=0, table=0, idx=0)(param_1)
+        // elem section (id=9): table 0 offset 0 -> [func 0]
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        wasm.extend_from_slice(&[1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f]); // type 0
+        wasm.extend_from_slice(&[3, 3, 2, 0, 0]); // 2 funcs of type 0
+        wasm.extend_from_slice(&[7, 21, 2, 6, b't', b'a', b'r', b'g', b'e', b't', 0, 0, 8, b'd', b'i', b's', b'p', b'a', b't', b'c', b'h', 0, 1]);
+        // Element section (id=9): 1 active segment, flags=0, i32.const 0 end, 1 func idx = 0
+        wasm.extend_from_slice(&[9, 7, 1, 0, 0x41, 0, 0x0b, 1, 0]);
+        let b0 = [0u8, 0x20, 0, 0x41, 1, 0x6a, 0x0b];
+        let b1 = [0u8, 0x20, 0, 0x41, 0, 0x11, 0, 0, 0x0b];
+        wasm.push(10);
+        wasm.push((1 + 1 + b0.len() + 1 + b1.len()) as u8);
+        wasm.push(2);
+        wasm.push(b0.len() as u8);
+        wasm.extend_from_slice(&b0);
+        wasm.push(b1.len() as u8);
+        wasm.extend_from_slice(&b1);
+
+        let mut m = crate::analyze::empty_model();
+        let opts = Options {
+            job: crate::engine::Job {
+                path: String::new(),
+                pdb: None,
+                dsym: None,
+                snapshot: None,
+                in_process: false,
+                sha256: String::new(),
+                arch: None,
+                base: 0,
+                entries: Vec::new(),
+                slice: None,
+                member: None,
+                scan_prologues: false,
+                max_insns: 1000,
+            },
+            jobs: 1,
+            timeout: std::time::Duration::from_secs(5),
+            max_functions: usize::MAX,
+            only: Vec::new(),
+            interface_only: false,
+            data_only: false,
+            skip_runtime: false,
+            quiet: true,
+        };
+        lift_module(&wasm, &Program::default(), &opts, &mut m).unwrap();
+        let disp = m.functions.iter().find(|f| f.name == "dispatch").unwrap();
+        assert!(disp.calls_through_pointers);
+        assert!(disp.calls.contains(&"target".to_string()), "expected call_indirect target resolved: {:?}", disp.calls);
     }
 }
