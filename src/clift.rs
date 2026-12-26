@@ -70,7 +70,7 @@ fn end_labels(src: &str) -> String {
 
 /// C cannot be parsed without knowing which names are types: `(T)-x` is a cast or a
 /// subtraction. Writing every type as `struct T` removes the ambiguity.
-fn mark_types(src: &str) -> String {
+fn mark_types(src: &str, extra: &std::collections::BTreeSet<String>) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len() + src.len() / 4);
     let mut i = 0;
@@ -98,7 +98,12 @@ fn mark_types(src: &str) -> String {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            if type_name(&src[start..i]) && !src[..start].ends_with(['.', '>']) {
+            let ident = &src[start..i];
+            let prev = src[..start].trim_end();
+            let already_tagged = prev.ends_with("struct") || prev.ends_with("union") || prev.ends_with("enum");
+            let next_non_ws = src[i..].bytes().find(|x| !x.is_ascii_whitespace());
+            let is_type = type_name(ident) || (extra.contains(ident) && next_non_ws != Some(b'('));
+            if is_type && !src[..start].ends_with(['.', '>']) && !already_tagged {
                 out.push_str("struct ");
             }
         } else if c.is_ascii_digit() {
@@ -142,7 +147,11 @@ struct Ctx<'a> {
 }
 
 pub fn lift(code: &str) -> Result<Lifted> {
-    let src = mark_types(&end_labels(code));
+    lift_with_types(code, &std::collections::BTreeSet::new())
+}
+
+pub fn lift_with_types(code: &str, extra: &std::collections::BTreeSet<String>) -> Result<Lifted> {
+    let src = mark_types(&end_labels(code), extra);
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_c::LANGUAGE.into())?;
     let tree = parser.parse(&src, None).ok_or_else(|| anyhow!("C parser gave up"))?;
@@ -184,7 +193,11 @@ pub fn lift(code: &str) -> Result<Lifted> {
 
 /// Variable declarations outside of a function.
 pub fn globals(code: &str) -> Vec<Variable> {
-    let src = mark_types(code);
+    globals_with_types(code, &std::collections::BTreeSet::new())
+}
+
+pub fn globals_with_types(code: &str, extra: &std::collections::BTreeSet<String>) -> Vec<Variable> {
+    let src = mark_types(code, extra);
     let mut parser = Parser::new();
     let ready = parser.set_language(&tree_sitter_c::LANGUAGE.into()).is_ok();
     let Some(tree) = parser.parse(&src, None).filter(|_| ready) else { return Vec::new() };

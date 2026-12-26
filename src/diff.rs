@@ -210,14 +210,91 @@ fn is_synthetic(name: &str) -> bool {
     name.starts_with("fn_") && name[3..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Replace synthetic hex addresses (`fn_401000`, `data_404020`, `0x401234`) so structural
+/// matching survives section/layout shifts across stripped builds.
+fn normalize_line(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'0' && i + 2 < b.len() && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - (i + 2) >= 4 {
+                out.push_str("0xADDR");
+                i = j;
+                continue;
+            }
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            if let Some(rest) = tok.strip_prefix("fn_") {
+                if !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    out.push_str("fn_ADDR");
+                    continue;
+                }
+            } else if let Some(rest) = tok.strip_prefix("data_") {
+                if !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    out.push_str("data_ADDR");
+                    continue;
+                }
+            }
+            out.push_str(tok);
+            continue;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
 /// Normalised fingerprint of a function body for matching moved functions across stripped builds.
 fn structural_key(f: &Function) -> String {
     let body = c::function_body(f);
-    let mut lines: Vec<&str> = body.lines().skip(1).collect();
+    let mut lines: Vec<String> = body.lines().skip(1).map(normalize_line).collect();
     if lines.is_empty() {
-        lines.push(&body);
+        lines.push(normalize_line(&body));
     }
     format!("{}|{}|{}|{}", f.returns, f.parameters.len(), f.uses.join(","), lines.join("\n"))
+}
+
+/// Feature bag for approximate similarity matching of shifted/modified stripped functions.
+fn similarity_tokens(f: &Function) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for u in &f.uses {
+        set.insert(format!("use:{u}"));
+    }
+    for s in &f.strings {
+        set.insert(format!("str:{s}"));
+    }
+    for c in &f.calls {
+        if !is_synthetic(c) {
+            set.insert(format!("call:{c}"));
+        }
+    }
+    let body = c::function_body(f);
+    for l in body.lines().skip(1) {
+        let t = normalize_line(l.trim());
+        if t.len() > 2 && t != "{" && t != "}" {
+            set.insert(format!("line:{t}"));
+        }
+    }
+    set
+}
+
+fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = (a.len() + b.len()) as f64 - inter;
+    if union == 0.0 { 0.0 } else { inter / union }
 }
 
 pub fn compare(a: &Model, b: &Model) -> Diff {
@@ -413,6 +490,45 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         }
     }
 
+    // Similarity match for remaining stripped functions (handles moved + slightly edited functions).
+    let rem_a: Vec<usize> = a.functions.iter().enumerate().filter(|(i, f)| !used_a[*i] && is_synthetic(&f.name)).map(|(i, _)| i).collect();
+    let rem_b: Vec<usize> = b.functions.iter().enumerate().filter(|(j, f)| !used_b[*j] && is_synthetic(&f.name)).map(|(j, _)| j).collect();
+    if !rem_a.is_empty() && !rem_b.is_empty() && rem_a.len().saturating_mul(rem_b.len()) <= 250_000 {
+        let toks_a: Vec<BTreeSet<String>> = rem_a.iter().map(|&i| similarity_tokens(&a.functions[i])).collect();
+        let toks_b: Vec<BTreeSet<String>> = rem_b.iter().map(|&j| similarity_tokens(&b.functions[j])).collect();
+        let mut best_for_a: Vec<Option<(usize, f64)>> = vec![None; rem_a.len()];
+        let mut best_for_b: Vec<Option<(usize, f64)>> = vec![None; rem_b.len()];
+        for (ia, &fi) in rem_a.iter().enumerate() {
+            if toks_a[ia].len() < 3 {
+                continue;
+            }
+            for (ib, &fj) in rem_b.iter().enumerate() {
+                if toks_b[ib].len() < 3 || a.functions[fi].parameters.len() != b.functions[fj].parameters.len() {
+                    continue;
+                }
+                let score = jaccard(&toks_a[ia], &toks_b[ib]);
+                if score >= 0.70 {
+                    if best_for_a[ia].is_none_or(|(_, s)| score > s) {
+                        best_for_a[ia] = Some((ib, score));
+                    }
+                    if best_for_b[ib].is_none_or(|(_, s)| score > s) {
+                        best_for_b[ib] = Some((ia, score));
+                    }
+                }
+            }
+        }
+        for (ia, best) in best_for_a.into_iter().enumerate() {
+            if let Some((ib, _)) = best {
+                if best_for_b[ib].is_some_and(|(back, _)| back == ia) {
+                    let (fi, fj) = (rem_a[ia], rem_b[ib]);
+                    used_a[fi] = true;
+                    used_b[fj] = true;
+                    pairs.push((fi, fj));
+                }
+            }
+        }
+    }
+
     // Fallback: match remaining stripped functions by exact address.
     let addr_b: BTreeMap<u64, usize> = b
         .functions
@@ -549,41 +665,67 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
     }
 }
 
-/// Compact context-filtered LCS line diff (bounded to stay fast on large functions).
+/// Compact context-filtered Myers O((N+M)D) line diff.
 fn line_diff(a: &[&str], b: &[&str], context: usize) -> Vec<String> {
-    if a.len().saturating_mul(b.len()) > 250_000 {
-        return vec![format!("@@ diff omitted ({} vs {} lines) @@", a.len(), b.len())];
-    }
     let (n, m) = (a.len(), b.len());
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
+    let max_d = (n + m).min(2000);
+    let offset = max_d as isize;
+    let width = 2 * max_d + 1;
+    let mut v = vec![0usize; width];
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut found_d = None;
+    'outer: for d in 0..=max_d {
+        trace.push(v.clone());
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let idx = (k + offset) as usize;
+            let mut x = if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) { v[idx + 1] } else { v[idx - 1] + 1 };
+            let mut y = (x as isize - k) as usize;
+            while x < n && y < m && a[x] == b[y] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x >= n && y >= m {
+                found_d = Some(d);
+                break 'outer;
+            }
+            k += 2;
         }
     }
+    let Some(final_d) = found_d else {
+        return vec![format!("@@ diff omitted ({} vs {} lines, edit distance > {max_d}) @@", a.len(), b.len())];
+    };
     let mut ops: Vec<(char, &str)> = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            ops.push((' ', a[i]));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            ops.push(('-', a[i]));
-            i += 1;
+    let (mut x, mut y) = (n as isize, m as isize);
+    for d in (1..=final_d).rev() {
+        let prev = &trace[d];
+        let d_i = d as isize;
+        let k = x - y;
+        let idx = (k + offset) as usize;
+        let prev_k = if k == -d_i || (k != d_i && prev[idx - 1] < prev[idx + 1]) { k + 1 } else { k - 1 };
+        let prev_x = prev[(prev_k + offset) as usize] as isize;
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            ops.push((' ', a[x as usize]));
+        }
+        if x == prev_x {
+            y -= 1;
+            ops.push(('+', b[y as usize]));
         } else {
-            ops.push(('+', b[j]));
-            j += 1;
+            x -= 1;
+            ops.push(('-', a[x as usize]));
         }
     }
-    while i < n {
-        ops.push(('-', a[i]));
-        i += 1;
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        ops.push((' ', a[x as usize]));
     }
-    while j < m {
-        ops.push(('+', b[j]));
-        j += 1;
-    }
+    ops.reverse();
     let mut keep = vec![false; ops.len()];
     for (idx, (tag, _)) in ops.iter().enumerate() {
         if *tag != ' ' {
@@ -815,5 +957,44 @@ mod tests {
         assert!(d.functions.changed[0].body_changed);
         assert!(d.functions.changed[0].pseudocode_diff.iter().any(|l| l.contains("-    return 1;")));
         assert!(d.functions.changed[0].pseudocode_diff.iter().any(|l| l.contains("+    return 2;")));
+    }
+
+    #[test]
+    fn normalized_structural_and_similarity_match_shifted_stripped_functions() {
+        // Stripped function moves AND its global/callee addresses shift between builds.
+        let mut a = empty_model();
+        let mut fa = make_fn(
+            "fn_401000",
+            0x401000,
+            "int32_t",
+            vec![
+                Stmt::Assign { target: Expr::Global("data_404010".into()), value: Expr::Var("x".into()) },
+                Stmt::Call(crate::ir::Call { target: crate::ir::Target::Function("fn_401200".into()), arguments: vec![Expr::Var("x".into())] }),
+                Stmt::Return(Some(Expr::Global("data_404010".into()))),
+            ],
+        );
+        fa.uses = vec!["puts".into()];
+        a.functions.push(fa);
+
+        let mut b = empty_model();
+        let mut fb = make_fn(
+            "fn_402000",
+            0x402000,
+            "int32_t",
+            vec![
+                Stmt::Assign { target: Expr::Global("data_405090".into()), value: Expr::Var("x".into()) },
+                Stmt::Call(crate::ir::Call { target: crate::ir::Target::Function("fn_402300".into()), arguments: vec![Expr::Var("x".into())] }),
+                Stmt::Return(Some(Expr::Global("data_405090".into()))),
+            ],
+        );
+        fb.uses = vec!["puts".into()];
+        b.functions.push(fb);
+
+        let d = compare(&a, &b);
+        assert!(d.functions.added.is_empty(), "should match moved stripped function despite shifted addresses");
+        assert!(d.functions.removed.is_empty());
+        assert_eq!(d.functions.changed.len(), 1);
+        assert_eq!(d.functions.changed[0].before_name.as_deref(), Some("fn_401000"));
+        assert_eq!(d.functions.changed[0].name, "fn_402000");
     }
 }

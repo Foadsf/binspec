@@ -204,6 +204,8 @@ struct Emitter<'a> {
     seen: BTreeMap<String, (usize, bool)>,
     /// Qualified names of the imported functions.
     imports: BTreeMap<String, String>,
+    fn_index: std::collections::HashMap<&'a str, usize>,
+    import_index: std::collections::HashMap<&'a str, usize>,
     sizes: BTreeMap<String, u64>,
     returns: BTreeMap<String, String>,
     /// Types the document refers to.
@@ -875,11 +877,15 @@ impl<'a> Emitter<'a> {
         for f in &m.functions {
             returns.insert(f.name.clone(), f.returns.clone());
         }
+        let fn_index = m.functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+        let import_index = m.imports.iter().enumerate().map(|(i, x)| (x.name.as_str(), i)).collect();
         let mut e = Emitter {
             m,
             names: names.map,
             seen,
             imports: BTreeMap::new(),
+            fn_index,
+            import_index,
             sizes: m.types.iter().map(|t| (t.name.clone(), t.size)).collect(),
             returns,
             types: BTreeSet::new(),
@@ -938,11 +944,11 @@ impl<'a> Emitter<'a> {
     /// Parameter names and types of a call target.
     fn formal(&self, t: &Target) -> Vec<(String, String)> {
         match t {
-            Target::Function(n) => match self.m.functions.iter().find(|f| f.name == *n) {
+            Target::Function(n) => match self.fn_index.get(n.as_str()).map(|&i| &self.m.functions[i]) {
                 Some(f) => parameter_names(f).into_iter().zip(&f.parameters).map(|(n, p)| (n, p.ty.clone())).collect(),
                 None => Vec::new(),
             },
-            Target::Import(n) => self.m.imports.iter().find(|i| i.name == *n).map(|i| self.import_action(i).parameters).unwrap_or_default(),
+            Target::Import(n) => self.import_index.get(n.as_str()).map(|&i| self.import_action(&self.m.imports[i]).parameters).unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -1064,14 +1070,14 @@ fn parameter_names(f: &Function) -> Vec<String> {
 fn call_sites(m: &Model) -> BTreeMap<String, (usize, bool)> {
     let out = std::cell::RefCell::new(BTreeMap::<String, (usize, bool)>::new());
     for f in &m.functions {
-        let on_expr = &mut |e: &mut Expr| {
+        let on_expr = &mut |e: &Expr| {
             if let Expr::Call(c) = e {
                 if let Target::Function(n) | Target::Import(n) = &c.target {
                     out.borrow_mut().entry(n.clone()).or_default().1 = true;
                 }
             }
         };
-        walk(&mut f.body.clone(), on_expr, &mut |c| {
+        walk_ref(&f.body, on_expr, &mut |c| {
             if let Target::Function(n) | Target::Import(n) = &c.target {
                 let mut out = out.borrow_mut();
                 let k = &mut out.entry(n.clone()).or_default().0;

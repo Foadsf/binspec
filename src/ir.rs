@@ -3,25 +3,115 @@
 //! Lists are sorted and nothing here depends on the host, the clock or the scheduling, so
 //! equal inputs give byte-for-byte equal documents.
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const SCHEMA: &str = "binspec/1";
 
+/// Alias so `#[derive(Deserialize)]` does not infer a `'de: 'static` bound on `deserialize_with`.
+type StaticStr = &'static str;
+
 fn hex<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
     s.collect_str(&format_args!("{v:#x}"))
+}
+
+fn de_hex<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let s = String::deserialize(d)?;
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).map_err(serde::de::Error::custom)
+    } else {
+        s.parse::<u64>().map_err(serde::de::Error::custom)
+    }
 }
 
 fn hex_list<S: Serializer>(v: &[u64], s: S) -> Result<S::Ok, S::Error> {
     s.collect_seq(v.iter().map(|a| format!("{a:#x}")))
 }
 
+fn de_hex_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    let list = Vec::<String>::deserialize(d)?;
+    list.into_iter()
+        .map(|s| {
+            if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u64::from_str_radix(h, 16).map_err(serde::de::Error::custom)
+            } else {
+                s.parse::<u64>().map_err(serde::de::Error::custom)
+            }
+        })
+        .collect()
+}
+
+fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(match s.as_str() {
+        "binspec/1" => "binspec/1",
+        "little" => "little",
+        "big" => "big",
+        "unspecified" => "unspecified",
+        "code" => "code",
+        "data" => "data",
+        "read_only_data" => "read_only_data",
+        "strings" => "strings",
+        "uninitialized_data" => "uninitialized_data",
+        "thread_local" => "thread_local",
+        "debug" => "debug",
+        "linker" => "linker",
+        "note" => "note",
+        "metadata" => "metadata",
+        "other" => "other",
+        "function" => "function",
+        "struct" => "struct",
+        "union" => "union",
+        "enum" => "enum",
+        "complete" => "complete",
+        "partial" => "partial",
+        "failed" => "failed",
+        "symbol" => "symbol",
+        "entry_point" => "entry_point",
+        "export" => "export",
+        "unwind_table" => "unwind_table",
+        "init_array" => "init_array",
+        "init_section" => "init_section",
+        "debug_info" => "debug_info",
+        "vector_table" => "vector_table",
+        "blob_start" => "blob_start",
+        "call_or_pointer" => "call_or_pointer",
+        "user_entry" => "user_entry",
+        "compiler_helper" => "compiler_helper",
+        "function_starts" => "function_starts",
+        "wasm" => "wasm",
+        "vtable" => "vtable",
+        "-" => "-",
+        "+" => "+",
+        "!" => "!",
+        "~" => "~",
+        "*" => "*",
+        "/" => "/",
+        "%" => "%",
+        "<<" => "<<",
+        ">>" => ">>",
+        "&" => "&",
+        "|" => "|",
+        "^" => "^",
+        "==" => "==",
+        "!=" => "!=",
+        "<" => "<",
+        "<=" => "<=",
+        ">" => ">",
+        ">=" => ">=",
+        "&&" => "&&",
+        "||" => "||",
+        _ => Box::leak(s.into_boxed_str()),
+    })
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Model {
-    pub schema: &'static str,
+    #[serde(deserialize_with = "de_static")]
+    pub schema: StaticStr,
     pub generator: String,
     pub sha256: String,
     pub size: u64,
@@ -31,83 +121,106 @@ pub struct Model {
     pub os: String,
     pub architecture: String,
     pub bits: u32,
-    pub endianness: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "de_static")]
+    pub endianness: StaticStr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processor_specification: Option<String>,
     pub stripped: bool,
-    #[serde(serialize_with = "hex_list")]
+    #[serde(serialize_with = "hex_list", deserialize_with = "de_hex_list")]
     pub entry_points: Vec<u64>,
     /// Limits of this analysis that a reader has to know about.
+    #[serde(default)]
     pub diagnostics: Vec<String>,
+    #[serde(default)]
     pub libraries: Vec<String>,
+    #[serde(default)]
     pub sections: Vec<Section>,
+    #[serde(default)]
     pub imports: Vec<Import>,
+    #[serde(default)]
     pub exports: Vec<Export>,
+    #[serde(default)]
     pub types: Vec<TypeDef>,
     /// Read-only tables the functions refer to.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constants: Vec<Constant>,
     /// Read-only text that no function names directly; tables may lead to it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strings: Vec<StringRef>,
     /// Global variables the functions refer to.
+    #[serde(default)]
     pub globals: Vec<GlobalVariable>,
+    #[serde(default)]
     pub functions: Vec<Function>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Recovered C++ virtual method tables (Itanium `_ZTV*` / MSVC `??_7*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vtables: Vec<Vtable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Member>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<BlobProfile>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Section {
     pub name: String,
-    #[serde(serialize_with = "hex")]
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
     pub size: u64,
-    pub kind: &'static str,
+    #[serde(deserialize_with = "de_static")]
+    pub kind: StaticStr,
     pub writable: bool,
     pub executable: bool,
     pub entropy: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Import {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
     pub name: String,
-    pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "de_static")]
+    pub kind: StaticStr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub demangled: Option<String>,
     /// Known C signature.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returns: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<String>,
     /// Number of arguments, counting those of the call sites.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arity: Option<usize>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Export {
     pub name: String,
-    #[serde(serialize_with = "hex")]
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
-    pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "de_static")]
+    pub kind: StaticStr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Member {
     pub name: String,
     pub size: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct Vtable {
+    pub class: String,
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
+    pub address: u64,
+    pub methods: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Constant {
-    #[serde(serialize_with = "hex")]
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
     /// Bytes up to the next table or the end of the section.
     pub size: u64,
@@ -115,31 +228,32 @@ pub struct Constant {
     pub bytes: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct GlobalVariable {
     pub name: String,
-    #[serde(serialize_with = "hex")]
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
     #[serde(rename = "type")]
     pub ty: String,
     /// Its first bytes in the file, in hexadecimal; absent when it starts as zero.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<String>,
 }
 
 /// A data type described by debug information.
-#[derive(Serialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TypeDef {
     pub name: String,
-    pub kind: &'static str,
+    #[serde(deserialize_with = "de_static")]
+    pub kind: StaticStr,
     pub size: u64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<Field>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<(String, i64)>,
 }
 
-#[derive(Serialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Field {
     pub name: String,
     #[serde(rename = "type")]
@@ -147,65 +261,71 @@ pub struct Field {
     pub offset: u64,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Variable {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Function {
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub demangled: Option<String>,
-    #[serde(serialize_with = "hex")]
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
     pub size: u64,
     pub instructions: u64,
     pub cyclomatic_complexity: u64,
     /// How the function was found.
-    pub found_by: &'static str,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(deserialize_with = "de_static")]
+    pub found_by: StaticStr,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub entry_point: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub exported: bool,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub never_returns: bool,
     /// complete, partial (see warnings) or failed
-    pub recovery: &'static str,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "de_static")]
+    pub recovery: StaticStr,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub returns: String,
+    #[serde(default)]
     pub parameters: Vec<Variable>,
     /// Signature according to debug information.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<Declared>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locals: Vec<Variable>,
     /// Global variables this function refers to, with the type it uses them as.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub globals: Vec<Variable>,
     /// Internal functions this one calls.
+    #[serde(default)]
     pub calls: Vec<String>,
     /// Imported functions this one calls.
+    #[serde(default)]
     pub uses: Vec<String>,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub calls_through_pointers: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strings: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body: Vec<Stmt>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Declared {
     pub name: String,
     pub returns: String,
+    #[serde(default)]
     pub parameters: Vec<Variable>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Stmt {
     Assign { target: Expr, value: Expr },
@@ -223,23 +343,26 @@ pub enum Stmt {
     Raw(String),
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Case {
     /// Empty for the default case.
+    #[serde(default)]
     pub values: Vec<Expr>,
+    #[serde(default)]
     pub body: Vec<Stmt>,
     /// Control continues in the next case.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub falls_through: bool,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Call {
     pub target: Target,
+    #[serde(default)]
     pub arguments: Vec<Expr>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Function(String),
@@ -249,7 +372,7 @@ pub enum Target {
     Pointer(Box<Expr>),
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Expr {
     Var(String),
@@ -260,8 +383,8 @@ pub enum Expr {
     Real(String),
     Text(String),
     Bool(bool),
-    Unary { op: &'static str, value: Box<Expr> },
-    Binary { op: &'static str, left: Box<Expr>, right: Box<Expr> },
+    Unary { #[serde(deserialize_with = "de_static")] op: StaticStr, value: Box<Expr> },
+    Binary { #[serde(deserialize_with = "de_static")] op: StaticStr, left: Box<Expr>, right: Box<Expr> },
     Call(Box<Call>),
     Deref(Box<Expr>),
     AddressOf(Box<Expr>),
@@ -276,33 +399,36 @@ pub enum Expr {
     Raw(String),
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct BlobProfile {
     pub entropy: f64,
+    #[serde(default)]
     pub regions: Vec<Region>,
+    #[serde(default)]
     pub signatures: Vec<Signature>,
+    #[serde(default)]
     pub strings: Vec<StringRef>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Region {
-    #[serde(serialize_with = "hex")]
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub offset: u64,
     pub size: u64,
     pub entropy: f64,
     pub class: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Signature {
-    #[serde(serialize_with = "hex")]
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub offset: u64,
     pub format: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct StringRef {
-    #[serde(serialize_with = "hex")]
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
     pub value: String,
 }
@@ -377,6 +503,74 @@ pub fn walk_expr(e: &mut Expr, on_expr: &mut dyn FnMut(&mut Expr), on_call: &mut
             walk_expr(value, on_expr, on_call);
         }
         Expr::Call(c) => walk_call(c, on_expr, on_call),
+        _ => {}
+    }
+}
+
+/// Read-only visitor for statements and expressions (avoids cloning ASTs).
+pub fn walk_ref(stmts: &[Stmt], on_expr: &mut dyn FnMut(&Expr), on_call: &mut dyn FnMut(&Call)) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { target, value } => {
+                walk_expr_ref(target, on_expr, on_call);
+                walk_expr_ref(value, on_expr, on_call);
+            }
+            Stmt::Call(c) => walk_call_ref(c, on_expr, on_call),
+            Stmt::If { condition, then, otherwise } => {
+                walk_expr_ref(condition, on_expr, on_call);
+                walk_ref(then, on_expr, on_call);
+                walk_ref(otherwise, on_expr, on_call);
+            }
+            Stmt::While { condition, body } | Stmt::DoWhile { body, condition } => {
+                walk_expr_ref(condition, on_expr, on_call);
+                walk_ref(body, on_expr, on_call);
+            }
+            Stmt::Switch { value, cases } => {
+                walk_expr_ref(value, on_expr, on_call);
+                for c in cases {
+                    walk_ref(&c.body, on_expr, on_call);
+                }
+            }
+            Stmt::Return(Some(e)) => walk_expr_ref(e, on_expr, on_call),
+            _ => {}
+        }
+    }
+}
+
+fn walk_call_ref(c: &Call, on_expr: &mut dyn FnMut(&Expr), on_call: &mut dyn FnMut(&Call)) {
+    on_call(c);
+    if let Target::Pointer(p) = &c.target {
+        walk_expr_ref(p, on_expr, on_call);
+    }
+    for a in &c.arguments {
+        walk_expr_ref(a, on_expr, on_call);
+    }
+}
+
+pub fn walk_expr_ref(e: &Expr, on_expr: &mut dyn FnMut(&Expr), on_call: &mut dyn FnMut(&Call)) {
+    on_expr(e);
+    match e {
+        Expr::Unary { value, .. } | Expr::Cast { value, .. } => walk_expr_ref(value, on_expr, on_call),
+        Expr::Deref(v) | Expr::AddressOf(v) => walk_expr_ref(v, on_expr, on_call),
+        Expr::Field { base, .. } | Expr::Part { base, .. } => walk_expr_ref(base, on_expr, on_call),
+        Expr::Binary { left, right, .. } => {
+            walk_expr_ref(left, on_expr, on_call);
+            walk_expr_ref(right, on_expr, on_call);
+        }
+        Expr::Index { base, index } => {
+            walk_expr_ref(base, on_expr, on_call);
+            walk_expr_ref(index, on_expr, on_call);
+        }
+        Expr::Choose { condition, then, otherwise } => {
+            walk_expr_ref(condition, on_expr, on_call);
+            walk_expr_ref(then, on_expr, on_call);
+            walk_expr_ref(otherwise, on_expr, on_call);
+        }
+        Expr::After { first, value } => {
+            walk_ref(first, on_expr, on_call);
+            walk_expr_ref(value, on_expr, on_call);
+        }
+        Expr::Call(c) => walk_call_ref(c, on_expr, on_call),
         _ => {}
     }
 }

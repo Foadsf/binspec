@@ -23,7 +23,7 @@ socket:i(iii) connect:i(ipu) bind:i(ipu) listen:i(ii) accept:i(ipp) send:l(ipzi)
 dlopen:p(si) dlsym:p(ps) dlclose:i(p) dlerror:s(v) pthread_create:i(pppp) pthread_join:i(lp) pthread_mutex_lock:i(p) pthread_mutex_unlock:i(p) pthread_mutex_init:i(pp)
 sin:d(d) cos:d(d) tan:d(d) asin:d(d) acos:d(d) atan:d(d) atan2:d(dd) sinh:d(d) cosh:d(d) tanh:d(d) exp:d(d) log:d(d) log2:d(d) log10:d(d) pow:d(dd) sqrt:d(d) cbrt:d(d) ceil:d(d) floor:d(d) round:d(d) trunc:d(d) fabs:d(d) fmod:d(dd) hypot:d(dd)
 __libc_start_main:i(pipppp) __cxa_atexit:i(ppp) __cxa_finalize:v(p) __assert_fail:v(ssus) __stack_chk_fail:v(v)
-wcslen:z(w) wcscmp:i(ww) wcscpy:w(ww) wcscat:w(ww) wcschr:w(wi) wprintf:i(w.) fwprintf:i(pw.)
+wcslen:z(w) wcscmp:i(ww) wcscpy:w(ww) wcscat:w(ww) wcschr:w(wi) wprintf:i(w.) fwprintf:i(pw.) swprintf:i(wzw.) wscanf:i(w.) fwscanf:i(pw.) swscanf:i(ww.)
 ";
 
 const WINDOWS: &str = "
@@ -101,13 +101,13 @@ pub fn signature(name: &str, bits: u32, windows: bool) -> Option<(String, Vec<St
 pub fn format_spec(name: &str) -> Option<(&'static str, usize, bool)> {
     let b = bare(name);
     let (fmt_index, is_scanf) = match b {
-        "printf" => (0, false),
-        "fprintf" | "dprintf" | "sprintf" | "__printf_chk" | "syslog" => (1, false),
-        "snprintf" | "__fprintf_chk" | "__syslog_chk" => (2, false),
+        "printf" | "wprintf" => (0, false),
+        "fprintf" | "fwprintf" | "dprintf" | "sprintf" | "__printf_chk" | "syslog" => (1, false),
+        "snprintf" | "swprintf" | "__fprintf_chk" | "__syslog_chk" => (2, false),
         "__sprintf_chk" => (3, false),
         "__snprintf_chk" => (4, false),
-        "scanf" => (0, true),
-        "fscanf" | "sscanf" => (1, true),
+        "scanf" | "wscanf" => (0, true),
+        "fscanf" | "fwscanf" | "sscanf" | "swscanf" => (1, true),
         _ => return None,
     };
     let sig = find(PROTOTYPES, b)?;
@@ -116,10 +116,11 @@ pub fn format_spec(name: &str) -> Option<(&'static str, usize, bool)> {
 
 /// A declaration in the decompiler's C dialect for the stand-in function at `addr`.
 pub fn prototype(name: &str, addr: u64, bits: u32, windows: bool) -> Option<String> {
-    let known = find(PROTOTYPES, name).or_else(|| {
-        // The Windows API uses stdcall on 32-bit x86, which plain declarations cannot express.
-        (windows && bits == 64).then(|| find(WINDOWS, name)).flatten()
-    })?;
+    let (known, is_stdcall) = match find(PROTOTYPES, name) {
+        Some(k) => (k, false),
+        None if windows => (find(WINDOWS, name)?, bits == 32),
+        None => return None,
+    };
     let mut c = known.chars();
     let ret = ctype(c.next()?, bits, windows);
     let args: Vec<String> = known[2..known.len() - 1]
@@ -131,7 +132,8 @@ pub fn prototype(name: &str, addr: u64, bits: u32, windows: bool) -> Option<Stri
             a => format!("{} a{i}", ctype(a, bits, windows)),
         })
         .collect();
-    Some(format!("extern {ret} fn_{addr:x}({});", args.join(",")))
+    let cc = if is_stdcall { "__stdcall " } else { "" };
+    Some(format!("extern {ret} {cc}fn_{addr:x}({});", args.join(",")))
 }
 
 #[cfg(test)]
@@ -152,7 +154,10 @@ mod tests {
         assert_eq!(prototype("printf", 0x10, 64, false).unwrap(), "extern int4 fn_10(char * a0,...);");
         assert_eq!(prototype("getpid", 0x10, 32, false).unwrap(), "extern int4 fn_10(void);");
         assert!(prototype("print", 0x10, 64, false).is_none());
-        assert!(prototype("ReadFile", 0x10, 32, true).is_none());
+        assert_eq!(prototype("ReadFile", 0x10, 32, true).as_deref(), Some("extern int4 __stdcall fn_10(void * a0,void * a1,uint4 a2,void * a3,void * a4);"));
+        assert_eq!(prototype("ReadFile", 0x10, 64, true).as_deref(), Some("extern int4 fn_10(void * a0,void * a1,uint4 a2,void * a3,void * a4);"));
+        assert_eq!(format_spec("wprintf"), Some(("i(w.)", 0, false)));
+        assert_eq!(format_spec("swprintf"), Some(("i(wzw.)", 2, false)));
         assert_eq!(bare("__isoc99_sscanf"), "sscanf");
         assert_eq!(format_spec("printf"), Some(("i(s.)", 0, false)));
         assert_eq!(format_spec("snprintf"), Some(("i(szs.)", 2, false)));

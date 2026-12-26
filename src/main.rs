@@ -1,19 +1,6 @@
-mod analyze;
-mod blob;
-mod clift;
-mod debug;
-mod diff;
-mod emit;
-mod engine;
-mod image;
-mod ir;
-mod libc;
-mod lower;
-mod specs;
-
 use anyhow::{Context, Result};
+use binspec::{analyze, cache, diff, emit, engine, ir, parse_number, sha256, specs};
 use clap::{Parser, ValueEnum};
-use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,8 +8,8 @@ use std::time::Duration;
 
 /// Turn any binary into a deterministic specification of its architecture and algorithms.
 ///
-/// Reads ELF, PE, COFF, Mach-O, WebAssembly (structure only), static libraries, raw machine code
-/// (with --arch) and arbitrary data. Nothing is executed and nothing else needs to be installed.
+/// Reads ELF, PE, COFF, Mach-O, WebAssembly, static libraries, raw machine code (with --arch)
+/// and arbitrary data. Nothing is executed and nothing else needs to be installed.
 #[derive(Parser)]
 #[command(name = "binspec", version, max_term_width = 100)]
 struct Cli {
@@ -94,6 +81,18 @@ struct Cli {
     #[arg(long, value_name = "FILE", requires = "diff")]
     diff_dsym: Option<PathBuf>,
 
+    /// Reuse cached analysis models on disk to speed up repeated exports and diffs
+    #[arg(long)]
+    cache: bool,
+
+    /// Custom directory for cached analysis models (implies --cache)
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+
+    /// Omit standard C/C++/OS runtime boilerplate functions from the output
+    #[arg(long)]
+    skip_runtime: bool,
+
     /// Treat the file as plain data
     #[arg(long)]
     data: bool,
@@ -133,6 +132,10 @@ enum Format {
     Plantuml,
     /// Mermaid: call graph, or control flow with a single --function
     Mermaid,
+    /// Graphviz DOT architecture and call graph
+    Dot,
+    /// SARIF v2.1.0 diagnostic or diff report
+    Sarif,
     /// The complete model, for other tools
     Json,
     /// C-like pseudocode
@@ -147,24 +150,13 @@ enum Detail {
     Algorithm,
 }
 
-pub fn parse_number(s: &str) -> Result<u64, String> {
-    let t = s.replace('_', "");
-    match t.strip_prefix("0x").or(t.strip_prefix("0X")) {
-        Some(h) => u64::from_str_radix(h, 16),
-        None => t.parse(),
-    }
-    .map_err(|e| format!("'{s}' is not a number: {e}"))
-}
-
-pub fn sha256(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn render(m: &ir::Model, f: Format) -> Result<String> {
     Ok(match f {
         Format::Sysml => emit::sysml::render(m),
         Format::Plantuml => emit::plantuml::render(m),
         Format::Mermaid => emit::mermaid::render(m),
+        Format::Dot => emit::dot::render(m),
+        Format::Sarif => emit::sarif::render_model(m),
         Format::Json => serde_json::to_string_pretty(m)? + "\n",
         Format::C => emit::c::render(m),
     })
@@ -207,16 +199,44 @@ fn run() -> Result<()> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     let jobs = cli.jobs.unwrap_or(cores).max(1);
     let timeout = Duration::from_secs(cli.timeout.max(1));
+    let cache_dir = cli.cache_dir.clone().or_else(|| cli.cache.then(cache::default_dir).flatten());
     let text = |p: &Path| p.to_str().map(String::from).context("the path is not valid Unicode");
     let build_model = |bin: &Path, pdb: Option<&Path>, dsym: Option<&Path>| -> Result<ir::Model> {
         let data = std::fs::read(bin).with_context(|| format!("cannot read '{}'", bin.display()))?;
         let full = std::path::absolute(bin)?;
+        let bin_sha = sha256(&data);
+        let cache_key = cache_dir.as_ref().map(|_| {
+            cache::CacheKey {
+                binary_sha256: &bin_sha,
+                pdb_sha256: pdb.and_then(cache::file_sha256),
+                dsym_sha256: dsym.and_then(cache::file_sha256),
+                arch: cli.arch.as_deref(),
+                base: cli.base,
+                entries: &cli.entries,
+                slice: cli.slice.as_deref(),
+                member: cli.member.as_deref(),
+                max_insns: cli.max_instructions,
+                max_functions: cli.max_functions,
+                only: &cli.functions,
+                interface_only: cli.detail == Detail::Interface,
+                data_only: cli.data,
+                skip_runtime: cli.skip_runtime,
+            }
+            .digest()
+        });
+        if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
+            if let Some(hit) = cache::get(dir, key) {
+                return Ok(hit);
+            }
+        }
         let options = analyze::Options {
             job: engine::Job {
                 path: text(&full)?,
                 pdb: pdb.map(|p| text(&std::path::absolute(p)?)).transpose()?,
                 dsym: dsym.map(|p| text(&std::path::absolute(p)?)).transpose()?,
-                sha256: sha256(&data),
+                snapshot: None,
+                in_process: false,
+                sha256: bin_sha,
                 arch: cli.arch.clone(),
                 base: cli.base,
                 entries: cli.entries.clone(),
@@ -230,9 +250,14 @@ fn run() -> Result<()> {
             only: cli.functions.clone(),
             interface_only: cli.detail == Detail::Interface,
             data_only: cli.data,
+            skip_runtime: cli.skip_runtime,
             quiet: cli.quiet,
         };
-        analyze::analyze(&data, &options)
+        let model = analyze::analyze(&data, &options)?;
+        if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
+            let _ = cache::put(dir, key, &model);
+        }
+        Ok(model)
     };
     let model = build_model(&path, cli.pdb.as_deref(), cli.dsym.as_deref())?;
     if let Some(other) = cli.diff.as_deref() {
@@ -242,12 +267,13 @@ fn run() -> Result<()> {
             std::fs::create_dir_all(&dir).with_context(|| format!("cannot create '{}'", dir.display()))?;
             write_file(&dir.join("diff.md"), &diff::render_markdown(&report))?;
             write_file(&dir.join("diff.json"), &(serde_json::to_string_pretty(&report)? + "\n"))?;
+            write_file(&dir.join("diff.sarif"), &emit::sarif::render_diff(&report))?;
             return Ok(());
         }
-        let out = if cli.format == Format::Json {
-            serde_json::to_string_pretty(&report)? + "\n"
-        } else {
-            diff::render_markdown(&report)
+        let out = match cli.format {
+            Format::Json => serde_json::to_string_pretty(&report)? + "\n",
+            Format::Sarif => emit::sarif::render_diff(&report),
+            _ => diff::render_markdown(&report),
         };
         return match cli.output {
             Some(p) => write_file(&p, &out),
@@ -257,9 +283,15 @@ fn run() -> Result<()> {
     if let Some(dir) = cli.output_dir {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot create '{}'", dir.display()))?;
         let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
-        for (f, ext) in
-            [(Format::Sysml, "sysml"), (Format::Plantuml, "puml"), (Format::Mermaid, "mmd"), (Format::Json, "json"), (Format::C, "c")]
-        {
+        for (f, ext) in [
+            (Format::Sysml, "sysml"),
+            (Format::Plantuml, "puml"),
+            (Format::Mermaid, "mmd"),
+            (Format::Dot, "dot"),
+            (Format::Sarif, "sarif"),
+            (Format::Json, "json"),
+            (Format::C, "c"),
+        ] {
             write_file(&dir.join(format!("{stem}.{ext}")), &render(&model, f)?)?;
         }
         return Ok(());
@@ -275,7 +307,7 @@ fn main() -> ExitCode {
     let worker = std::env::args_os().nth(1).is_some_and(|a| a == "--internal-worker");
     // Reading back deeply nested programs needs more than the default stack of some systems.
     let main = if worker { engine::worker_main } else { run };
-    let r = std::thread::Builder::new().stack_size(256 << 20).spawn(main).expect("thread").join();
+    let r = std::thread::Builder::new().stack_size(64 << 20).spawn(main).expect("thread").join();
     match r {
         Ok(Ok(())) => ExitCode::SUCCESS,
         Ok(Err(e)) => {

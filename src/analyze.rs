@@ -22,6 +22,8 @@ pub struct Options {
     /// Skip the function bodies.
     pub interface_only: bool,
     pub data_only: bool,
+    /// Omit standard C/C++/OS runtime boilerplate functions from the output.
+    pub skip_runtime: bool,
     pub quiet: bool,
 }
 
@@ -51,6 +53,7 @@ pub fn empty_model() -> Model {
         constants: Vec::new(),
         strings: Vec::new(),
         functions: Vec::new(),
+        vtables: Vec::new(),
         members: Vec::new(),
         data: None,
     }
@@ -125,7 +128,17 @@ fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Mode
         m.diagnostics.push("packed with UPX; unpack it (upx -d) before relying on this specification".into());
     }
 
+    // Seed C++ virtual method table slots so methods invoked only through vtables are discovered.
+    let vtable_slots = scan_vtables(&mut p);
+
     let mut d = Discovery { done: BTreeMap::new(), thunks: BTreeMap::new(), noreturn: BTreeSet::new(), known: BTreeSet::new() };
+    if p.format == "WebAssembly" {
+        crate::wasm::lift_module(data, &p, o, m)?;
+        if o.skip_runtime {
+            filter_runtime_functions(m);
+        }
+        return Ok(());
+    }
     if let Some(l) = &p.language {
         m.processor_specification = Some(format!("{l}:{}", p.compiler));
         if !p.seeds.is_empty() {
@@ -135,7 +148,10 @@ fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Mode
         m.diagnostics.push(format!("no processor specification for {}: functions are not analysed", p.arch));
     }
     let _ = specs;
-    assemble(&p, &info, o, d, m);
+    assemble(&p, &info, o, d, m, &vtable_slots);
+    if o.skip_runtime {
+        filter_runtime_functions(m);
+    }
     Ok(())
 }
 
@@ -158,7 +174,7 @@ fn stub_candidates(p: &Program) -> Vec<u64> {
 
 fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &mut Model) -> Result<()> {
     let externals: BTreeMap<u64, usize> = p.imports.iter().enumerate().map(|(i, x)| (x.addr, i)).collect();
-    let mut pool = match Pool::new(o.job.clone(), o.jobs, o.timeout) {
+    let mut pool = match Pool::new(o.job.clone(), p, info, o.jobs, o.timeout) {
         Ok(p) => p,
         Err(e) => bail!("{e:#}"),
     };
@@ -210,11 +226,133 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     d.known.extend(p.seeds.keys());
     d.known.extend(&pending);
     pool.tell(d.known.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
+    let extra_types: BTreeSet<String> =
+        info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     let mut limited = false;
     let mut weak_done = false;
     let mut callees_done = false;
-    // The number of rounds is bounded by the call depth of undiscovered code; the cap only
-    // guards against pathological input.
+    let entry_set: BTreeSet<u64> = p.entries.iter().copied().collect();
+    if wanted.is_none() && o.max_functions == usize::MAX {
+        // Streaming work-stealing discovery: newly discovered callees start immediately without
+        // waiting for the slowest function in a batch. Fixed-point tracking of noreturn callees
+        // and jump targets keeps the final IR independent of worker completion order.
+        let mut completed_count = 0usize;
+        let mut applied_nr: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let mut applied_jumps: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let run_stream = |pool: &mut Pool,
+                          d: &mut Discovery,
+                          initial: Vec<u64>,
+                          check_entries: bool,
+                          completed_count: &mut usize,
+                          applied_nr: &mut BTreeMap<u64, BTreeSet<u64>>,
+                          applied_jumps: &mut BTreeMap<u64, BTreeSet<u64>>| {
+            let mut queued: BTreeSet<u64> = initial.iter().copied().collect();
+            pool.run_streaming(initial, |out| {
+                queued.remove(&out.addr);
+                *completed_count += 1;
+                report(*completed_count, *completed_count + queued.len());
+                let mut fresh: BTreeMap<u64, Option<bool>> = BTreeMap::new();
+                let mut now_noreturn = BTreeSet::new();
+                if out.thunk && out.calls.len() == 1 && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none())) {
+                    d.thunks.insert(out.addr, out.calls[0].0);
+                }
+                for &(t, thumb) in &out.calls {
+                    let t = p.aliases.get(&t).copied().unwrap_or(t);
+                    if !d.known.contains(&t) && p.is_code(t) {
+                        fresh.entry(t).or_insert(thumb);
+                    }
+                }
+                if out.noreturn && out.error.is_none() && d.noreturn.insert(out.addr) {
+                    now_noreturn.insert(out.addr);
+                    now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
+                }
+                let addr = out.addr;
+                let lifted = clift::lift_with_types(&out.code, &extra_types).ok();
+                d.done.insert(addr, Found { out, lifted });
+                if check_entries && entry_set.contains(&addr) {
+                    for a in code_pointers(d.done.get(&addr), p) {
+                        if !d.known.contains(&a) {
+                            fresh.entry(a).or_insert(None);
+                        }
+                    }
+                }
+                let mut new_known: Vec<Known> = fresh
+                    .iter()
+                    .map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(p.thumb.get(&a).copied()), like: None, declare: None })
+                    .collect();
+                new_known.extend(now_noreturn.iter().map(|&a| Known { addr: a, noreturn: true, thumb: None, like: None, declare: None }));
+                d.known.extend(fresh.keys());
+                let mut more = Vec::new();
+                for &a in fresh.keys() {
+                    if queued.insert(a) {
+                        more.push(a);
+                    }
+                }
+                // Check whether `addr` itself missed a noreturn callee or jump target discovered while it was in flight.
+                if let Some(f) = d.done.get(&addr) {
+                    let cur_nr: BTreeSet<u64> = f.out.calls.iter().map(|c| c.0).filter(|c| d.noreturn.contains(c)).collect();
+                    let cur_jp: BTreeSet<u64> = f.out.jumps.iter().copied().filter(|j| d.known.contains(j) && *j != addr).collect();
+                    let nr_changed = applied_nr.get(&addr).is_none_or(|prev| prev != &cur_nr) && !cur_nr.is_empty();
+                    let jp_changed = applied_jumps.get(&addr).is_none_or(|prev| prev != &cur_jp) && !cur_jp.is_empty();
+                    if nr_changed || jp_changed {
+                        applied_nr.insert(addr, cur_nr);
+                        applied_jumps.insert(addr, cur_jp);
+                        if queued.insert(addr) {
+                            more.push(addr);
+                        }
+                    }
+                }
+                if !now_noreturn.is_empty() || !fresh.is_empty() {
+                    for f in d.done.values() {
+                        let a = f.out.addr;
+                        let again = f.out.calls.iter().any(|c| now_noreturn.contains(&c.0)) || f.out.jumps.iter().any(|j| fresh.contains_key(j));
+                        if again {
+                            let cur_nr: BTreeSet<u64> = f.out.calls.iter().map(|c| c.0).filter(|c| d.noreturn.contains(c)).collect();
+                            let cur_jp: BTreeSet<u64> = f.out.jumps.iter().copied().filter(|j| d.known.contains(j) && *j != a).collect();
+                            applied_nr.insert(a, cur_nr);
+                            applied_jumps.insert(a, cur_jp);
+                            if queued.insert(a) {
+                                more.push(a);
+                            }
+                        }
+                    }
+                }
+                (more, new_known)
+            });
+        };
+
+        let initial: Vec<u64> = std::mem::take(&mut pending).into_iter().collect();
+        run_stream(&mut pool, d, initial, true, &mut completed_count, &mut applied_nr, &mut applied_jumps);
+        // One pass for weak code pointers (callbacks, vtables) after direct reachability finishes.
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        for f in d.done.values() {
+            let size = p.seeds.get(&f.out.addr).and_then(|s| s.size).unwrap_or(0);
+            let end = f.out.end.max(f.out.addr.saturating_add(size)).max(covered.last().map_or(0, |c| c.1));
+            covered.push((f.out.addr, end));
+        }
+        let inside = |a: u64| {
+            let i = covered.partition_point(|c| c.0 <= a);
+            i > 0 && a < covered[i - 1].1
+        };
+        let mut weak: BTreeSet<u64> = p.pointers.iter().copied().filter(|a| p.is_code(*a)).collect();
+        for f in d.done.values() {
+            weak.extend(code_pointers(Some(f), p));
+        }
+        let weak_fresh: Vec<u64> = weak.into_iter().filter(|a| !d.known.contains(a) && !inside(*a)).collect();
+        if !weak_fresh.is_empty() {
+            pool.tell(weak_fresh.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
+            d.known.extend(&weak_fresh);
+            let weak_set: BTreeSet<u64> = weak_fresh.iter().copied().collect();
+            let mut init_more = weak_fresh;
+            for f in d.done.values() {
+                if f.out.jumps.iter().any(|j| weak_set.contains(j)) {
+                    init_more.push(f.out.addr);
+                }
+            }
+            run_stream(&mut pool, d, init_more, false, &mut completed_count, &mut applied_nr, &mut applied_jumps);
+        }
+    } else {
+    // Bounded wave discovery when `--function` or `--max-functions` constrains the subset.
     for _ in 0..64 {
         if d.done.len() + pending.len() > o.max_functions {
             let keep = o.max_functions.saturating_sub(d.done.len());
@@ -242,7 +380,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                 now_noreturn.insert(out.addr);
                 now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
             }
-            let lifted = clift::lift(&out.code).ok();
+            let lifted = clift::lift_with_types(&out.code, &extra_types).ok();
             d.done.insert(out.addr, Found { out, lifted });
         }
         // `main` is only passed as a pointer to the C runtime's start routine.
@@ -304,6 +442,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             weak_done = false;
         }
     }
+    }
     repair_signatures(&mut pool, info, p, d);
     if show {
         eprint!("\r                              \r");
@@ -352,6 +491,8 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
 /// the callee reads, and a function that ends in a jump to another returns what that one returns.
 fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Discovery) {
     let externals: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
+    let extra_types: BTreeSet<String> =
+        info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     // Calls that were read again already; whatever they lack now cannot be found.
     let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
     // From the bottom of the call graph upwards, one level per round.
@@ -365,8 +506,8 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 let at = function_address(n)?;
                 Some((at, d.thunks.get(&at).copied().unwrap_or(at)))
             };
-            walk(
-                &mut l.body.clone(),
+            walk_ref(
+                &l.body,
                 &mut |e| {
                     if let Expr::Call(c) = e {
                         used.extend(resolve(c).map(|r| r.1));
@@ -449,7 +590,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         for out in pool.run(&again, false, &|_| ()) {
             // More warnings mean that the declarations confused the decompiler.
             if out.error.is_none() && d.done.get(&out.addr).is_none_or(|f| out.warnings.len() <= f.out.warnings.len()) {
-                let lifted = clift::lift(&out.code).ok();
+                let lifted = clift::lift_with_types(&out.code, &extra_types).ok();
                 d.done.insert(out.addr, Found { out, lifted });
             }
         }
@@ -506,9 +647,8 @@ fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<u64> {
                 v.push(a & mask);
             }
         };
-        let mut body = l.body.clone();
-        walk(
-            &mut body,
+        walk_ref(
+            &l.body,
             &mut |e| match e {
                 Expr::Int(n) => check(n.parse().unwrap_or(0)),
                 Expr::Var(n) => check(ram_address(n).or(function_address(n)).unwrap_or(0)),
@@ -570,10 +710,20 @@ impl Resolver<'_> {
         }
         // Must begin at the start of a string, not in the middle of one.
         let before = a.checked_sub(1).and_then(|b| self.p.bytes(b, 1)).map_or(0, |b| b[0]);
-        if (0x20..0x7f).contains(&before) {
-            return None;
+        if !(0x20..0x7f).contains(&before) {
+            if let Some(s) = self.p.string_at(a, min) {
+                return Some(s);
+            }
         }
-        self.p.string_at(a, min)
+        if (self.p.format == "PE" || self.p.format == "COFF") && a & 1 == 0 {
+            let prev_u16 = a.checked_sub(2).and_then(|b| self.p.read(b, 2)).unwrap_or(0);
+            if !(0x20..0x7f).contains(&prev_u16) {
+                if let Some(s) = self.p.wide_string_at(a, min.max(3)) {
+                    return Some(s);
+                }
+            }
+        }
+        None
     }
 
     fn global(&self, a: u64) -> Expr {
@@ -647,6 +797,10 @@ impl Resolver<'_> {
     }
 }
 
+pub fn demangle_name(name: &str) -> Option<String> {
+    demangle(name)
+}
+
 fn demangle(name: &str) -> Option<String> {
     let bare = name.split('@').next().unwrap_or(name);
     let clean = |s: String| (s != name).then_some(s);
@@ -670,18 +824,55 @@ fn hex(b: &[u8]) -> String {
 /// Text in read-only data, apart from what the functions already quote.
 fn strings(p: &Program, quoted: &BTreeSet<&str>) -> Vec<StringRef> {
     let mut out = Vec::new();
+    let mut seen_addrs = BTreeSet::new();
+    let is_pe = p.format == "PE" || p.format == "COFF";
     for s in p.sections.iter().filter(|s| s.size > 0 && p.is_table(s.addr)) {
         let Some(b) = p.bytes(s.addr, s.size as usize) else { continue };
         let mut start = 0;
         for end in (0..b.len()).filter(|&i| b[i] == 0) {
             // The text starts after the last byte that cannot be part of it.
             let from = (start..end).rev().find(|&i| b[i] < 0x20 && !b"\t\n\r".contains(&b[i])).map_or(start, |i| i + 1);
-            if let Some(value) = p.string_at(s.addr + from as u64, 4).filter(|t| !quoted.contains(t.as_str())) {
-                out.push(StringRef { address: s.addr + from as u64, value });
+            let addr = s.addr + from as u64;
+            if let Some(value) = p.string_at(addr, 4).filter(|t| !quoted.contains(t.as_str())) {
+                if seen_addrs.insert(addr) {
+                    out.push(StringRef { address: addr, value });
+                }
             }
             start = end + 1;
         }
+        if is_pe {
+            // Also scan 2-byte aligned UTF-16LE strings in read-only PE data.
+            let align_off = (s.addr & 1) as usize;
+            let mut i = align_off;
+            while i + 1 < b.len() {
+                let mut j = i;
+                while j + 1 < b.len() {
+                    let u = if p.big { u16::from_be_bytes([b[j], b[j + 1]]) } else { u16::from_le_bytes([b[j], b[j + 1]]) };
+                    if u == 0 {
+                        break;
+                    }
+                    if u > 0x7e || (u < 0x20 && !matches!(u as u8, b'\t' | b'\n' | b'\r')) {
+                        j = i;
+                        break;
+                    }
+                    j += 2;
+                }
+                let chars = (j - i) / 2;
+                if chars >= 4 && j + 1 < b.len() && b[j] == 0 && b[j + 1] == 0 {
+                    let addr = s.addr + i as u64;
+                    if let Some(value) = p.wide_string_at(addr, 4).filter(|t| !quoted.contains(t.as_str())) {
+                        if seen_addrs.insert(addr) {
+                            out.push(StringRef { address: addr, value });
+                        }
+                    }
+                    i = j + 2;
+                } else {
+                    i += 2;
+                }
+            }
+        }
     }
+    out.sort_by(|a, b| (a.address, &a.value).cmp(&(b.address, &b.value)));
     out
 }
 
@@ -707,8 +898,8 @@ const START: &[(&str, usize)] = &[("__libc_start_main", 0), ("__uClibc_main", 0)
 fn is_simple_indirect_tail_call(body: &[Stmt]) -> bool {
     let expr_computed = |e: &Expr| -> bool {
         let mut bad = false;
-        walk_expr(
-            &mut e.clone(),
+        walk_expr_ref(
+            e,
             &mut |x| match x {
                 Expr::Binary { op: "*" | "<<", .. } | Expr::Raw(_) => bad = true,
                 Expr::Index { index, .. } if !matches!(**index, Expr::Int(_)) => bad = true,
@@ -749,7 +940,7 @@ fn is_simple_indirect_tail_call(body: &[Stmt]) -> bool {
         let before = computed_vars.len();
         for (v, val) in &assigns {
             let mut uses_computed = false;
-            walk_expr(&mut val.clone(), &mut |x| {
+            walk_expr_ref(val, &mut |x| {
                 if let Expr::Var(n) = x {
                     if computed_vars.contains(n) {
                         uses_computed = true;
@@ -766,13 +957,13 @@ fn is_simple_indirect_tail_call(body: &[Stmt]) -> bool {
     }
     let mut saw_pointer = false;
     let mut computed = false;
-    walk(&mut body.to_vec(), &mut |_| {}, &mut |c| {
-        if let Target::Pointer(t) = &mut c.target {
+    walk_ref(body, &mut |_| {}, &mut |c| {
+        if let Target::Pointer(t) = &c.target {
             saw_pointer = true;
             if expr_computed(t) {
                 computed = true;
             }
-            walk_expr(
+            walk_expr_ref(
                 t,
                 &mut |x| {
                     if let Expr::Var(n) = x {
@@ -805,14 +996,122 @@ const NOISE: &[&str] = &["Globals starting with '_'", "Subroutine does not retur
 
 const PARTIAL: &[&str] = &["Bad instruction", "jumptable", "Unimplemented", "Truncating", "too many", "Unable to", "Heritage"];
 
-fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model) {
+fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>)> {
+    let ptr = (p.bits / 8).max(4) as usize;
+    let mut found = Vec::new();
+    let candidates: Vec<(u64, String, u64)> = p
+        .objects
+        .iter()
+        .filter_map(|(&addr, (name, size))| {
+            let is_itanium = name.starts_with("_ZTV") || name.starts_with("__ZTV");
+            let is_msvc = name.starts_with("??_7");
+            (is_itanium || is_msvc).then(|| (addr, name.clone(), *size))
+        })
+        .collect();
+    for (addr, raw, size) in candidates {
+        let is_itanium = raw.starts_with("_ZTV") || raw.starts_with("__ZTV");
+        let class = demangle(&raw)
+            .map(|d| {
+                let s = d
+                    .strip_prefix("vtable for ")
+                    .or_else(|| d.strip_suffix("::`vftable'"))
+                    .or_else(|| d.strip_suffix("::'vftable'"))
+                    .unwrap_or(&d);
+                s.strip_prefix("const ").unwrap_or(s).to_string()
+            })
+            .unwrap_or(raw);
+        let start = if is_itanium { addr.saturating_add((2 * ptr) as u64) } else { addr };
+        let limit = if size > 0 { addr.saturating_add(size) } else { start.saturating_add((64 * ptr) as u64) };
+        let mut methods = Vec::new();
+        let mut cur = start;
+        while cur.saturating_add(ptr as u64) <= limit && methods.len() < 128 {
+            let Some(target) = p.read(cur, ptr) else { break };
+            let code_target = if p.arch == "arm" { target & !1 } else { target };
+            if target == 0 || !p.is_code(code_target) {
+                break;
+            }
+            p.seed(target, None, None, "vtable");
+            methods.push(code_target);
+            cur = cur.saturating_add(ptr as u64);
+        }
+        if !methods.is_empty() {
+            found.push((class, addr, methods));
+        }
+    }
+    found
+}
+
+fn is_runtime_boilerplate(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "_start",
+        "start",
+        "_init",
+        "_fini",
+        "deregister_tm_clones",
+        "register_tm_clones",
+        "__do_global_dtors_aux",
+        "__do_global_ctors_aux",
+        "frame_dummy",
+        "__libc_csu_init",
+        "__libc_csu_fini",
+        "call_weak_fn",
+        "mainCRTStartup",
+        "wmainCRTStartup",
+        "WinMainCRTStartup",
+        "wWinMainCRTStartup",
+        "_DllMainCRTStartup",
+        "__tmainCRTStartup",
+        "__security_check_cookie",
+        "__security_init_cookie",
+        "__report_gsfailure",
+        "__chkstk",
+        "___chkstk_ms",
+        "_pei386_runtime_relocator",
+        "__gcc_register_frame",
+        "__gcc_deregister_frame",
+        "_gnu_exception_handler",
+        "atexit",
+        "__cxa_atexit",
+        "__wasm_call_ctors",
+        "__wasm_call_dtors",
+    ];
+    if EXACT.contains(&name) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "__scrt_",
+        "_RTC_",
+        "__GSHandlerCheck",
+        "__mingw_",
+        "__dyn_tls_",
+        "__x86.get_pc_thunk.",
+        "__crt_",
+        "__vcrt_",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn filter_runtime_functions(m: &mut Model) {
+    let before = m.functions.len();
+    m.functions.retain(|f| {
+        let stripped_crt_entry = f.entry_point
+            && f.name != "main"
+            && f.uses.iter().any(|u| matches!(u.as_str(), "__libc_start_main" | "__uClibc_main" | "__libc_start1"));
+        !is_runtime_boilerplate(&f.name) && !stripped_crt_entry
+    });
+    let removed = before.saturating_sub(m.functions.len());
+    if removed > 0 {
+        m.diagnostics.push(format!("omitted {removed} runtime/CRT boilerplate functions (--skip-runtime)"));
+    }
+}
+
+fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model, vtable_slots: &[(String, u64, Vec<u64>)]) {
     // `main` as handed to the C runtime.
     let mut main = None;
     let ext: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
     for e in &p.entries {
         let Some(l) = d.done.get(e).and_then(|f| f.lifted.as_ref()) else { continue };
-        let mut body = l.body.clone();
-        walk(&mut body, &mut |_| {}, &mut |c| {
+        walk_ref(&l.body, &mut |_| {}, &mut |c| {
             let Target::Function(n) = &c.target else { return };
             let a = function_address(n).map(|a| d.thunks.get(&a).copied().unwrap_or(a));
             let start = a.and_then(|a| ext.get(&a)).copied().unwrap_or("");
@@ -868,6 +1167,8 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     let mut arity: BTreeMap<String, usize> = BTreeMap::new();
     let mut globals: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut tables: BTreeSet<u64> = BTreeSet::new();
+    let extra_types: BTreeSet<String> =
+        info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     let mut addresses: BTreeMap<String, u64> = BTreeMap::new();
     for a in addrs {
         let f = d.done.remove(&a).unwrap();
@@ -933,7 +1234,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             },
         );
         let mut types: BTreeMap<String, String> = BTreeMap::new();
-        for v in clift::globals(&out.globals) {
+        for v in clift::globals_with_types(&out.globals, &extra_types) {
             let address = ram_address(&v.name);
             let mut e = Expr::Var(v.name);
             r.fix(&mut e, &vars, &mut addresses);
@@ -1013,10 +1314,18 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     m.globals = globals
         .into_iter()
         .map(|(name, seen)| {
-            let ty = seen.into_iter().max_by_key(|(t, n)| (t != "unknown", *n)).map(|s| s.0).unwrap_or_default();
+            let mut ty = seen.into_iter().max_by_key(|(t, n)| (t != "unknown", *n)).map(|s| s.0).unwrap_or_default();
             let known_addr = addresses.get(&name).copied();
             let address = known_addr.unwrap_or(0);
-            let size = crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &BTreeMap::new() }.size(&ty);
+            let dbg_global = known_addr.and_then(|a| info.globals.get(&a));
+            if let Some(dg) = dbg_global {
+                if !dg.ty.is_empty() && dg.ty != "?" && (ty == "unknown" || ty.starts_with("undefined") || ty.starts_with("xunknown")) {
+                    ty = dg.ty.clone();
+                }
+            }
+            let size = dbg_global
+                .and_then(|dg| (dg.size > 0).then_some(dg.size))
+                .or_else(|| crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &BTreeMap::new() }.size(&ty));
             let bytes = known_addr.and_then(|a| p.bytes(a, size.unwrap_or(1).clamp(1, 256) as usize)).filter(|b| b.iter().any(|x| *x != 0));
             GlobalVariable { name, address, ty, initial: bytes.map(hex) }
         })
@@ -1053,6 +1362,17 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                 kind: if e.is_code { "function" } else { "data" },
                 function: functions.get(&a).filter(|_| e.is_code && described.contains(&a)).cloned(),
             }
+        })
+        .collect();
+    m.vtables = vtable_slots
+        .iter()
+        .map(|(class, addr, slots)| Vtable {
+            class: class.clone(),
+            address: *addr,
+            methods: slots
+                .iter()
+                .map(|a| functions.get(a).cloned().unwrap_or_else(|| format!("fn_{a:x}")))
+                .collect(),
         })
         .collect();
 }

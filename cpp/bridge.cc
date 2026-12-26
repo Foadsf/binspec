@@ -371,6 +371,97 @@ bool isReadonlyAddr(const MemoryImage *img, uintb off)
   return false;
 }
 
+bool readReadonlyWideString(const MemoryImage *img, uintb addr, size_t wcharSize, bool bigEndian, string &out)
+{
+  out.clear();
+  if ((wcharSize != 2 && wcharSize != 4) || !isReadonlyAddr(img, addr)) return false;
+  for (size_t i = 0; i < 1024; ++i) {
+    uint32_t ch = 0;
+    for (size_t b = 0; b < wcharSize; ++b) {
+      const Segment *seg = img->find(addr + i * wcharSize + b);
+      if (seg == nullptr) return false;
+      uintb rel = addr + i * wcharSize + b - seg->addr;
+      uint1 byte = rel < seg->bytes.size() ? seg->bytes[rel] : 0;
+      if (bigEndian) ch = (ch << 8) | byte;
+      else ch |= (uint32_t)byte << (8 * b);
+    }
+    if (ch == 0) return !out.empty();
+    if (ch > 0x7e || (ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r')) return false;
+    out.push_back((char)ch);
+  }
+  return false;
+}
+
+string trimType(const string &s)
+{
+  size_t a = 0, b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+  return s.substr(a, b - a);
+}
+
+Datatype *resolveType(MemoryArchitecture *arch, const string &raw, int depth = 0)
+{
+  if (depth > 10) return nullptr;
+  string s = trimType(raw);
+  while (true) {
+    if (s.compare(0, 6, "const ") == 0) s = trimType(s.substr(6));
+    else if (s.compare(0, 9, "volatile ") == 0) s = trimType(s.substr(9));
+    else if (s.compare(0, 9, "restrict ") == 0) s = trimType(s.substr(9));
+    else break;
+  }
+  if (s.empty()) return nullptr;
+  TypeFactory *tf = arch->types;
+  int4 ptrSize = arch->getDefaultCodeSpace()->getAddrSize();
+  uint4 wordSize = arch->getDefaultDataSpace()->getWordSize();
+  // Trailing array dimension: `T[N]`
+  if (s.back() == ']') {
+    size_t lb = s.rfind('[');
+    if (lb == string::npos || lb == 0) return nullptr;
+    string numStr = trimType(s.substr(lb + 1, s.size() - lb - 2));
+    if (numStr.empty()) return nullptr;
+    unsigned long long count = 0;
+    for (char c : numStr) {
+      if (c < '0' || c > '9') return nullptr;
+      count = count * 10 + (unsigned long long)(c - '0');
+      if (count > 1000000) return nullptr;
+    }
+    if (count == 0) return nullptr;
+    Datatype *elem = resolveType(arch, s.substr(0, lb), depth + 1);
+    if (elem == nullptr || elem->getSize() <= 0) return nullptr;
+    return tf->getTypeArray((int4)count, elem);
+  }
+  // Trailing pointer or reference: `T *` / `T &`
+  if (s.back() == '*' || s.back() == '&') {
+    string baseStr = trimType(s.substr(0, s.size() - 1));
+    Datatype *base = resolveType(arch, baseStr, depth + 1);
+    if (base == nullptr) base = tf->getTypeVoid();
+    return tf->getTypePointer(ptrSize, base, wordSize);
+  }
+  // Strip C tag prefixes (`struct Foo`, `union Bar`, `enum Baz`)
+  if (s.compare(0, 7, "struct ") == 0) s = trimType(s.substr(7));
+  else if (s.compare(0, 6, "union ") == 0) s = trimType(s.substr(6));
+  else if (s.compare(0, 5, "enum ") == 0) s = trimType(s.substr(5));
+
+  if (s == "void") return tf->getTypeVoid();
+  if (s == "bool" || s == "_Bool") return tf->getBase(1, TYPE_BOOL);
+  if (s == "char" || s == "signed char" || s == "int8_t" || s == "int1") return tf->getBase(1, TYPE_INT);
+  if (s == "unsigned char" || s == "uint8_t" || s == "uint1") return tf->getBase(1, TYPE_UINT);
+  if (s == "short" || s == "short int" || s == "int16_t" || s == "int2") return tf->getBase(2, TYPE_INT);
+  if (s == "unsigned short" || s == "uint16_t" || s == "uint2" || s == "wchar2") return tf->getBase(2, TYPE_UINT);
+  if (s == "int" || s == "int32_t" || s == "int4") return tf->getBase(4, TYPE_INT);
+  if (s == "unsigned int" || s == "unsigned" || s == "uint32_t" || s == "uint4" || s == "wchar4") return tf->getBase(4, TYPE_UINT);
+  if (s == "long long" || s == "int64_t" || s == "int8") return tf->getBase(8, TYPE_INT);
+  if (s == "unsigned long long" || s == "uint64_t" || s == "uint8") return tf->getBase(8, TYPE_UINT);
+  if (s == "long") return tf->getBase(ptrSize >= 8 ? 8 : 4, TYPE_INT);
+  if (s == "unsigned long" || s == "size_t") return tf->getBase(ptrSize >= 8 ? 8 : 4, TYPE_UINT);
+  if (s == "ssize_t" || s == "ptrdiff_t") return tf->getBase(ptrSize >= 8 ? 8 : 4, TYPE_INT);
+  if (s == "float" || s == "float4") return tf->getBase(4, TYPE_FLOAT);
+  if (s == "double" || s == "float8") return tf->getBase(8, TYPE_FLOAT);
+  if (s == "wchar_t") return tf->getBase(2, TYPE_UINT);
+  return tf->findByName(s);
+}
+
 bool readReadonlyCString(const MemoryImage *img, uintb addr, string &out)
 {
   out.clear();
@@ -649,6 +740,106 @@ int bs_add_format_fn(Session *s, uint64_t addr, const char *sig, size_t fmt_inde
   });
 }
 
+int bs_add_enum(Session *s, const char *name, uint32_t size, const char **names, const int64_t *vals, size_t n)
+{
+  return guard(s, [&] {
+    if (name == nullptr || *name == 0 || n == 0) return;
+    TypeFactory *tf = s->arch->types;
+    if (tf->findByName(name) != nullptr) return;
+    TypeEnum *te = tf->getTypeEnum(name);
+    if (te == nullptr) return;
+    map<uintb, string> nmap;
+    for (size_t i = 0; i < n; ++i) {
+      if (names[i] == nullptr || *names[i] == 0) continue;
+      uintb v = (uintb)vals[i];
+      if (size == 1) v &= 0xffULL;
+      else if (size == 2) v &= 0xffffULL;
+      else if (size == 4) v &= 0xffffffffULL;
+      if (nmap.find(v) == nmap.end()) nmap[v] = names[i];
+    }
+    if (!nmap.empty()) tf->setEnumValues(nmap, te);
+  });
+}
+
+int bs_add_record_stub(Session *s, const char *name, int is_union)
+{
+  return guard(s, [&] {
+    if (name == nullptr || *name == 0) return;
+    TypeFactory *tf = s->arch->types;
+    if (tf->findByName(name) != nullptr) return;
+    if (is_union) tf->getTypeUnion(name);
+    else tf->getTypeStruct(name);
+  });
+}
+
+int bs_set_record_fields(Session *s, const char *name, int is_union, uint32_t size, const char **fnames, const char **ftypes, const uint32_t *foffsets, size_t n)
+{
+  return guard(s, [&] {
+    if (name == nullptr || *name == 0 || size == 0 || size > 0x100000) return;
+    TypeFactory *tf = s->arch->types;
+    Datatype *dt = tf->findByName(name);
+    if (dt == nullptr || !dt->isIncomplete()) return;
+    struct RawField { uint32_t off; string name; Datatype *ty; };
+    std::vector<RawField> raw;
+    raw.reserve(n);
+    std::set<string> used;
+    for (size_t i = 0; i < n; ++i) {
+      if (fnames[i] == nullptr || ftypes[i] == nullptr) continue;
+      Datatype *ft = resolveType(s->arch.get(), ftypes[i]);
+      if (ft == nullptr || ft->getSize() <= 0 || ft->isIncomplete()) continue;
+      uint32_t off = is_union ? 0 : foffsets[i];
+      if ((uint64_t)off + (uint64_t)ft->getSize() > (uint64_t)size) continue;
+      string fn = fnames[i];
+      if (fn.empty() || used.count(fn) != 0) fn = "field_" + std::to_string(off) + "_" + std::to_string(i);
+      used.insert(fn);
+      raw.push_back(RawField{off, fn, ft});
+    }
+    if (!is_union) {
+      std::sort(raw.begin(), raw.end(), [](const RawField &a, const RawField &b) { return a.off < b.off; });
+      std::vector<TypeField> fd;
+      std::vector<TypeBitField> bits;
+      Datatype *byteT = tf->getBase(1, TYPE_UINT);
+      uint32_t cursor = 0;
+      uint32_t maxAlign = 1;
+      for (const RawField &rf : raw) {
+        uint32_t align = rf.ty->getAlignment() > 0 ? (uint32_t)rf.ty->getAlignment() : 1;
+        uint32_t aligned = (cursor + align - 1) & ~(align - 1);
+        if (rf.off < aligned) continue; // skip overlapping or unaligned packed duplicates
+        if (rf.off > aligned && rf.off > cursor) {
+          uint32_t gap = rf.off - cursor;
+          Datatype *padT = gap == 1 ? byteT : tf->getTypeArray((int4)gap, byteT);
+          fd.emplace_back(0, -1, "_pad_" + std::to_string(cursor), padT);
+          cursor = rf.off;
+        }
+        fd.emplace_back(0, -1, rf.name, rf.ty);
+        cursor = rf.off + (uint32_t)rf.ty->getAlignSize();
+        if (align > maxAlign) maxAlign = align;
+      }
+      uint32_t finalAligned = (cursor + maxAlign - 1) & ~(maxAlign - 1);
+      if (!fd.empty() && size > finalAligned && size > cursor) {
+        uint32_t tail = size - cursor;
+        Datatype *padT = tail == 1 ? byteT : tf->getTypeArray((int4)tail, byteT);
+        fd.emplace_back(0, -1, "_pad_tail", padT);
+      }
+      if (!fd.empty() && dt->getMetatype() == TYPE_STRUCT) {
+        tf->assignRawFields((TypeStruct *)dt, fd, bits);
+      } else {
+        tf->destroyType(dt);
+      }
+    } else {
+      std::vector<TypeField> fd;
+      for (const RawField &rf : raw) {
+        fd.emplace_back((int4)fd.size(), 0, rf.name, rf.ty);
+      }
+      if (!fd.empty() && dt->getMetatype() == TYPE_UNION) {
+        tf->assignRawFields((TypeUnion *)dt, fd);
+      } else {
+        tf->destroyType(dt);
+      }
+    }
+  });
+}
+
 int bs_declare(Session *s, const char *text)
 {
   return guard(s, [&] {
@@ -775,7 +966,11 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         uintb strAddr = 0;
         if (!resolveConstAddr(op->getIn(1 + fs.fmtIndex), spc, strAddr)) continue;
         string fmt;
-        if (!readReadonlyCString(arch->image, strAddr, fmt)) continue;
+        bool isWide = fs.fmtIndex < fs.fixed.size() && fs.fixed[fs.fmtIndex] == 'w';
+        bool okFmt = isWide
+          ? readReadonlyWideString(arch->image, strAddr, fs.isWindows ? 2 : 4, arch->getDefaultDataSpace()->isBigEndian(), fmt)
+          : readReadonlyCString(arch->image, strAddr, fmt);
+        if (!okFmt) continue;
         std::vector<Datatype *> varargs;
         if (!parseFormatArgs(fmt, fs, arch, varargs)) continue;
         PrototypePieces pieces;

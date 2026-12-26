@@ -8,12 +8,15 @@ use crate::image::{LoadOptions, Loaded, Program};
 use crate::specs::Specs;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver};
-use std::sync::Mutex;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[allow(unused_imports)]
@@ -36,6 +39,18 @@ extern "C" {
     fn bs_get_context(s: *mut c_void, var: *const c_char, addr: u64, value: *mut u32) -> c_int;
     fn bs_set_entry_register(s: *mut c_void, addr: u64, reg: *const c_char, value: u64) -> c_int;
     fn bs_add_format_fn(s: *mut c_void, addr: u64, sig: *const c_char, fmt_index: usize, is_scanf: c_int, is_windows: c_int, bits: c_int) -> c_int;
+    fn bs_add_enum(s: *mut c_void, name: *const c_char, size: u32, names: *const *const c_char, vals: *const i64, n: usize) -> c_int;
+    fn bs_add_record_stub(s: *mut c_void, name: *const c_char, is_union: c_int) -> c_int;
+    fn bs_set_record_fields(
+        s: *mut c_void,
+        name: *const c_char,
+        is_union: c_int,
+        size: u32,
+        fnames: *const *const c_char,
+        ftypes: *const *const c_char,
+        foffsets: *const u32,
+        n: usize,
+    ) -> c_int;
     fn bs_declare(s: *mut c_void, text: *const c_char) -> c_int;
     fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, emit: EmitFn, ctx: *mut c_void) -> c_int;
 }
@@ -209,10 +224,113 @@ impl Engine {
         for (&a, on) in &p.thumb {
             e.thumb(a, *on)?;
         }
+        // Register DWARF/PDB composite types (enums, then struct/union stubs, then topologically ordered fields)
+        // so Ghidra recovers named field accesses instead of raw pointer arithmetic.
+        let mut defined_types = std::collections::BTreeSet::new();
+        for t in &debug.types {
+            if t.kind == "enum" && !t.values.is_empty() && crate::debug::is_c_ident(&t.name) {
+                if let Ok(cname) = CString::new(t.name.as_str()) {
+                    let cnames: Vec<CString> = t.values.iter().filter_map(|(n, _)| CString::new(n.as_str()).ok()).collect();
+                    let ptrs: Vec<*const c_char> = cnames.iter().map(|c| c.as_ptr()).collect();
+                    let vals: Vec<i64> = t.values.iter().filter(|(n, _)| !n.contains('\0')).map(|(_, v)| *v).collect();
+                    if ptrs.len() == vals.len() && !ptrs.is_empty() {
+                        if unsafe { bs_add_enum(s, cname.as_ptr(), t.size as u32, ptrs.as_ptr(), vals.as_ptr(), ptrs.len()) } == 0 {
+                            defined_types.insert(t.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let records: Vec<&crate::ir::TypeDef> = debug
+            .types
+            .iter()
+            .filter(|t| matches!(t.kind, "struct" | "union") && t.size > 0 && t.size <= 0x100000 && !t.fields.is_empty() && crate::debug::is_c_ident(&t.name))
+            .collect();
+        let mut stubs_added = Vec::new();
+        for t in &records {
+            if let Ok(cname) = CString::new(t.name.as_str()) {
+                let is_union = (t.kind == "union") as c_int;
+                if unsafe { bs_add_record_stub(s, cname.as_ptr(), is_union) } == 0 {
+                    stubs_added.push(*t);
+                }
+            }
+        }
+        // Order records so embedded value-field dependencies are populated before enclosing records.
+        let mut remaining: Vec<&crate::ir::TypeDef> = stubs_added;
+        for _ in 0..8 {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut next_round = Vec::new();
+            let mut progressed = false;
+            for t in remaining {
+                let pending_dep = t.fields.iter().any(|f| {
+                    let ft = f.ty.trim();
+                    if ft.contains('*') || ft.contains('&') {
+                        return false;
+                    }
+                    let base = ft
+                        .trim_start_matches("const ")
+                        .trim_start_matches("struct ")
+                        .trim_start_matches("union ")
+                        .split('[')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    base != t.name && !defined_types.contains(base) && records.iter().any(|r| r.name == base)
+                });
+                if pending_dep {
+                    next_round.push(t);
+                    continue;
+                }
+                if let Ok(cname) = CString::new(t.name.as_str()) {
+                    let is_union = (t.kind == "union") as c_int;
+                    let mut fnames = Vec::with_capacity(t.fields.len());
+                    let mut ftypes = Vec::with_capacity(t.fields.len());
+                    let mut foffsets = Vec::with_capacity(t.fields.len());
+                    for f in &t.fields {
+                        if let (Ok(fn_c), Ok(ft_c)) = (CString::new(f.name.as_str()), CString::new(f.ty.as_str())) {
+                            fnames.push(fn_c);
+                            ftypes.push(ft_c);
+                            foffsets.push(f.offset as u32);
+                        }
+                    }
+                    let nptrs: Vec<*const c_char> = fnames.iter().map(|c| c.as_ptr()).collect();
+                    let tptrs: Vec<*const c_char> = ftypes.iter().map(|c| c.as_ptr()).collect();
+                    if unsafe { bs_set_record_fields(s, cname.as_ptr(), is_union, t.size as u32, nptrs.as_ptr(), tptrs.as_ptr(), foffsets.as_ptr(), nptrs.len()) } == 0 {
+                        defined_types.insert(t.name.clone());
+                        progressed = true;
+                    }
+                }
+            }
+            remaining = next_round;
+            if !progressed {
+                // Break any remaining cycles cleanly.
+                for t in remaining {
+                    if let Ok(cname) = CString::new(t.name.as_str()) {
+                        let is_union = (t.kind == "union") as c_int;
+                        let mut fnames = Vec::new();
+                        let mut ftypes = Vec::new();
+                        let mut foffsets = Vec::new();
+                        for f in &t.fields {
+                            if let (Ok(fn_c), Ok(ft_c)) = (CString::new(f.name.as_str()), CString::new(f.ty.as_str())) {
+                                fnames.push(fn_c);
+                                ftypes.push(ft_c);
+                                foffsets.push(f.offset as u32);
+                            }
+                        }
+                        let nptrs: Vec<*const c_char> = fnames.iter().map(|c| c.as_ptr()).collect();
+                        let tptrs: Vec<*const c_char> = ftypes.iter().map(|c| c.as_ptr()).collect();
+                        let _ = unsafe { bs_set_record_fields(s, cname.as_ptr(), is_union, t.size as u32, nptrs.as_ptr(), tptrs.as_ptr(), foffsets.as_ptr(), nptrs.len()) };
+                    }
+                }
+                break;
+            }
+        }
         for (&a, f) in &debug.functions {
             if p.seeds.contains_key(&a) {
                 e.function(&Known { addr: a, noreturn: false, thumb: None, like: None, declare: None }, true)?;
-                if let Some(d) = f.declaration(a, p.bits) {
+                if let Some(d) = f.declaration(a, p.bits, &defined_types) {
                     let _ = e.check(unsafe { bs_declare(s, CString::new(d)?.as_ptr()) });
                 }
             }
@@ -292,6 +410,13 @@ pub struct Job {
     pub path: String,
     pub pdb: Option<String>,
     pub dsym: Option<String>,
+    /// Optional pre-parsed binary snapshot written once by the parent so N workers skip re-parsing.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// Run the decompiler in-process on a dedicated thread instead of spawning `--internal-worker`
+    /// (used when `binspec` is embedded as a Rust library inside another executable).
+    #[serde(default)]
+    pub in_process: bool,
     pub sha256: String,
     pub arch: Option<String>,
     pub base: u64,
@@ -299,6 +424,122 @@ pub struct Job {
     pub slice: Option<String>,
     pub member: Option<String>,
     pub max_insns: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotHeader {
+    format: String,
+    arch: String,
+    bits: u32,
+    big: bool,
+    language: Option<String>,
+    compiler: String,
+    segments: Vec<SegMeta>,
+    constant: Vec<(u64, u64)>,
+    imports: Vec<crate::image::Import>,
+    seeds: BTreeMap<u64, crate::image::Seed>,
+    thumb: BTreeMap<u64, bool>,
+    registers: Vec<(String, u64)>,
+    self_register: Option<String>,
+    debug: DebugInfo,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SegMeta {
+    addr: u64,
+    size: u64,
+    data_len: usize,
+    write: bool,
+    exec: bool,
+}
+
+const SNAP_MAGIC: &[u8; 8] = b"BSNAP001";
+
+fn write_snapshot(p: &Program, debug: &DebugInfo) -> Result<PathBuf> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("binspec_snap_{}_{}.bin", std::process::id(), n));
+    let hdr = SnapshotHeader {
+        format: p.format.clone(),
+        arch: p.arch.clone(),
+        bits: p.bits,
+        big: p.big,
+        language: p.language.clone(),
+        compiler: p.compiler.clone(),
+        segments: p.segments.iter().map(|s| SegMeta { addr: s.addr, size: s.size, data_len: s.data.len(), write: s.write, exec: s.exec }).collect(),
+        constant: p.constant.clone(),
+        imports: p
+            .imports
+            .iter()
+            .map(|i| crate::image::Import { library: i.library.clone(), name: i.name.clone(), is_data: i.is_data, slots: i.slots.clone(), addr: i.addr })
+            .collect(),
+        seeds: p.seeds.clone(),
+        thumb: p.thumb.clone(),
+        registers: p.registers.iter().map(|&(r, v)| (r.to_string(), v)).collect(),
+        self_register: p.self_register.map(String::from),
+        debug: debug.clone(),
+    };
+    let hdr_bytes = serde_json::to_vec(&hdr)?;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+    f.write_all(SNAP_MAGIC)?;
+    f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())?;
+    f.write_all(&hdr_bytes)?;
+    for s in &p.segments {
+        f.write_all(&s.data)?;
+    }
+    f.flush()?;
+    Ok(path)
+}
+
+fn read_snapshot(path: &str) -> Result<(Program, DebugInfo)> {
+    let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic != SNAP_MAGIC {
+        bail!("invalid worker snapshot");
+    }
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf)?;
+    let hdr_len = u64::from_le_bytes(len_buf) as usize;
+    let mut hdr_bytes = vec![0u8; hdr_len];
+    f.read_exact(&mut hdr_bytes)?;
+    let hdr: SnapshotHeader = serde_json::from_slice(&hdr_bytes)?;
+    let mut segments = Vec::with_capacity(hdr.segments.len());
+    for sm in hdr.segments {
+        let mut data = vec![0u8; sm.data_len];
+        f.read_exact(&mut data)?;
+        segments.push(crate::image::Segment { addr: sm.addr, size: sm.size, data, write: sm.write, exec: sm.exec });
+    }
+    let intern_reg = |r: &str| -> &'static str {
+        match r {
+            "gp" => "gp",
+            "t9" => "t9",
+            "r2" => "r2",
+            "r12" => "r12",
+            "r13" => "r13",
+            "r30" => "r30",
+            "x2" => "x2",
+            "x3" => "x3",
+            other => Box::leak(other.to_string().into_boxed_str()),
+        }
+    };
+    let p = Program {
+        format: hdr.format,
+        arch: hdr.arch,
+        bits: hdr.bits,
+        big: hdr.big,
+        language: hdr.language,
+        compiler: hdr.compiler,
+        segments,
+        constant: hdr.constant,
+        imports: hdr.imports,
+        seeds: hdr.seeds,
+        thumb: hdr.thumb,
+        registers: hdr.registers.iter().map(|(r, v)| (intern_reg(r), *v)).collect(),
+        self_register: hdr.self_register.as_deref().map(intern_reg),
+        ..Default::default()
+    };
+    Ok((p, hdr.debug))
 }
 
 impl Job {
@@ -323,7 +564,7 @@ enum Request {
 /// Entry point of a worker process.
 pub fn worker_main() -> Result<()> {
     // Deeply nested code makes the decompiler recurse deeply.
-    std::thread::Builder::new().stack_size(512 << 20).spawn(worker_loop)?.join().expect("worker thread")
+    std::thread::Builder::new().stack_size(64 << 20).spawn(worker_loop)?.join().expect("worker thread")
 }
 
 fn worker_loop() -> Result<()> {
@@ -331,14 +572,18 @@ fn worker_loop() -> Result<()> {
     let mut out = std::io::stdout().lock();
     let job: Job = serde_json::from_str(&lines.next().context("no job")??)?;
     let specs = Specs::open()?;
-    let data = std::fs::read(&job.path)?;
-    if crate::sha256(&data) != job.sha256 {
-        bail!("the input changed while it was being analysed");
-    }
-    let Loaded::Program(p) = crate::image::load(&data, &specs, &job.options())? else { bail!("not a program") };
-    let mut p = *p;
-    let debug = crate::debug::read(&data, &mut p, &job.options(), job.pdb.as_deref(), job.dsym.as_deref(), Some(&job.path))?;
-    drop(data);
+    let (p, debug) = if let Some(snap) = &job.snapshot {
+        read_snapshot(snap)?
+    } else {
+        let data = std::fs::read(&job.path)?;
+        if crate::sha256(&data) != job.sha256 {
+            bail!("the input changed while it was being analysed");
+        }
+        let Loaded::Program(p) = crate::image::load(&data, &specs, &job.options())? else { bail!("not a program") };
+        let mut p = *p;
+        let debug = crate::debug::read(&data, &mut p, &job.options(), job.pdb.as_deref(), job.dsym.as_deref(), Some(&job.path))?;
+        (p, debug)
+    };
     let engine = Engine::new(&p, &debug, &specs);
     match &engine {
         Ok(_) => writeln!(out, "ready")?,
@@ -369,22 +614,46 @@ fn answer(out: &mut impl Write, r: Output) -> Result<()> {
     Ok(out.flush()?)
 }
 
+enum WorkerTransport {
+    Subprocess {
+        child: Child,
+        stdin: ChildStdin,
+        lines: Receiver<String>,
+    },
+    InProcess {
+        tx: Option<Sender<Request>>,
+        rx: Receiver<Output>,
+        handle: Option<JoinHandle<()>>,
+    },
+}
+
 struct Worker {
-    child: Child,
-    stdin: ChildStdin,
-    lines: Receiver<String>,
+    transport: WorkerTransport,
     told: usize,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.transport {
+            WorkerTransport::Subprocess { child, .. } => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            WorkerTransport::InProcess { tx, handle, .. } => {
+                let _ = tx.take();
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
     }
 }
 
 impl Worker {
     fn start(job: &Job) -> Result<Worker> {
+        if job.in_process {
+            return Self::start_in_process(job);
+        }
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--internal-worker")
             .stdin(Stdio::piped())
@@ -403,53 +672,240 @@ impl Worker {
             }
         });
         writeln!(stdin, "{}", serde_json::to_string(job)?)?;
-        let w = Worker { child, stdin, lines, told: 0 };
-        match w.lines.recv_timeout(Duration::from_secs(300)) {
+        let w = Worker { transport: WorkerTransport::Subprocess { child, stdin, lines }, told: 0 };
+        let WorkerTransport::Subprocess { lines, .. } = &w.transport else { unreachable!() };
+        match lines.recv_timeout(Duration::from_secs(300)) {
             Ok(l) if l == "ready" => Ok(w),
             Ok(l) => bail!("{}", l.trim_start_matches("error ")),
             Err(_) => bail!("the decompiler did not start"),
         }
     }
 
-    fn send(&mut self, r: &Request) -> Result<()> {
-        writeln!(self.stdin, "{}", serde_json::to_string(r)?)?;
-        Ok(self.stdin.flush()?)
+    fn start_in_process(job: &Job) -> Result<Worker> {
+        let (req_tx, req_rx) = channel::<Request>();
+        let (res_tx, res_rx) = channel::<Output>();
+        let (ready_tx, ready_rx) = channel::<Result<(), String>>();
+        let job_clone = job.clone();
+        let handle = std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let init = (|| -> Result<Engine> {
+                    let specs = Specs::open()?;
+                    let (p, debug) = if let Some(snap) = &job_clone.snapshot {
+                        read_snapshot(snap)?
+                    } else {
+                        let data = std::fs::read(&job_clone.path)?;
+                        let Loaded::Program(p) = crate::image::load(&data, &specs, &job_clone.options())? else {
+                            bail!("not a program");
+                        };
+                        let mut p = *p;
+                        let debug = crate::debug::read(
+                            &data,
+                            &mut p,
+                            &job_clone.options(),
+                            job_clone.pdb.as_deref(),
+                            job_clone.dsym.as_deref(),
+                            Some(&job_clone.path),
+                        )?;
+                        (p, debug)
+                    };
+                    Engine::new(&p, &debug, &specs)
+                })();
+                let engine = match init {
+                    Ok(e) => {
+                        let _ = ready_tx.send(Ok(()));
+                        e
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("{e:#}")));
+                        return;
+                    }
+                };
+                for req in req_rx {
+                    match req {
+                        Request::Know(ks) => {
+                            for k in ks {
+                                if engine.function(&k, true).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Request::Run(a) => {
+                            if res_tx.send(engine.decompile(a, job_clone.max_insns, false)).is_err() {
+                                return;
+                            }
+                        }
+                        Request::Stub(a) => {
+                            if res_tx.send(engine.decompile(a, 64, true)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .context("cannot start in-process decompiler thread")?;
+        match ready_rx.recv_timeout(Duration::from_secs(300)) {
+            Ok(Ok(())) => Ok(Worker {
+                transport: WorkerTransport::InProcess { tx: Some(req_tx), rx: res_rx, handle: Some(handle) },
+                told: 0,
+            }),
+            Ok(Err(e)) => bail!("{e}"),
+            Err(_) => bail!("the decompiler did not start"),
+        }
+    }
+
+    fn run_delta(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
+        let crash = "the decompiler crashed on this function";
+        match &mut self.transport {
+            WorkerTransport::Subprocess { stdin, lines, .. } => {
+                if !delta.is_empty() {
+                    let s = serde_json::to_string(&Request::Know(delta.to_vec())).map_err(|_| crash)?;
+                    writeln!(stdin, "{s}").and_then(|_| stdin.flush()).map_err(|_| crash)?;
+                    self.told += delta.len();
+                }
+                let req = if stub { Request::Stub(addr) } else { Request::Run(addr) };
+                let s = serde_json::to_string(&req).map_err(|_| crash)?;
+                writeln!(stdin, "{s}").and_then(|_| stdin.flush()).map_err(|_| crash)?;
+                match lines.recv_timeout(limit) {
+                    Ok(l) => serde_json::from_str(&l).map_err(|_| "unreadable decompiler answer"),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("time limit reached (raise it with --timeout)"),
+                    Err(_) => Err(crash),
+                }
+            }
+            WorkerTransport::InProcess { tx, rx, .. } => {
+                let tx = tx.as_ref().ok_or(crash)?;
+                if !delta.is_empty() {
+                    tx.send(Request::Know(delta.to_vec())).map_err(|_| crash)?;
+                    self.told += delta.len();
+                }
+                let req = if stub { Request::Stub(addr) } else { Request::Run(addr) };
+                tx.send(req).map_err(|_| crash)?;
+                match rx.recv_timeout(limit) {
+                    Ok(out) => Ok(out),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("time limit reached (raise it with --timeout)"),
+                    Err(_) => Err(crash),
+                }
+            }
+        }
     }
 
     fn run(&mut self, addr: u64, stub: bool, known: &[Known], limit: Duration) -> Result<Output, &'static str> {
-        let crash = "the decompiler crashed on this function";
-        if self.told < known.len() {
-            self.send(&Request::Know(known[self.told..].to_vec())).map_err(|_| crash)?;
-            self.told = known.len();
-        }
-        self.send(&if stub { Request::Stub(addr) } else { Request::Run(addr) }).map_err(|_| crash)?;
-        match self.lines.recv_timeout(limit) {
-            Ok(l) => serde_json::from_str(&l).map_err(|_| "unreadable decompiler answer"),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("time limit reached (raise it with --timeout)"),
-            Err(_) => Err(crash),
-        }
+        let delta = if self.told < known.len() { &known[self.told..] } else { &[] };
+        self.run_delta(addr, stub, delta, limit)
     }
 }
 
 pub struct Pool {
     job: Job,
+    snapshot_path: Option<PathBuf>,
     workers: Vec<Option<Worker>>,
     limit: Duration,
     /// Everything the workers were told so far; replayed after a crash.
     known: Vec<Known>,
 }
 
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.workers.clear();
+        if let Some(p) = &self.snapshot_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 impl Pool {
-    pub fn new(job: Job, workers: usize, limit: Duration) -> Result<Pool> {
+    pub fn new(mut job: Job, p: &Program, debug: &DebugInfo, workers: usize, limit: Duration) -> Result<Pool> {
+        let snapshot_path = write_snapshot(p, debug).ok();
+        if let Some(sp) = &snapshot_path {
+            job.snapshot = sp.to_str().map(String::from);
+        }
         // Start one now, so that a broken set-up is reported instead of hidden in every function.
         let first = Worker::start(&job)?;
         let mut v: Vec<Option<Worker>> = vec![Some(first)];
         v.resize_with(workers.max(1), || None);
-        Ok(Pool { job, workers: v, limit, known: Vec::new() })
+        Ok(Pool { job, snapshot_path, workers: v, limit, known: Vec::new() })
     }
 
     pub fn tell(&mut self, k: impl IntoIterator<Item = Known>) {
         self.known.extend(k);
+    }
+
+    /// Stream functions through the worker pool without batch barriers: as each function completes,
+    /// `on_output` receives its result and returns `(new_addrs, new_known)` to enqueue immediately.
+    pub fn run_streaming<F>(&mut self, initial: Vec<u64>, mut on_output: F)
+    where
+        F: FnMut(Output) -> (Vec<u64>, Vec<Known>),
+    {
+        if initial.is_empty() {
+            return;
+        }
+        let n = self.workers.len().max(1);
+        let queue_state = (Mutex::new((VecDeque::from(initial), false)), Condvar::new());
+        let known_lock = RwLock::new(std::mem::take(&mut self.known));
+        let (tx, rx) = channel::<Output>();
+        let job = &self.job;
+        let limit = self.limit;
+        let mut in_flight = queue_state.0.lock().unwrap().0.len();
+
+        std::thread::scope(|s| {
+            for slot in self.workers.iter_mut().take(n) {
+                let (queue_state, known_lock, tx) = (&queue_state, &known_lock, tx.clone());
+                s.spawn(move || loop {
+                    let addr = {
+                        let (lock, cvar) = queue_state;
+                        let mut guard = lock.lock().unwrap();
+                        while guard.0.is_empty() && !guard.1 {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        match guard.0.pop_front() {
+                            Some(a) => a,
+                            None => break,
+                        }
+                    };
+                    if slot.is_none() {
+                        *slot = Worker::start(job).ok();
+                    }
+                    let delta = {
+                        let guard = known_lock.read().unwrap();
+                        let told = slot.as_ref().map_or(0, |w| w.told);
+                        if told < guard.len() { guard[told..].to_vec() } else { Vec::new() }
+                    };
+                    let r = match slot {
+                        Some(w) => w.run_delta(addr, false, &delta, limit),
+                        None => Err("cannot start a worker process"),
+                    };
+                    let r = r.unwrap_or_else(|e| {
+                        *slot = None;
+                        Output { addr, error: Some(e.into()), ..Default::default() }
+                    });
+                    if tx.send(r).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+            while in_flight > 0 {
+                let Ok(out) = rx.recv() else { break };
+                in_flight -= 1;
+                let (more, new_known) = on_output(out);
+                if !new_known.is_empty() {
+                    known_lock.write().unwrap().extend(new_known);
+                }
+                if !more.is_empty() {
+                    let (lock, cvar) = &queue_state;
+                    let mut guard = lock.lock().unwrap();
+                    for a in more {
+                        guard.0.push_back(a);
+                        in_flight += 1;
+                    }
+                    cvar.notify_all();
+                }
+            }
+            let (lock, cvar) = &queue_state;
+            lock.lock().unwrap().1 = true;
+            cvar.notify_all();
+        });
+        self.known = known_lock.into_inner().unwrap();
     }
 
     /// Decompile all functions; results come back in the order of `addrs`.

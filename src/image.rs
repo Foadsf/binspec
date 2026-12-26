@@ -9,8 +9,9 @@ use object::{
     Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable,
     RelocationFlags, RelocationKind, RelocationTarget, SectionKind, SymbolKind, SymbolSection,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub addr: u64,
     pub size: u64,
@@ -19,10 +20,12 @@ pub struct Segment {
     pub exec: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Section {
     pub name: String,
     pub addr: u64,
     pub size: u64,
+    #[serde(skip_deserializing)]
     pub kind: &'static str,
     pub write: bool,
     pub exec: bool,
@@ -31,7 +34,7 @@ pub struct Section {
     pub mapped: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Import {
     pub library: Option<String>,
     pub name: String,
@@ -42,13 +45,15 @@ pub struct Import {
     pub addr: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Seed {
     pub name: Option<String>,
     pub size: Option<u64>,
+    #[serde(skip_deserializing)]
     pub source: &'static str,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Export {
     pub name: String,
     pub addr: u64,
@@ -90,6 +95,8 @@ pub struct Program {
     /// Second entry points of functions, for callers that already share the callee's globals.
     pub aliases: BTreeMap<u64, u64>,
     pub notes: Vec<String>,
+    /// Name -> indices in `imports` for O(1) amortized deduplication during loading.
+    pub import_index: HashMap<String, Vec<usize>>,
 }
 
 pub struct LoadOptions<'a> {
@@ -117,11 +124,19 @@ impl Program {
         self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.data.len() as u64) && !self.in_data_section(a)
     }
 
+    fn sections_at(&self, a: u64) -> impl Iterator<Item = &Section> {
+        let i = self.sections.partition_point(|s| s.addr <= a);
+        let lo = i.saturating_sub(8);
+        self.sections[lo..i].iter().filter(move |s| s.mapped && a >= s.addr && a - s.addr < s.size)
+    }
+
     /// Is this the address of read-only data in a section of its own?
     pub fn is_table(&self, a: u64) -> bool {
         a >= 0x1000
             && self.format != "raw"
-            && self.sections.iter().any(|s| s.mapped && (matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const")) && a >= s.addr && a - s.addr < s.size)
+            && self
+                .sections_at(a)
+                .any(|s| matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const"))
             && !self.is_writable(a)
     }
 
@@ -131,8 +146,15 @@ impl Program {
         if self.is_table(a) {
             return Some(a);
         }
-        let gap = self.sections.iter().all(|s| !s.mapped || a < s.addr || a - s.addr >= s.size);
-        self.sections.iter().filter(|s| s.mapped).map(|s| s.addr).find(|&s| gap && s > a && s - a <= 64 && self.is_table(s))
+        if self.sections_at(a).next().is_some() {
+            return None;
+        }
+        let i = self.sections.partition_point(|s| s.addr <= a);
+        self.sections[i..]
+            .iter()
+            .take_while(|s| s.addr.saturating_sub(a) <= 64)
+            .find(|s| s.mapped && s.addr > a && self.is_table(s.addr))
+            .map(|s| s.addr)
     }
 
     /// Can the program itself change this memory?
@@ -141,7 +163,7 @@ impl Program {
     }
 
     fn in_data_section(&self, a: u64) -> bool {
-        self.sections.iter().any(|s| s.mapped && !s.exec && a >= s.addr && a - s.addr < s.size)
+        self.sections_at(a).any(|s| !s.exec)
     }
 
     pub fn bytes(&self, a: u64, n: usize) -> Option<&[u8]> {
@@ -191,6 +213,28 @@ impl Program {
         let t = std::str::from_utf8(&d[..n]).ok()?;
         let ok = |c: char| !c.is_control() || matches!(c, '\n' | '\t' | '\r' | '\x1b');
         (t.chars().count() >= min && t.chars().all(ok)).then(|| t.to_string())
+    }
+
+    /// A NUL-terminated, printable UTF-16 string (ASCII range) starting at 2-byte aligned `a`.
+    pub fn wide_string_at(&self, a: u64, min: usize) -> Option<String> {
+        if a & 1 != 0 {
+            return None;
+        }
+        let s = self.segment_at(a)?;
+        let o = (a - s.addr) as usize;
+        let d = s.data.get(o..)?;
+        let mut out = String::new();
+        for chunk in d.chunks_exact(2).take(2048) {
+            let u = if self.big { u16::from_be_bytes([chunk[0], chunk[1]]) } else { u16::from_le_bytes([chunk[0], chunk[1]]) };
+            if u == 0 {
+                return (out.len() >= min).then_some(out);
+            }
+            if u > 0x7e || (u < 0x20 && !matches!(u as u8, b'\t' | b'\n' | b'\r')) {
+                return None;
+            }
+            out.push(u as u8 as char);
+        }
+        None
     }
 
     pub fn seed(&mut self, addr: u64, name: Option<String>, size: Option<u64>, source: &'static str) {
@@ -605,7 +649,10 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
             init_arrays(f, &mut p);
         }
         BinaryFormat::Pe => pdata(f, &mut p),
-        BinaryFormat::MachO => eh_frame(f, &mut p),
+        BinaryFormat::MachO => {
+            eh_frame(f, &mut p);
+            macho_unwind_info(f, &mut p);
+        }
         _ => {}
     }
     if f.entry() != 0 {
@@ -872,15 +919,20 @@ fn layout_sections(f: &object::File, p: &mut Program) -> BTreeMap<usize, u64> {
 }
 
 fn import(p: &mut Program, library: Option<String>, name: String) -> usize {
-    // Imports are few and this keeps a stable order; index by name for larger tables.
-    if let Some(i) = p.imports.iter().position(|i| i.name == name && (library.is_none() || i.library.is_none() || i.library == library)) {
-        if p.imports[i].library.is_none() {
-            p.imports[i].library = library;
+    if let Some(indices) = p.import_index.get(&name) {
+        for &i in indices {
+            if library.is_none() || p.imports[i].library.is_none() || p.imports[i].library == library {
+                if p.imports[i].library.is_none() {
+                    p.imports[i].library = library;
+                }
+                return i;
+            }
         }
-        return i;
     }
+    let idx = p.imports.len();
+    p.import_index.entry(name.clone()).or_default().push(idx);
     p.imports.push(Import { library, name, ..Default::default() });
-    p.imports.len() - 1
+    idx
 }
 
 fn relocate_object(
@@ -1221,9 +1273,94 @@ fn pdata(f: &object::File, p: &mut Program) {
                 continue;
             }
             size = end.checked_sub(begin);
+        } else if step == 8 {
+            // Windows ARM64/ARM packed `.pdata` and `.xdata` function length decoding.
+            let word2 = p.read(at + 4, 4).unwrap_or(0);
+            let unit = if p.arch == "aarch64" { 4u64 } else { 2u64 };
+            let flag = word2 & 3;
+            let len = if flag != 0 {
+                ((word2 >> 2) & 0x7ff) * unit
+            } else {
+                p.read(base + word2, 4).map_or(0, |hdr| (hdr & 0x3ffff) * unit)
+            };
+            if len > 0 {
+                size = Some(len);
+            }
         }
         p.seed(base + begin, None, size, "unwind_table");
     }
+}
+
+/// Parse Mach-O compact `__unwind_info` section (version 1) for function starts and lengths.
+fn macho_unwind_info(f: &object::File, p: &mut Program) {
+    let Some(sec) = section_by_name(f, "__unwind_info") else { return };
+    let Ok(buf) = sec.data() else { return };
+    let text_base = f
+        .segments()
+        .find(|s| s.name().ok().flatten() == Some("__TEXT"))
+        .map(|s| s.address())
+        .or_else(|| f.sections().filter(|s| s.kind() == SectionKind::Text).map(|s| s.address()).min())
+        .unwrap_or(0);
+    for (off, size) in parse_compact_unwind_info(buf) {
+        p.seed(text_base.wrapping_add(off), None, size, "unwind_table");
+    }
+}
+
+pub(crate) fn parse_compact_unwind_info(buf: &[u8]) -> Vec<(u64, Option<u64>)> {
+    let u32_at = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(buf.get(o..o + 4)?.try_into().ok()?)) };
+    let u16_at = |o: usize| -> Option<u16> { Some(u16::from_le_bytes(buf.get(o..o + 2)?.try_into().ok()?)) };
+    if u32_at(0) != Some(1) {
+        return Vec::new();
+    }
+    let (Some(idx_off), Some(idx_count)) = (u32_at(20).map(|v| v as usize), u32_at(24).map(|v| v as usize)) else {
+        return Vec::new();
+    };
+    if idx_count == 0 || idx_count > 65536 {
+        return Vec::new();
+    }
+    let mut offsets: Vec<u64> = Vec::new();
+    let mut sentinel_end: Option<u64> = None;
+    for i in 0..idx_count {
+        let e = idx_off.saturating_add(i.saturating_mul(12));
+        let (Some(fn_off), Some(page_off)) = (u32_at(e), u32_at(e + 4)) else { break };
+        if page_off == 0 {
+            sentinel_end = Some(fn_off as u64);
+            continue;
+        }
+        let po = page_off as usize;
+        let Some(kind) = u32_at(po) else { continue };
+        match kind {
+            // UNWIND_SECOND_LEVEL_REGULAR = 2
+            2 => {
+                let (Some(eo), Some(cnt)) = (u16_at(po + 4).map(|v| v as usize), u16_at(po + 6).map(|v| v as usize)) else { continue };
+                for j in 0..cnt {
+                    if let Some(fo) = u32_at(po + eo + j * 8) {
+                        offsets.push(fo as u64);
+                    }
+                }
+            }
+            // UNWIND_SECOND_LEVEL_COMPRESSED = 3
+            3 => {
+                let (Some(eo), Some(cnt)) = (u16_at(po + 4).map(|v| v as usize), u16_at(po + 6).map(|v| v as usize)) else { continue };
+                for j in 0..cnt {
+                    if let Some(entry) = u32_at(po + eo + j * 4) {
+                        offsets.push((fn_off as u64).wrapping_add((entry & 0x00ff_ffff) as u64));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    let mut out = Vec::with_capacity(offsets.len());
+    for i in 0..offsets.len() {
+        let cur = offsets[i];
+        let next = offsets.get(i + 1).copied().or(sentinel_end);
+        let size = next.and_then(|n| n.checked_sub(cur)).filter(|&s| s > 0);
+        out.push((cur, size));
+    }
+    out
 }
 
 fn pe_imports<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) -> Result<()> {
@@ -1350,4 +1487,71 @@ pub fn unique_names(names: impl Iterator<Item = (u64, String)>) -> BTreeMap<u64,
             (*a, u)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_unwind_info_regular_and_compressed_pages() {
+        // Build a minimal valid Mach-O __unwind_info v1 with 1 regular page, 1 compressed page, and 1 sentinel.
+        // Header (28 bytes) + 3 first-level index entries (36 bytes) = 64 bytes.
+        // Regular page at offset 64: kind=2, entry_off=8, count=2, entries: (0x1000, 0), (0x1040, 0) -> 24 bytes (ends at 88).
+        // Compressed page at offset 88: kind=3, entry_off=12, count=2, enc_off=0, enc_cnt=0, entries: 0x000000, 0x000030 -> 20 bytes.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u32.to_le_bytes()); // version 1
+        buf.extend_from_slice(&0u32.to_le_bytes()); // common_enc_off
+        buf.extend_from_slice(&0u32.to_le_bytes()); // common_enc_cnt
+        buf.extend_from_slice(&0u32.to_le_bytes()); // personality_off
+        buf.extend_from_slice(&0u32.to_le_bytes()); // personality_cnt
+        buf.extend_from_slice(&28u32.to_le_bytes()); // index_section_offset
+        buf.extend_from_slice(&3u32.to_le_bytes()); // index_count
+        // First-level index entries:
+        buf.extend_from_slice(&0x1000u32.to_le_bytes());
+        buf.extend_from_slice(&64u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0x2000u32.to_le_bytes());
+        buf.extend_from_slice(&88u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Sentinel:
+        buf.extend_from_slice(&0x2080u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Regular page at 64:
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&0x1000u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0x1040u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Compressed page at 88:
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&12u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0x0000_0000u32.to_le_bytes());
+        buf.extend_from_slice(&0x0100_0030u32.to_le_bytes());
+
+        let got = parse_compact_unwind_info(&buf);
+        assert_eq!(got, vec![(0x1000, Some(0x40)), (0x1040, Some(0xfc0)), (0x2000, Some(0x30)), (0x2030, Some(0x50))]);
+    }
+
+    #[test]
+    fn wide_string_utf16_extraction() {
+        let mut data = Vec::new();
+        for ch in "Hello, Win32!\0".encode_utf16() {
+            data.extend_from_slice(&ch.to_le_bytes());
+        }
+        let p = Program {
+            format: "PE".into(),
+            bits: 64,
+            segments: vec![Segment { addr: 0x14000_2000, size: data.len() as u64, data, write: false, exec: false }],
+            ..Default::default()
+        };
+        assert_eq!(p.wide_string_at(0x14000_2000, 4).as_deref(), Some("Hello, Win32!"));
+        assert_eq!(p.wide_string_at(0x14000_2001, 4), None);
+    }
 }

@@ -136,13 +136,28 @@ fn object_files_are_read_before_linking() {
 
 #[test]
 fn structure_only_where_code_is_not_supported() {
-    for (name, arch) in [("s390x-linux-gnu", "s390x"), ("wasm32-wasi", "wasm32")] {
+    for (name, arch) in [("s390x-linux-gnu", "s390x")] {
         let m = json(&fixture(&format!("sample.{name}")), &[]);
         assert_eq!(m["architecture"], arch);
         assert_eq!(m["functions"].as_array().unwrap().len(), 0);
         assert!(m["diagnostics"].to_string().contains("not analysed"));
         assert!(!m["sections"].as_array().unwrap().is_empty());
     }
+}
+
+#[test]
+fn wasm_module_is_lifted_natively() {
+    let f = fixture("sample.wasm32-wasi");
+    let m = json(&f, &[]);
+    assert_eq!(m["format"], "WebAssembly");
+    assert_eq!(m["architecture"], "wasm32");
+    let funcs = m["functions"].as_array().unwrap();
+    assert!(funcs.len() >= 5, "expected lifted Wasm functions, got {}", funcs.len());
+    assert!(funcs.iter().any(|fn_obj| fn_obj["recovery"] == "complete"));
+    let sysml = text(&f, &["-f", "sysml"]);
+    assert!(sysml.contains("part def Program"), "expected valid SysML for wasm");
+    let dot = text(&f, &["-f", "dot"]);
+    assert!(dot.contains("digraph binspec"), "expected valid DOT for wasm");
 }
 
 #[test]
@@ -246,6 +261,8 @@ fn pdb_information_supplies_names_types_and_signatures() {
     assert_eq!(compute["declared"]["returns"], "int");
     assert_eq!(names(&compute["declared"]["parameters"]), ["pt", "c", "scale"]);
     assert_eq!(names(&compute["parameters"]), ["pt", "c", "scale"]);
+    let c_out = text(&fixture("pdb_sample.x86_64-windows-msvc"), &["--pdb", pdb.to_str().unwrap(), "-f", "c"]);
+    assert!(c_out.contains("pt->x") && c_out.contains("pt->y"), "expected recovered struct field accesses:\n{c_out}");
 }
 
 #[test]
@@ -263,4 +280,33 @@ fn semantic_diff_reports_identical_and_changed_binaries() {
     assert!(types_added.iter().any(|t| t == "node"), "{types_added:?}");
     let md = text(&a, &["--diff", b.to_str().unwrap()]);
     assert!(md.contains("# binspec semantic diff") && md.contains("## Functions"), "{md}");
+    let sarif: Value = serde_json::from_str(&text(&a, &["--diff", b.to_str().unwrap(), "-f", "sarif"])).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert!(!sarif["runs"][0]["results"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cache_skip_runtime_formats_and_library_api() {
+    let f = fixture("sample.x86_64-linux-gnu");
+    let cache_dir = std::env::temp_dir().join(format!("binspec_cli_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let c1 = text(&f, &["--cache-dir", cache_dir.to_str().unwrap(), "-f", "c"]);
+    let c2 = text(&f, &["--cache-dir", cache_dir.to_str().unwrap(), "-f", "c"]);
+    assert_eq!(c1, c2);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let full = json(&f, &[]);
+    let trimmed = json(&f, &["--skip-runtime"]);
+    assert!(trimmed["functions"].as_array().unwrap().len() < full["functions"].as_array().unwrap().len());
+    assert!(trimmed["diagnostics"].to_string().contains("--skip-runtime"));
+
+    let dot = text(&f, &["-f", "dot"]);
+    assert!(dot.contains("digraph binspec") && dot.contains("shape=cylinder"));
+    let sarif: Value = serde_json::from_str(&text(&f, &["-f", "sarif"])).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+
+    // Verify programmatic Rust library crate API.
+    let lib_model = binspec::analyze_file(&f).unwrap();
+    assert_eq!(lib_model.architecture, "x86_64");
+    assert!(!lib_model.functions.is_empty());
 }

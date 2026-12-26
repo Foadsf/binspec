@@ -5,38 +5,76 @@ use crate::ir::{Declared, Field, TypeDef, Variable};
 use anyhow::{Context, Result};
 use gimli::{AttributeValue, DwTag, EndianSlice, RunTimeEndian, UnitOffset};
 use object::{Object, ObjectSection};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct DebugInfo {
     pub functions: BTreeMap<u64, DebugFn>,
     pub types: Vec<TypeDef>,
+    pub globals: BTreeMap<u64, DebugGlobal>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DebugGlobal {
+    pub name: String,
+    pub ty: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DebugFn {
     pub declared: Declared,
     /// Return and parameter types in the decompiler's dialect; `None` when one does not fit.
     simple: Option<(String, Vec<String>)>,
 }
 
+pub fn is_c_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.as_bytes()[0].is_ascii_digit()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !RESERVED.contains(&s)
+}
+
+/// Sanitize a decompiler-dialect type against the set of composite types actually registered in Ghidra.
+fn resolve_simple_type(t: &str, defined: &BTreeSet<String>) -> Option<String> {
+    let trimmed = t.trim();
+    if let Some(rest) = trimmed.strip_prefix("struct ").or_else(|| trimmed.strip_prefix("union ")) {
+        let ptrs = rest.matches('*').count();
+        let base = rest.trim_end_matches(['*', ' ']);
+        if ptrs == 0 {
+            // Avoid ABI-dependent by-value struct splitting in prototypes.
+            return None;
+        }
+        if defined.contains(base) {
+            // Ghidra's C lexer classifies registered types as TYPE_NAME, so omit the `struct`/`union` tag.
+            return Some(format!("{base} {}", "*".repeat(ptrs)));
+        }
+        return Some(format!("void {}", "*".repeat(ptrs)));
+    }
+    if let Some(rest) = trimmed.strip_prefix("enum ") {
+        let ptrs = rest.matches('*').count();
+        let base = rest.trim_end_matches(['*', ' ']);
+        if defined.contains(base) {
+            return Some(if ptrs > 0 { format!("{base} {}", "*".repeat(ptrs)) } else { base.to_string() });
+        }
+        return Some(if ptrs > 0 { format!("uint4 {}", "*".repeat(ptrs)) } else { "uint4".to_string() });
+    }
+    Some(trimmed.to_string())
+}
+
 impl DebugFn {
-    pub fn declaration(&self, addr: u64, _bits: u32) -> Option<String> {
+    pub fn declaration(&self, addr: u64, _bits: u32, defined: &BTreeSet<String>) -> Option<String> {
         let (ret, params) = self.simple.as_ref()?;
+        let ret = resolve_simple_type(ret, defined)?;
         let mut used = BTreeSet::new();
-        let args: Vec<String> = params
-            .iter()
-            .zip(&self.declared.parameters)
-            .enumerate()
-            .map(|(i, (t, v))| {
-                let ok = !v.name.is_empty()
-                    && v.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && !v.name.as_bytes()[0].is_ascii_digit()
-                    && !RESERVED.contains(&v.name.as_str());
-                let name = if ok && used.insert(v.name.clone()) { v.name.clone() } else { format!("param_{}", i + 1) };
-                format!("{t} {name}")
-            })
-            .collect();
+        let mut args = Vec::with_capacity(params.len());
+        for (i, (t, v)) in params.iter().zip(&self.declared.parameters).enumerate() {
+            let t = resolve_simple_type(t, defined)?;
+            let name = if is_c_ident(&v.name) && used.insert(v.name.clone()) { v.name.clone() } else { format!("param_{}", i + 1) };
+            args.push(format!("{t} {name}"));
+        }
         let args = if args.is_empty() { "void".to_string() } else { args.join(",") };
         Some(format!("extern {ret} fn_{addr:x}({args});"))
     }
@@ -210,9 +248,15 @@ impl<'a> Names<'a, '_> {
                 (format!("enum {}", name.unwrap_or_else(|| "(anonymous)".into())), matches!(size, 1 | 2 | 4 | 8).then(|| format!("uint{size}")))
             }
             gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type => {
-                (format!("struct {}", name.unwrap_or_else(|| "(anonymous)".into())), None)
+                let tag = name.unwrap_or_else(|| "(anonymous)".into());
+                let s = is_c_ident(&tag).then(|| format!("struct {tag}"));
+                (format!("struct {tag}"), s)
             }
-            gimli::DW_TAG_union_type => (format!("union {}", name.unwrap_or_else(|| "(anonymous)".into())), None),
+            gimli::DW_TAG_union_type => {
+                let tag = name.unwrap_or_else(|| "(anonymous)".into());
+                let s = is_c_ident(&tag).then(|| format!("union {tag}"));
+                (format!("union {tag}"), s)
+            }
             gimli::DW_TAG_array_type => {
                 let mut dims = String::new();
                 if let Ok(mut t) = unit.entries_tree(Some(r.offset)) {
@@ -255,11 +299,14 @@ fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
         // Offsets first: the cursor cannot be used while children are read.
         let mut subs = Vec::new();
         let mut records = Vec::new();
+        let mut vars = Vec::new();
         while let Ok(Some(e)) = it.next_dfs() {
             if e.tag() == gimli::DW_TAG_subprogram && e.attr_value(gimli::DW_AT_low_pc).is_some() {
                 subs.push(e.offset());
             } else if is_record(e.tag()) && e.attr_value(gimli::DW_AT_name).is_some() && e.attr_value(gimli::DW_AT_declaration).is_none() {
                 records.push(e.offset());
+            } else if e.tag() == gimli::DW_TAG_variable && e.attr_value(gimli::DW_AT_location).is_some() && e.attr_value(gimli::DW_AT_declaration).is_none() {
+                vars.push(e.offset());
             }
         }
         for o in subs {
@@ -270,6 +317,14 @@ fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
         for o in records {
             if let Some(t) = record(&n, DieRef { unit: u, offset: o }) {
                 info.types.push(t);
+            }
+        }
+        for o in vars {
+            if let Some((addr, g)) = dwarf_global(&n, DieRef { unit: u, offset: o }) {
+                if addr != 0 && p.segment_at(addr).is_some() && !p.is_code(addr) {
+                    p.objects.entry(addr).or_insert((g.name.clone(), g.size));
+                    info.globals.entry(addr).or_insert(g);
+                }
             }
         }
     }
@@ -385,6 +440,39 @@ fn record(n: &Names, r: DieRef) -> Option<TypeDef> {
     Some(t)
 }
 
+fn dwarf_global(n: &Names, r: DieRef) -> Option<(u64, DebugGlobal)> {
+    let unit = n.unit(r.unit);
+    let e = unit.entry(r.offset).ok()?;
+    let addr = match e.attr_value(gimli::DW_AT_location)? {
+        AttributeValue::Exprloc(expr) => {
+            let mut ops = expr.operations(unit.encoding());
+            match ops.next().ok()?? {
+                gimli::Operation::Address { address } if ops.next().ok().flatten().is_none() => address,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let origin = n.reference(r.unit, &e, gimli::DW_AT_specification).or_else(|| n.reference(r.unit, &e, gimli::DW_AT_abstract_origin));
+    let mut name = n.string(r.unit, &e, gimli::DW_AT_name);
+    let mut ty_ref = n.reference(r.unit, &e, gimli::DW_AT_type);
+    if let Some(or) = origin {
+        if let Ok(s) = n.unit(or.unit).entry(or.offset) {
+            name = name.or_else(|| n.string(or.unit, &s, gimli::DW_AT_name));
+            ty_ref = ty_ref.or_else(|| n.reference(or.unit, &s, gimli::DW_AT_type));
+        }
+    }
+    let name = name?;
+    if name.is_empty() {
+        return None;
+    }
+    let ty = n.ty(ty_ref, 0).0;
+    let size = ty_ref
+        .and_then(|tr| n.unit(tr.unit).entry(tr.offset).ok()?.attr_value(gimli::DW_AT_byte_size)?.udata_value())
+        .unwrap_or(0);
+    Some((addr, DebugGlobal { name, ty, size }))
+}
+
 fn pdb_variant(v: pdb2::Variant) -> i64 {
     match v {
         pdb2::Variant::U8(x) => x as i64,
@@ -480,8 +568,16 @@ fn pdb_type(finder: &pdb2::TypeFinder<'_>, idx: pdb2::TypeIndex, bits: u32, dept
             let q = if m.constant { "const " } else { "" };
             (format!("{q}{n}"), s)
         }
-        pdb2::TypeData::Class(c) => (format!("struct {}", c.name.to_string()), None),
-        pdb2::TypeData::Union(u) => (format!("union {}", u.name.to_string()), None),
+        pdb2::TypeData::Class(c) => {
+            let tag = c.name.to_string().into_owned();
+            let s = is_c_ident(&tag).then(|| format!("struct {tag}"));
+            (format!("struct {tag}"), s)
+        }
+        pdb2::TypeData::Union(u) => {
+            let tag = u.name.to_string().into_owned();
+            let s = is_c_ident(&tag).then(|| format!("union {tag}"));
+            (format!("union {tag}"), s)
+        }
         pdb2::TypeData::Enumeration(e) => {
             let sz = pdb_type_size(finder, e.underlying_type, bits, depth + 1).unwrap_or(4);
             (format!("enum {}", e.name.to_string()), matches!(sz, 1 | 2 | 4 | 8).then(|| format!("uint{sz}")))
@@ -708,6 +804,18 @@ fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo
                         }
                     }
                 }
+                SymbolData::Data(data_sym) => {
+                    if let Some(rva) = data_sym.offset.to_rva(&map) {
+                        let addr = base + rva.0 as u64;
+                        let name = data_sym.name.to_string().into_owned();
+                        if !name.is_empty() && !name.starts_with("??_C@") && p.segment_at(addr).is_some() && !p.is_code(addr) {
+                            let ty = pdb_type(&type_finder, data_sym.type_index, p.bits, 0).0;
+                            let size = pdb_type_size(&type_finder, data_sym.type_index, p.bits, 0).unwrap_or(0);
+                            p.objects.entry(addr).or_insert((name.clone(), size));
+                            debug.globals.entry(addr).or_insert(DebugGlobal { name, ty, size });
+                        }
+                    }
+                }
                 SymbolData::ProcedureEnd => {
                     if let Some(done) = active.take() {
                         if p.is_code(done.addr) {
@@ -725,13 +833,36 @@ fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo
     let mut it = globals.iter();
     while let Some(s) = it.next()? {
         if let Ok(d) = s.parse() {
-            let (name, off, size) = match d {
-                SymbolData::Public(s) if s.function => (s.name.to_string(), s.offset, None),
-                SymbolData::Procedure(s) => (s.name.to_string(), s.offset, Some(s.len as u64)),
-                _ => continue,
-            };
-            if let Some(rva) = off.to_rva(&map) {
-                p.seed(base + rva.0 as u64, Some(name.into_owned()), size, "debug_info");
+            match d {
+                SymbolData::Public(s) => {
+                    if let Some(rva) = s.offset.to_rva(&map) {
+                        let addr = base + rva.0 as u64;
+                        let name = s.name.to_string().into_owned();
+                        if s.function {
+                            p.seed(addr, Some(name), None, "debug_info");
+                        } else if !name.is_empty() && !name.starts_with("??_C@") && p.segment_at(addr).is_some() && !p.is_code(addr) {
+                            p.objects.entry(addr).or_insert((name, 0));
+                        }
+                    }
+                }
+                SymbolData::Procedure(s) => {
+                    if let Some(rva) = s.offset.to_rva(&map) {
+                        p.seed(base + rva.0 as u64, Some(s.name.to_string().into_owned()), Some(s.len as u64), "debug_info");
+                    }
+                }
+                SymbolData::Data(d) => {
+                    if let Some(rva) = d.offset.to_rva(&map) {
+                        let addr = base + rva.0 as u64;
+                        let name = d.name.to_string().into_owned();
+                        if !name.is_empty() && !name.starts_with("??_C@") && p.segment_at(addr).is_some() && !p.is_code(addr) {
+                            let ty = pdb_type(&type_finder, d.type_index, p.bits, 0).0;
+                            let size = pdb_type_size(&type_finder, d.type_index, p.bits, 0).unwrap_or(0);
+                            p.objects.entry(addr).or_insert((name.clone(), size));
+                            debug.globals.entry(addr).or_insert(DebugGlobal { name, ty, size });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -808,7 +939,7 @@ mod tests {
         let f = dbg.functions.get(&0x1000).expect("foo resolved across CUs");
         assert_eq!(f.declared.name, "foo");
         assert_eq!(f.declared.returns, "int");
-        assert_eq!(f.declaration(0x1000, 64).as_deref(), Some("extern int4 fn_1000(void);"));
+        assert_eq!(f.declaration(0x1000, 64, &BTreeSet::new()).as_deref(), Some("extern int4 fn_1000(void);"));
     }
 
     #[test]
@@ -817,5 +948,61 @@ mod tests {
         assert_eq!(pdb_variant(pdb2::Variant::U16(42)), 42);
         let f64_p = pdb2::PrimitiveType { kind: pdb2::PrimitiveKind::F64, indirection: None };
         assert_eq!(pdb_primitive(f64_p), ("double", Some("float8"), 8));
+    }
+
+    #[test]
+    fn dwarf_global_variable_extracted() {
+        // Minimal DWARF v4 CU with base_type `int` (4 bytes) and DW_TAG_variable `g_counter` at DW_OP_addr 0x4040.
+        let abbrev: Vec<u8> = vec![
+            1, 0x11, 1, 0, 0, // DW_TAG_compile_unit
+            2, 0x24, 0, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, // DW_TAG_base_type
+            3, 0x34, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x18, 0, 0, // DW_TAG_variable (name:str, type:ref4, location:exprloc)
+            0,
+        ];
+        let mut info_sec = Vec::new();
+        // Placeholder length; filled below.
+        info_sec.extend_from_slice(&0u32.to_le_bytes());
+        info_sec.extend_from_slice(&4u16.to_le_bytes()); // version 4
+        info_sec.extend_from_slice(&0u32.to_le_bytes()); // abbrev_off
+        info_sec.push(8); // addr_size
+        info_sec.push(1); // CU
+        let int_off = info_sec.len() as u32;
+        info_sec.push(2); // base_type
+        info_sec.extend_from_slice(b"int\0");
+        info_sec.push(4); // byte_size
+        info_sec.push(5); // DW_ATE_signed
+        info_sec.push(3); // variable
+        info_sec.extend_from_slice(b"g_counter\0");
+        info_sec.extend_from_slice(&int_off.to_le_bytes());
+        info_sec.push(9); // exprloc len = 1 (DW_OP_addr=0x03) + 8 (u64)
+        info_sec.push(0x03);
+        info_sec.extend_from_slice(&0x4040u64.to_le_bytes());
+        info_sec.push(0); // end CU
+        let unit_len = (info_sec.len() - 4) as u32;
+        info_sec[0..4].copy_from_slice(&unit_len.to_le_bytes());
+
+        let sections = gimli::DwarfSections::load(|id| -> Result<Cow<[u8]>, gimli::Error> {
+            Ok(match id {
+                gimli::SectionId::DebugInfo => Cow::Borrowed(&info_sec),
+                gimli::SectionId::DebugAbbrev => Cow::Borrowed(&abbrev),
+                _ => Cow::Borrowed(&[]),
+            })
+        })
+        .unwrap();
+        let dwarf = sections.borrow(|s| EndianSlice::new(s.as_ref(), RunTimeEndian::Little));
+        let mut p = Program {
+            format: "ELF".into(),
+            arch: "x86_64".into(),
+            bits: 64,
+            segments: vec![crate::image::Segment { addr: 0x4000, size: 128, data: vec![0; 128], write: true, exec: false }],
+            ..Default::default()
+        };
+        let mut dbg = DebugInfo::default();
+        read_dwarf(&dwarf, &mut p, &mut dbg);
+        let g = dbg.globals.get(&0x4040).expect("g_counter extracted");
+        assert_eq!(g.name, "g_counter");
+        assert_eq!(g.ty, "int");
+        assert_eq!(g.size, 4);
+        assert_eq!(p.objects.get(&0x4040).map(|x| x.0.as_str()), Some("g_counter"));
     }
 }

@@ -1,13 +1,13 @@
-Point `binspec` at any binary and get its architecture, interfaces and algorithms as SysML v2, PlantUML, Mermaid, JSON or C-like pseudocode, or compare two binaries semantically with `--diff`. Each file below is the complete program: download the one for your computer and run it.
+Point `binspec` at any binary and get its architecture, interfaces and algorithms as SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, JSON or C-like pseudocode, or compare two binaries semantically with `--diff`. Each file below is the complete program: download the one for your computer and run it.
 
-### Highlights in this release
+### Highlights in v0.3.0
 
-- **Semantic binary diff (`--diff OTHER`)**: compares libraries, sections, imports, exports, data types, globals, and function signatures/bodies (including moved stripped functions) in Markdown or JSON (`binspec-diff/1`).
-- **Format-string variadic argument recovery**: recovers floating-point `printf`/`scanf` arguments on all targets and stack-passed variadic arguments on Apple silicon (`sample.aarch64-macos` now passes replay alongside all other 16 platforms).
-- **Full PDB types and signatures (`--pdb`)**: extracts structs, unions, enums, field offsets, return types, and parameter names/types from TPI/IPI streams.
-- **Data vs. function imports (`kind: "data" | "function"`)**: distinguishes imported data symbols such as `stderr` from callable functions across JSON, SysML v2, PlantUML, and Mermaid.
-- **Mach-O and DWARF fixes**: supports Mach-O `__eh_frame`, `__debug_*`, `__const` pointer tables, `.dSYM` bundles (`--dsym` and automatic discovery), cross-CU DWARF `DW_FORM_ref_addr`, and DWARF 2/3 `DW_OP_plus_uconst` member offsets.
-- **Correctness and hardening**: fixes C-lifter comments/2D arrays/postfix updates, SysML mixed signed/unsigned conversions and step-name collisions, PlantUML C struct links and clipped condition parentheses, `.rodata` string newline/tab truncation, `.fini` naming, RISC-V `gp` phantom globals, `noreturn` preservation, and jump-table warning reporting.
+- **DWARF and PDB type injection into Ghidra**: structs, unions and enums from DWARF and PDB are registered directly into Ghidra's `TypeFactory` (topologically ordered for nested fields) so decompiled functions recover named struct field accesses (`pt->x`, `pt->y`) instead of raw pointer arithmetic.
+- **DWARF and PDB global variable recovery**: extracts `DW_TAG_variable` (`DW_OP_addr`) and PDB `S_GDATA32`/`S_LDATA32` global variable names, types and sizes.
+- **Native WebAssembly v1 lifting**: pure-Rust decoder and structured control-flow lifter turns `.wasm` modules directly into `ir::Model` and every output format without requiring a SLEIGH spec.
+- **Platform accuracy**: adds UTF-16LE wide string extraction and wide `wprintf`/`fwprintf`/`swprintf` format recovery, Win32 32-bit `__stdcall` API prototypes, Mach-O compact `__unwind_info` parsing, Windows ARM64/ARM packed `.pdata`/`.xdata` function lengths, C++ vtable recovery (Itanium `_ZTV*` and MSVC `??_7*`), and `--skip-runtime` CRT filtering.
+- **Performance and scalability**: single-parse binary snapshot handoff to workers (eliminates repeated binary/DWARF/PDB parsing across N workers), streaming work-stealing function discovery with deterministic fixed-point convergence, zero-clone read-only AST walks (`walk_ref`), `HashMap` indexing in SysML emission and import deduplication, Myers `O((N+M)D)` line diff with address-normalized stripped matching and Jaccard similarity fallback, and `--cache` / `--cache-dir` disk caching.
+- **New formats and Rust library crate**: adds Graphviz DOT (`-f dot`), SARIF v2.1.0 (`-f sarif` for both binary analysis and `--diff`), and a public Rust library crate (`src/lib.rs`, `binspec::analyze_file`) with an in-process worker transport.
 
 | System | File |
 |---|---|
