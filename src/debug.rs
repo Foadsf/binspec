@@ -26,6 +26,8 @@ pub struct DebugGlobal {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DebugFn {
     pub declared: Declared,
+    #[serde(default)]
+    pub source: Option<String>,
     /// Return and parameter types in the decompiler's dialect; `None` when one does not fit.
     simple: Option<(String, Vec<String>)>,
 }
@@ -91,7 +93,7 @@ type Unit<'a> = gimli::Unit<R<'a>>;
 
 pub fn read(data: &[u8], p: &mut Program, o: &LoadOptions, pdb: Option<&str>, dsym: Option<&str>, binary_path: Option<&str>) -> Result<DebugInfo> {
     let mut info = DebugInfo::default();
-    if p.language.is_none() || p.format == "raw" {
+    if p.language.is_none() || p.kind == "raw_code" {
         return Ok(info);
     }
     let Some(inner) = crate::image::object_bytes(data, o) else { return Ok(info) };
@@ -350,6 +352,79 @@ fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
     }
 }
 
+fn decl_source(n: &Names, unit_idx: usize, e: &gimli::DebuggingInformationEntry<R>) -> Option<String> {
+    let unit = n.unit(unit_idx);
+    let file_idx = match e.attr_value(gimli::DW_AT_decl_file)? {
+        AttributeValue::FileIndex(i) => Some(i),
+        other => other.udata_value(),
+    }?;
+    let line = e.attr_value(gimli::DW_AT_decl_line).and_then(|v| v.udata_value()).unwrap_or(0);
+    let lp = unit.line_program.as_ref()?;
+    let file = lp.header().file(file_idx)?;
+    let raw = n.dwarf.attr_string(unit, file.path_name()).ok()?;
+    let text = raw.to_string_lossy();
+    let base = text.rsplit(['/', '\\']).next().unwrap_or(text.as_ref());
+    if base.is_empty() {
+        return None;
+    }
+    Some(if line > 0 { format!("{base}:{line}") } else { base.to_string() })
+}
+
+fn collect_dwarf_scope<'a>(
+    n: &Names<'a, '_>,
+    unit_idx: usize,
+    node: gimli::EntriesTreeNode<R<'a>>,
+    locals: &mut Vec<Variable>,
+    seen_locals: &mut BTreeSet<String>,
+    inlined: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    let mut kids = node.children();
+    while let Ok(Some(child)) = kids.next() {
+        let ce = child.entry();
+        match ce.tag() {
+            gimli::DW_TAG_variable => {
+                if ce.attr_value(gimli::DW_AT_external).is_some() || ce.attr_value(gimli::DW_AT_declaration).is_some() {
+                    continue;
+                }
+                let origin = n.reference(unit_idx, ce, gimli::DW_AT_abstract_origin);
+                let orig_entry = origin.and_then(|or| Some((or.unit, n.unit(or.unit).entry(or.offset).ok()?)));
+                let vname = n.string(unit_idx, ce, gimli::DW_AT_name).or_else(|| {
+                    let (ou, oe) = orig_entry.as_ref()?;
+                    n.string(*ou, oe, gimli::DW_AT_name)
+                });
+                let Some(vname) = vname.filter(|s| !s.is_empty()) else { continue };
+                if seen_locals.insert(vname.clone()) {
+                    let tref = n.reference(unit_idx, ce, gimli::DW_AT_type).or_else(|| {
+                        let (ou, oe) = orig_entry.as_ref()?;
+                        n.reference(*ou, oe, gimli::DW_AT_type)
+                    });
+                    let (ty, _) = n.ty(tref, 0);
+                    locals.push(Variable { name: vname, ty });
+                }
+            }
+            gimli::DW_TAG_inlined_subroutine => {
+                let iname = n.string(unit_idx, ce, gimli::DW_AT_name).or_else(|| {
+                    let or = n.reference(unit_idx, ce, gimli::DW_AT_abstract_origin)?;
+                    let oe = n.unit(or.unit).entry(or.offset).ok()?;
+                    n.string(or.unit, &oe, gimli::DW_AT_name)
+                });
+                if let Some(name) = iname.filter(|s| !s.is_empty()) {
+                    inlined.insert(name);
+                }
+                collect_dwarf_scope(n, unit_idx, child, locals, seen_locals, inlined, depth + 1);
+            }
+            gimli::DW_TAG_lexical_block => {
+                collect_dwarf_scope(n, unit_idx, child, locals, seen_locals, inlined, depth + 1);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn function(n: &Names, r: DieRef) -> Option<(u64, Option<u64>, DebugFn)> {
     let unit = n.unit(r.unit);
     let mut tree = unit.entries_tree(Some(r.offset)).ok()?;
@@ -365,43 +440,96 @@ fn function(n: &Names, r: DieRef) -> Option<(u64, Option<u64>, DebugFn)> {
     let origin_ref = n.reference(r.unit, e, gimli::DW_AT_abstract_origin).or_else(|| n.reference(r.unit, e, gimli::DW_AT_specification));
     let mut name = n.string(r.unit, e, gimli::DW_AT_name);
     let mut ret = n.reference(r.unit, e, gimli::DW_AT_type);
+    let mut source = decl_source(n, r.unit, e);
     if let Some(or) = origin_ref {
         if let Ok(s) = n.unit(or.unit).entry(or.offset) {
             name = name.or_else(|| n.string(or.unit, &s, gimli::DW_AT_name));
             ret = ret.or_else(|| n.reference(or.unit, &s, gimli::DW_AT_type));
+            source = source.or_else(|| decl_source(n, or.unit, &s));
         }
     }
     let (returns, rs) = n.ty(ret, 0);
     let mut parameters = Vec::new();
+    let mut locals = Vec::new();
+    let mut seen_locals = BTreeSet::new();
+    let mut inlined = BTreeSet::new();
     let mut simple = Some(Vec::new());
     let mut kids = root.children();
-    while let Ok(Some(c)) = kids.next() {
-        let c = c.entry();
-        if c.tag() == gimli::DW_TAG_unspecified_parameters {
-            simple = None;
+    while let Ok(Some(child)) = kids.next() {
+        let c = child.entry();
+        match c.tag() {
+            gimli::DW_TAG_unspecified_parameters => {
+                simple = None;
+            }
+            gimli::DW_TAG_formal_parameter => {
+                let from_ref = n.reference(r.unit, c, gimli::DW_AT_abstract_origin);
+                let from = from_ref.and_then(|fr| Some((fr.unit, n.unit(fr.unit).entry(fr.offset).ok()?)));
+                let pname = n.string(r.unit, c, gimli::DW_AT_name).or_else(|| {
+                    let (fu, fe) = from.as_ref()?;
+                    n.string(*fu, fe, gimli::DW_AT_name)
+                });
+                let t = n.reference(r.unit, c, gimli::DW_AT_type).or_else(|| {
+                    let (fu, fe) = from.as_ref()?;
+                    n.reference(*fu, fe, gimli::DW_AT_type)
+                });
+                let (ty, s) = n.ty(t, 0);
+                match (s, &mut simple) {
+                    (Some(s), Some(v)) if t.is_some() => v.push(s),
+                    _ => simple = None,
+                }
+                let pname = pname.unwrap_or_default();
+                if !pname.is_empty() {
+                    seen_locals.insert(pname.clone());
+                }
+                parameters.push(Variable { name: pname, ty });
+            }
+            gimli::DW_TAG_variable => {
+                if c.attr_value(gimli::DW_AT_external).is_none() && c.attr_value(gimli::DW_AT_declaration).is_none() {
+                    let origin = n.reference(r.unit, c, gimli::DW_AT_abstract_origin);
+                    let orig_entry = origin.and_then(|or| Some((or.unit, n.unit(or.unit).entry(or.offset).ok()?)));
+                    let vname = n.string(r.unit, c, gimli::DW_AT_name).or_else(|| {
+                        let (ou, oe) = orig_entry.as_ref()?;
+                        n.string(*ou, oe, gimli::DW_AT_name)
+                    });
+                    if let Some(vname) = vname.filter(|s| !s.is_empty()) {
+                        if seen_locals.insert(vname.clone()) {
+                            let tref = n.reference(r.unit, c, gimli::DW_AT_type).or_else(|| {
+                                let (ou, oe) = orig_entry.as_ref()?;
+                                n.reference(*ou, oe, gimli::DW_AT_type)
+                            });
+                            let (ty, _) = n.ty(tref, 0);
+                            locals.push(Variable { name: vname, ty });
+                        }
+                    }
+                }
+            }
+            gimli::DW_TAG_inlined_subroutine => {
+                let iname = n.string(r.unit, c, gimli::DW_AT_name).or_else(|| {
+                    let or = n.reference(r.unit, c, gimli::DW_AT_abstract_origin)?;
+                    let oe = n.unit(or.unit).entry(or.offset).ok()?;
+                    n.string(or.unit, &oe, gimli::DW_AT_name)
+                });
+                if let Some(iname) = iname.filter(|s| !s.is_empty()) {
+                    inlined.insert(iname);
+                }
+                collect_dwarf_scope(n, r.unit, child, &mut locals, &mut seen_locals, &mut inlined, 1);
+            }
+            gimli::DW_TAG_lexical_block => {
+                collect_dwarf_scope(n, r.unit, child, &mut locals, &mut seen_locals, &mut inlined, 1);
+            }
+            _ => {}
         }
-        if c.tag() != gimli::DW_TAG_formal_parameter {
-            continue;
-        }
-        let from_ref = n.reference(r.unit, c, gimli::DW_AT_abstract_origin);
-        let from = from_ref.and_then(|fr| Some((fr.unit, n.unit(fr.unit).entry(fr.offset).ok()?)));
-        let pname = n.string(r.unit, c, gimli::DW_AT_name).or_else(|| {
-            let (fu, fe) = from.as_ref()?;
-            n.string(*fu, fe, gimli::DW_AT_name)
-        });
-        let t = n.reference(r.unit, c, gimli::DW_AT_type).or_else(|| {
-            let (fu, fe) = from.as_ref()?;
-            n.reference(*fu, fe, gimli::DW_AT_type)
-        });
-        let (ty, s) = n.ty(t, 0);
-        match (s, &mut simple) {
-            (Some(s), Some(v)) if t.is_some() => v.push(s),
-            _ => simple = None,
-        }
-        parameters.push(Variable { name: pname.unwrap_or_default(), ty });
     }
     let simple = simple.zip(rs).map(|(p, r)| (r, p));
-    Some((low, size, DebugFn { declared: Declared { name: name?, returns, parameters }, simple }))
+    Some((
+        low,
+        size,
+        DebugFn {
+            declared: Declared { name: name?, returns, parameters, locals, inlined: inlined.into_iter().collect() },
+            source,
+            simple,
+        },
+    ))
 }
 
 fn record(n: &Names, r: DieRef) -> Option<TypeDef> {
@@ -653,6 +781,9 @@ fn pdb_signature(
     is_id: bool,
     name: String,
     param_names: &[String],
+    locals: Vec<Variable>,
+    inlined: Vec<String>,
+    source: Option<String>,
     bits: u32,
 ) -> Option<DebugFn> {
     let proc_type = if is_id {
@@ -697,7 +828,7 @@ fn pdb_signature(
         parameters.push(Variable { name: pname, ty });
     }
     let simple = simple.zip(rs).map(|(p, r)| (r, p));
-    Some(DebugFn { declared: Declared { name, returns, parameters }, simple })
+    Some(DebugFn { declared: Declared { name, returns, parameters, locals, inlined }, source, simple })
 }
 
 fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo) -> Result<()> {
@@ -765,15 +896,21 @@ fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo
         type_index: pdb2::TypeIndex,
         is_id: bool,
         params: Vec<String>,
+        locals: Vec<Variable>,
+        seen_locals: BTreeSet<String>,
+        inlined: BTreeSet<String>,
+        source: Option<String>,
         scope_depth: usize,
     }
 
     let base = f.relative_address_base();
     let map = pdb.address_map()?;
+    let string_table = pdb.string_table().ok();
     let dbi = pdb.debug_information()?;
     let mut modules = dbi.modules()?;
     while let Some(m) = modules.next()? {
         let Some(mi) = pdb.module_info(&m)? else { continue };
+        let line_prog = mi.line_program().ok();
         let mut it = mi.symbols()?;
         let mut active: Option<ActiveProc> = None;
         while let Some(s) = it.next()? {
@@ -791,17 +928,58 @@ fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo
                         let name = proc_sym.name.to_string().into_owned();
                         p.seed(addr, Some(name.clone()), Some(proc_sym.len as u64), "debug_info");
                         let is_id = matches!(raw_kind, S_LPROC32_ID | S_GPROC32_ID | S_LPROC32_DPC_ID);
-                        active = Some(ActiveProc { addr, name, type_index: proc_sym.type_index, is_id, params: Vec::new(), scope_depth: 0 });
+                        let source = line_prog.as_ref().and_then(|lp| {
+                            let mut lines = lp.lines_for_symbol(proc_sym.offset);
+                            let first = lines.next().ok()??;
+                            let finfo = lp.get_file_info(first.file_index).ok()?;
+                            let st = string_table.as_ref()?;
+                            let path = finfo.name.to_string_lossy(st).ok()?;
+                            let bname = path.rsplit(['/', '\\']).next().unwrap_or(path.as_ref());
+                            (!bname.is_empty()).then(|| format!("{bname}:{}", first.line_start))
+                        });
+                        active = Some(ActiveProc {
+                            addr,
+                            name,
+                            type_index: proc_sym.type_index,
+                            is_id,
+                            params: Vec::new(),
+                            locals: Vec::new(),
+                            seen_locals: BTreeSet::new(),
+                            inlined: BTreeSet::new(),
+                            source,
+                            scope_depth: 0,
+                        });
                     }
                 }
                 SymbolData::Local(l) => {
-                    if let Some(a) = active.as_mut().filter(|a| a.scope_depth == 0 && l.flags.isparam) {
-                        a.params.push(l.name.to_string().into_owned());
+                    if let Some(a) = active.as_mut() {
+                        let lname = l.name.to_string().into_owned();
+                        if a.scope_depth == 0 && l.flags.isparam {
+                            a.seen_locals.insert(lname.clone());
+                            a.params.push(lname);
+                        } else if !l.flags.isparam && !lname.is_empty() && a.seen_locals.insert(lname.clone()) {
+                            let ty = pdb_type(&type_finder, l.type_index, p.bits, 0).0;
+                            a.locals.push(Variable { name: lname, ty });
+                        }
                     }
                 }
-                SymbolData::Block(_) | SymbolData::InlineSite(_) => {
+                SymbolData::Block(_) => {
                     if let Some(a) = active.as_mut() {
                         a.scope_depth += 1;
+                    }
+                }
+                SymbolData::InlineSite(site) => {
+                    if let Some(a) = active.as_mut() {
+                        a.scope_depth += 1;
+                        if let Some(iname) = id_finder.as_ref().and_then(|finder| match finder.find(site.inlinee).ok()?.parse().ok()? {
+                            pdb2::IdData::Function(f) => Some(f.name.to_string().into_owned()),
+                            pdb2::IdData::MemberFunction(f) => Some(f.name.to_string().into_owned()),
+                            _ => None,
+                        }) {
+                            if !iname.is_empty() {
+                                a.inlined.insert(iname);
+                            }
+                        }
                     }
                 }
                 SymbolData::ScopeEnd | SymbolData::InlineSiteEnd => {
@@ -810,7 +988,18 @@ fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo
                             a.scope_depth -= 1;
                         } else if let Some(done) = active.take() {
                             if p.is_code(done.addr) {
-                                if let Some(df) = pdb_signature(&type_finder, id_finder.as_ref(), done.type_index, done.is_id, done.name, &done.params, p.bits) {
+                                if let Some(df) = pdb_signature(
+                                    &type_finder,
+                                    id_finder.as_ref(),
+                                    done.type_index,
+                                    done.is_id,
+                                    done.name,
+                                    &done.params,
+                                    done.locals,
+                                    done.inlined.into_iter().collect(),
+                                    done.source,
+                                    p.bits,
+                                ) {
                                     debug.functions.entry(done.addr).or_insert(df);
                                 }
                             }
@@ -832,7 +1021,18 @@ fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo
                 SymbolData::ProcedureEnd => {
                     if let Some(done) = active.take() {
                         if p.is_code(done.addr) {
-                            if let Some(df) = pdb_signature(&type_finder, id_finder.as_ref(), done.type_index, done.is_id, done.name, &done.params, p.bits) {
+                            if let Some(df) = pdb_signature(
+                                &type_finder,
+                                id_finder.as_ref(),
+                                done.type_index,
+                                done.is_id,
+                                done.name,
+                                &done.params,
+                                done.locals,
+                                done.inlined.into_iter().collect(),
+                                done.source,
+                                p.bits,
+                            ) {
                                 debug.functions.entry(done.addr).or_insert(df);
                             }
                         }

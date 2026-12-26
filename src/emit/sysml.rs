@@ -206,9 +206,9 @@ struct Emitter<'a> {
     imports: BTreeMap<String, String>,
     fn_index: std::collections::HashMap<&'a str, usize>,
     import_index: std::collections::HashMap<&'a str, usize>,
-    sizes: std::rc::Rc<BTreeMap<String, u64>>,
-    returns: std::rc::Rc<BTreeMap<String, String>>,
-    fields: std::rc::Rc<lower::FieldMap>,
+    sizes: std::sync::Arc<BTreeMap<String, u64>>,
+    returns: std::sync::Arc<BTreeMap<String, String>>,
+    fields: std::sync::Arc<lower::FieldMap>,
     /// Types the document refers to.
     types: BTreeSet<String>,
     /// Processor primitives and the largest number of arguments seen.
@@ -891,9 +891,9 @@ impl<'a> Emitter<'a> {
             imports: BTreeMap::new(),
             fn_index,
             import_index,
-            sizes: std::rc::Rc::new(m.types.iter().map(|t| (t.name.clone(), t.size)).collect()),
-            returns: std::rc::Rc::new(returns),
-            fields: std::rc::Rc::new(lower::build_field_map(&m.types)),
+            sizes: std::sync::Arc::new(m.types.iter().map(|t| (t.name.clone(), t.size)).collect()),
+            returns: std::sync::Arc::new(returns),
+            fields: std::sync::Arc::new(lower::build_field_map(&m.types)),
             types: BTreeSet::new(),
             primitives: BTreeMap::new(),
             pointer_calls: None,
@@ -974,7 +974,7 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(o, "{pad}}}");
     }
 
-    fn function(&mut self, f: &Function, o: &mut String) {
+    fn function(&mut self, f: &Function, pre: Option<LoweredBody>, o: &mut String) {
         let (extra, used) = self.seen.get(&f.name).copied().unwrap_or_default();
         let pad = "            ";
         let mut lines = vec![format!(
@@ -999,10 +999,19 @@ impl<'a> Emitter<'a> {
         if !flags.is_empty() {
             lines.push(flags.join(" "));
         }
+        if let Some(src) = &f.source {
+            lines.push(format!("Source: {src}."));
+        }
+        if let Some(rec) = &f.recognized {
+            lines.push(format!("Recognized pattern: {rec}."));
+        }
         if let Some(d) = &f.declared {
             let v = |v: &Variable| c::declare(v);
             let ps: Vec<String> = d.parameters.iter().map(v).collect();
             lines.push(format!("Declared as: {}", c::declare(&Variable { name: format!("{}({})", d.name, ps.join(", ")), ty: d.returns.clone() })));
+            if !d.inlined.is_empty() {
+                lines.push(format!("Inlined: {}.", d.inlined.join(", ")));
+            }
         }
         lines.extend(f.warnings.iter().map(|w| format!("Warning: {w}")));
         let name = self.names[&f.name].clone();
@@ -1035,18 +1044,16 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(o, "{pad}out result : {t} {{ doc /* used by callers, although no value was found to be returned */ }}");
         }
         if !f.body.is_empty() {
-            self.body(f, local, pad, o);
+            self.body(f, pre, local, pad, o);
         }
         let _ = writeln!(o, "        }}");
     }
 
-    fn body(&mut self, f: &Function, mut local: Names, pad: &str, o: &mut String) {
-        let (sizes, returns, fields) = (std::rc::Rc::clone(&self.sizes), std::rc::Rc::clone(&self.returns), std::rc::Rc::clone(&self.fields));
-        let vars = f.parameters.iter().chain(&f.locals).chain(&f.globals).map(|v| (v.name.clone(), v.ty.clone())).collect();
-        let mut types = Types { vars, pointer: (self.m.bits as u64 / 8).max(1), sizes: &sizes, returns: &returns, fields: Some(&fields) };
-        let (temps, stmts) = lower::purify(&f.body, &mut types);
-        let nested = lower::nest_returns(stmts.clone());
-        for v in f.locals.iter().chain(&temps) {
+    fn body(&mut self, f: &Function, pre: Option<LoweredBody>, mut local: Names, pad: &str, o: &mut String) {
+        let (sizes, returns, fields) = (std::sync::Arc::clone(&self.sizes), std::sync::Arc::clone(&self.returns), std::sync::Arc::clone(&self.fields));
+        let lowered = pre.unwrap_or_else(|| lower_body(f, (self.m.bits as u64 / 8).max(1), &sizes, &returns, &fields));
+        let types = Types { vars: lowered.vars, pointer: (self.m.bits as u64 / 8).max(1), sizes: &sizes, returns: &returns, fields: Some(&fields) };
+        for v in f.locals.iter().chain(&lowered.temps) {
             let n = local.add(&v.name);
             let shape = v.ty.find('[').filter(|_| lower::is_array(&v.ty));
             let t = self.ty(shape.map_or(&v.ty[..], |i| v.ty[..i].trim_end()));
@@ -1057,14 +1064,40 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(o, "{pad}attribute {n} : {t}{count};");
         }
         let mut b = Body { e: self, types, names: local.map, used: local.used, calls: 0, stores: 0 };
-        if lower::is_structured(&nested, true) && lower::depth(&nested) <= 12 {
-            let _ = writeln!(o, "{pad}first start;");
-            b.structured(&nested, &f.returns, pad.len() / 4, "then ", o);
-            let _ = writeln!(o, "{pad}then done;");
+        if let Some(g) = &lowered.graph {
+            b.graph(g, &f.returns, pad, o);
         } else {
-            b.graph(&lower::graph(&stmts), &f.returns, pad, o);
+            let _ = writeln!(o, "{pad}first start;");
+            b.structured(&lowered.nested, &f.returns, pad.len() / 4, "then ", o);
+            let _ = writeln!(o, "{pad}then done;");
         }
     }
+}
+
+struct LoweredBody {
+    vars: BTreeMap<String, String>,
+    temps: Vec<Variable>,
+    nested: Vec<Stmt>,
+    graph: Option<lower::Graph>,
+}
+
+fn lower_body(
+    f: &Function,
+    pointer: u64,
+    sizes: &BTreeMap<String, u64>,
+    returns: &BTreeMap<String, String>,
+    fields: &lower::FieldMap,
+) -> LoweredBody {
+    let vars = f.parameters.iter().chain(&f.locals).chain(&f.globals).map(|v| (v.name.clone(), v.ty.clone())).collect();
+    let mut types = Types { vars, pointer, sizes, returns, fields: Some(fields) };
+    let (temps, stmts) = lower::purify(&f.body, &mut types);
+    let nested = lower::nest_returns(stmts.clone());
+    let graph = if lower::is_structured(&nested, true) && lower::depth(&nested) <= 12 {
+        None
+    } else {
+        Some(lower::graph(&stmts))
+    };
+    LoweredBody { vars: types.vars, temps, nested, graph }
 }
 
 fn parameter_names(f: &Function) -> Vec<String> {
@@ -1137,9 +1170,42 @@ pub fn render(m: &Model) -> String {
     if !exported.is_empty() {
         let _ = writeln!(program, "        port exports : Exports;");
     }
-    for f in &m.functions {
+    let pointer = (m.bits as u64 / 8).max(1);
+    let mut prelowered: Vec<Option<LoweredBody>> = if m.functions.len() >= 16 {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let n_threads = cores.min(m.functions.len() / 8).max(1);
+        if n_threads > 1 {
+            let chunk = m.functions.len().div_ceil(n_threads);
+            let (sizes, returns, fields) = (&e.sizes, &e.returns, &e.fields);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = m
+                    .functions
+                    .chunks(chunk)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            slice
+                                .iter()
+                                .map(|f| (!f.body.is_empty()).then(|| lower_body(f, pointer, sizes, returns, fields)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(m.functions.len());
+                for h in handles {
+                    all.extend(h.join().expect("sysml lower worker"));
+                }
+                all
+            })
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    for (idx, f) in m.functions.iter().enumerate() {
         let _ = writeln!(program);
-        e.function(f, &mut program);
+        let pre = prelowered.get_mut(idx).and_then(Option::take);
+        e.function(f, pre, &mut program);
     }
     // Functions that were left out, or that are not in this file.
     let described: BTreeSet<&str> = m.functions.iter().map(|f| f.name.as_str()).chain(m.imports.iter().map(|i| i.name.as_str())).collect();
@@ -1345,7 +1411,11 @@ pub fn render(m: &Model) -> String {
             for vt in &m.vtables {
                 let vname = vnames.add(&format!("vtable {}", vt.class));
                 let _ = writeln!(o, "        part {vname} {{");
-                doc(&mut o, "            ", &[format!("C++ virtual method table for {} at {:#x}.", vt.class, vt.address)]);
+                let mut vdoc = vec![format!("C++ virtual method table for {} at {:#x}.", vt.class, vt.address)];
+                if !vt.bases.is_empty() {
+                    vdoc.push(format!("Inherits from: {}.", vt.bases.join(", ")));
+                }
+                doc(&mut o, "            ", &vdoc);
                 for (slot, meth) in vt.methods.iter().enumerate() {
                     if let Some(target) = e.names.get(meth) {
                         let _ = writeln!(o, "            ref action {} : {target};", quote(&format!("slot {slot}")));
@@ -1527,6 +1597,8 @@ mod tests {
         m.functions.push(Function {
             name: "f".into(),
             demangled: None,
+            source: None,
+            recognized: None,
             address: 0x1000,
             size: 16,
             instructions: 4,

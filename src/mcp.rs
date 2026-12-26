@@ -4,25 +4,58 @@
 //! multi-megabyte full specifications into context.
 
 use crate::ir::Model;
-use crate::{analyze, diff, emit, engine, sha256};
+use crate::{analyze, cache, diff, emit, engine, sha256};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Default)]
 pub struct ServerState {
-    cache: HashMap<(String, Option<String>, Option<String>, bool), Model>,
+    cache: HashMap<(String, Option<String>, Option<String>, Option<String>, bool), Model>,
+    disk_cache: Option<PathBuf>,
 }
 
 impl ServerState {
-    fn load_model(&mut self, path: &str, pdb: Option<&str>, dsym: Option<&str>, skip_runtime: bool) -> Result<&Model> {
-        let key = (path.to_string(), pdb.map(String::from), dsym.map(String::from), skip_runtime);
+    pub fn with_disk_cache(dir: Option<PathBuf>) -> Self {
+        Self { cache: HashMap::new(), disk_cache: dir }
+    }
+
+    fn load_model(&mut self, path: &str, pdb: Option<&str>, dsym: Option<&str>, svd: Option<&str>, skip_runtime: bool) -> Result<&Model> {
+        let key = (path.to_string(), pdb.map(String::from), dsym.map(String::from), svd.map(String::from), skip_runtime);
         if !self.cache.contains_key(&key) {
             let bin = Path::new(path);
             let data = std::fs::read(bin).with_context(|| format!("cannot read '{path}'"))?;
+            let bin_sha = sha256(&data);
+            let disk_key = self.disk_cache.as_ref().map(|_| {
+                cache::CacheKey {
+                    binary_sha256: &bin_sha,
+                    pdb_sha256: pdb.map(Path::new).and_then(cache::file_sha256),
+                    dsym_sha256: dsym.map(Path::new).and_then(cache::file_sha256),
+                    svd_sha256: svd.map(Path::new).and_then(cache::file_sha256),
+                    arch: None,
+                    base: 0,
+                    entries: &[],
+                    slice: None,
+                    member: None,
+                    max_insns: 100_000,
+                    max_functions: usize::MAX,
+                    only: &[],
+                    interface_only: false,
+                    data_only: false,
+                    skip_runtime,
+                    scan_prologues: false,
+                }
+                .digest()
+            });
+            if let (Some(dir), Some(dk)) = (&self.disk_cache, &disk_key) {
+                if let Some(hit) = cache::get(dir, dk) {
+                    self.cache.insert(key.clone(), hit);
+                    return Ok(self.cache.get(&key).unwrap());
+                }
+            }
             let full = std::path::absolute(bin)?;
             let full_str = full.to_str().context("path is not valid Unicode")?.to_string();
             let pdb_abs = pdb
@@ -31,15 +64,19 @@ impl ServerState {
             let dsym_abs = dsym
                 .map(|p| std::path::absolute(Path::new(p))?.to_str().map(String::from).context("dsym path is not valid Unicode"))
                 .transpose()?;
+            let svd_abs = svd
+                .map(|p| std::path::absolute(Path::new(p))?.to_str().map(String::from).context("svd path is not valid Unicode"))
+                .transpose()?;
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
             let opts = analyze::Options {
                 job: engine::Job {
                     path: full_str,
                     pdb: pdb_abs,
                     dsym: dsym_abs,
+                    svd: svd_abs,
                     snapshot: None,
                     in_process: false,
-                    sha256: sha256(&data),
+                    sha256: bin_sha,
                     arch: None,
                     base: 0,
                     entries: Vec::new(),
@@ -58,6 +95,9 @@ impl ServerState {
                 quiet: true,
             };
             let m = analyze::analyze(&data, &opts)?;
+            if let (Some(dir), Some(dk)) = (&self.disk_cache, &disk_key) {
+                let _ = cache::put(dir, dk, &m);
+            }
             self.cache.insert(key.clone(), m);
         }
         Ok(self.cache.get(&key).unwrap())
@@ -151,7 +191,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
     match name {
         "analyze_binary" => {
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), bool_arg("skip_runtime"))?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), bool_arg("skip_runtime"))?;
             let complete = m.functions.iter().filter(|f| f.recovery == "complete").count();
             let partial = m.functions.iter().filter(|f| f.recovery == "partial").count();
             let failed = m.functions.iter().filter(|f| f.recovery == "failed").count();
@@ -178,7 +218,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
         }
         "list_functions" => {
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), bool_arg("skip_runtime"))?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), bool_arg("skip_runtime"))?;
             let filter = str_arg("filter").map(|s| s.to_ascii_lowercase());
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 500) as usize;
@@ -201,6 +241,8 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
                     json!({
                         "name": f.name,
                         "demangled": f.demangled,
+                        "source": f.source,
+                        "recognized": f.recognized,
                         "address": format!("{:#x}", f.address),
                         "size": f.size,
                         "instructions": f.instructions,
@@ -217,7 +259,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
             let query = str_arg("function").ok_or_else(|| anyhow!("missing 'function'"))?;
             let fmt = str_arg("format").unwrap_or("c");
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), false)?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false)?;
             let addr_q = crate::parse_number(query.trim_start_matches("fn_")).ok();
             let func = m
                 .functions
@@ -234,7 +276,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
                     single.architecture = m.architecture.clone();
                     single.bits = m.bits;
                     single.endianness = m.endianness;
-                    single.functions.push(serde_json::from_str(&serde_json::to_string(func)?)?);
+                    single.functions.push(func.clone());
                     Ok(emit::mermaid::render(&single))
                 }
                 "sysml" => {
@@ -246,7 +288,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
                     single.bits = m.bits;
                     single.endianness = m.endianness;
                     single.types = m.types.clone();
-                    single.functions.push(serde_json::from_str(&serde_json::to_string(func)?)?);
+                    single.functions.push(func.clone());
                     Ok(emit::sysml::render(&single))
                 }
                 other => Err(anyhow!("unsupported format '{other}'")),
@@ -254,7 +296,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
         }
         "inspect_types" => {
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), false)?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false)?;
             Ok(serde_json::to_string_pretty(&json!({
                 "types": m.types,
                 "globals": m.globals,
@@ -265,9 +307,8 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
             let before = str_arg("before").ok_or_else(|| anyhow!("missing 'before'"))?;
             let after = str_arg("after").ok_or_else(|| anyhow!("missing 'after'"))?;
             let fmt = str_arg("format").unwrap_or("markdown");
-            let a_json = serde_json::to_string(state.load_model(before, str_arg("before_pdb"), None, false)?)?;
-            let a: Model = serde_json::from_str(&a_json)?;
-            let b = state.load_model(after, str_arg("after_pdb"), None, false)?;
+            let a = state.load_model(before, str_arg("before_pdb"), None, None, false)?.clone();
+            let b = state.load_model(after, str_arg("after_pdb"), None, None, false)?;
             let d = diff::compare(&a, b);
             match fmt {
                 "json" => Ok(serde_json::to_string_pretty(&d)?),
@@ -340,7 +381,7 @@ pub fn handle_message(state: &mut ServerState, line: &str) -> Option<String> {
 pub fn serve_stdio() -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
-    let mut state = ServerState::default();
+    let mut state = ServerState::with_disk_cache(cache::default_dir());
     for line in stdin.lock().lines() {
         let line = line?;
         if let Some(reply) = handle_message(&mut state, &line) {

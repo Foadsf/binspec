@@ -99,9 +99,9 @@ The complete output also has:
 
 ## What it reads
 
-- **Files**: ELF, PE, Mach-O (also universal files, `--slice`), WebAssembly (`.wasm` lifted natively), object files, static libraries (`--member`), raw machine code (`--arch`, `--base`, `--entry`). XCOFF is described without function bodies. Anything else is profiled as data: entropy, regions, embedded files, text.
-- **Processors**: all 164 processor variants of Ghidra 12.2 that decompile machine code, plus native WebAssembly v1 lifting; among them x86, ARM, AArch64, MIPS, PowerPC, RISC-V, LoongArch, SPARC, AVR, MSP430, 68000, SuperH, Xtensa, Hexagon, 6502, Z80 and 8051; see `binspec --list-archs`. The tests cover x86, x86_64, ARM, AArch64, MIPS, MIPS64, PowerPC64, RISC-V, LoongArch and WebAssembly; expect more rough edges elsewhere.
-- **Names**: symbol tables, C++, Rust and MSVC name mangling, C++ vtables (`_ZTV*` and `??_7*`), Go `.gopclntab` function tables (even in stripped Go binaries), DWARF (including cross-unit references, global variables, composite types injected into decompilation, DWARF-in-Wasm custom sections, and Mach-O `.dSYM` bundles via `--dsym` or automatic discovery), and PDB files (names, globals, composite types and signatures via `--pdb`).
+- **Files**: ELF, PE, Mach-O (also universal files, `--slice`), WebAssembly (`.wasm` lifted natively, including 128-bit SIMD and multi-value blocks), Intel HEX, Motorola S-Record, object files, static libraries (`--member`), raw machine code (`--arch`, `--base`, `--entry`, `--svd`). XCOFF is described without function bodies. Anything else is profiled as data: entropy, regions, embedded files, text.
+- **Processors**: all 164 processor variants of Ghidra 12.2 that decompile machine code, plus native WebAssembly lifting; among them x86, ARM, AArch64, MIPS, PowerPC, RISC-V, LoongArch, SPARC, AVR, MSP430, 68000, SuperH, Xtensa, Hexagon, 6502, Z80 and 8051; see `binspec --list-archs`. The tests cover x86, x86_64, ARM, AArch64, MIPS, MIPS64, PowerPC64, RISC-V, LoongArch and WebAssembly; expect more rough edges elsewhere.
+- **Names**: symbol tables, C++, Rust and MSVC name mangling, C++ vtables and Itanium RTTI inheritance (`_ZTV*`, `_ZTI*`, `??_7*`), Go `.gopclntab` function tables (even in stripped Go binaries), CMSIS-SVD MMIO peripheral registers (`--svd`), DWARF (including cross-unit references, source `file:line`, non-parameter locals, inlined callees, global variables, composite types injected into decompilation, DWARF-in-Wasm custom sections, and Mach-O `.dSYM` bundles via `--dsym` or automatic discovery), and PDB files (names, source lines, locals, globals, composite types and signatures via `--pdb`).
 
 ## Options
 
@@ -113,6 +113,8 @@ The complete output also has:
 | `--function NAME` | only this function, by name or address; Mermaid then shows its control flow |
 | `--skip-runtime` | omit standard C/C++/OS runtime boilerplate functions |
 | `--scan-prologues` | scan executable segments for function prologues (useful for stripped raw firmware) |
+| `--svd FILE` | annotate memory-mapped peripheral registers from a CMSIS-SVD XML description |
+| `--link FILE` | link companion shared libraries/binaries to resolve cross-module imports and exports (repeatable) |
 | `--cache`, `--cache-dir DIR` | reuse cached analysis models on disk for fast repeat exports and diffs |
 | `--mcp` | run as a stdio Model Context Protocol (MCP) JSON-RPC server for AI agents |
 | `--max-functions N`, `--timeout SECONDS`, `-j JOBS` | limits; default 120 seconds per function, one process per processor core, at most 16 |

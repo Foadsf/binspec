@@ -274,7 +274,7 @@ struct Frame {
     label: String,
     stmts: Vec<Stmt>,
     stack_base: usize,
-    result_var: Option<String>,
+    result_vars: Vec<String>,
     branched: bool,
 }
 
@@ -348,19 +348,23 @@ impl<'a> Lifter<'a> {
         None
     }
 
-    fn block_result(&mut self, r: &mut Reader) -> Result<Option<&'static str>> {
+    fn block_results(&mut self, r: &mut Reader) -> Result<Vec<&'static str>> {
         let bt = r.u8()?;
         match bt {
-            0x40 => Ok(None),
-            0x7f | 0x7e | 0x7d | 0x7c | 0x7b | 0x70 | 0x6f => Ok(Some(ValType::parse(bt).c99())),
+            0x40 => Ok(Vec::new()),
+            0x7f | 0x7e | 0x7d | 0x7c | 0x7b | 0x70 | 0x6f => Ok(vec![ValType::parse(bt).c99()]),
             _ => {
                 // Multi-value / signed LEB128 type index; rewind 1 byte and decode as i32.
                 r.pos -= 1;
                 let idx = r.i32()?;
                 if idx >= 0 {
-                    Ok(self.types.get(idx as usize).and_then(|t| t.results.first()).map(|v| v.c99()))
+                    Ok(self
+                        .types
+                        .get(idx as usize)
+                        .map(|t| t.results.iter().map(|v| v.c99()).collect())
+                        .unwrap_or_default())
                 } else {
-                    Ok(None)
+                    Ok(Vec::new())
                 }
             }
         }
@@ -377,16 +381,17 @@ impl<'a> Lifter<'a> {
         let is_loop = matches!(target.kind, FrameKind::Loop);
         let is_innermost_loop = is_loop && idx + 1 == frames_len;
         let label = target.label.clone();
-        let rvar = target.result_var.clone();
+        let rvars = target.result_vars.clone();
         let mut stmts = Vec::new();
         if is_func {
-            let val = if rvar.is_some() { Some(self.pop()) } else { None };
+            let val = if !rvars.is_empty() { Some(self.pop()) } else { None };
             stmts.push(Stmt::Return(val));
             return stmts;
         }
-        if !is_loop {
-            if let Some(rv) = rvar {
-                let val = self.pop();
+        if !is_loop && !rvars.is_empty() {
+            let mut vals: Vec<Expr> = (0..rvars.len()).map(|_| self.pop()).collect();
+            vals.reverse();
+            for (rv, val) in rvars.into_iter().zip(vals) {
                 stmts.push(Stmt::Assign { target: Expr::Var(rv), value: val });
             }
         }
@@ -461,7 +466,7 @@ impl<'a> Lifter<'a> {
             label: "func_end".into(),
             stmts: Vec::new(),
             stack_base: 0,
-            result_var: ret_ty.map(|_| "__ret".into()),
+            result_vars: ret_ty.map(|_| vec!["__ret".into()]).unwrap_or_default(),
             branched: false,
         });
         let mut r = Reader::new(code);
@@ -479,22 +484,22 @@ impl<'a> Lifter<'a> {
                     }
                     0x01 => {} // nop
                     0x02 => {
-                        let rty = self.block_result(&mut r)?;
-                        let rvar = rty.map(|t| self.fresh_temp(t));
+                        let rtys = self.block_results(&mut r)?;
+                        let rvars = rtys.into_iter().map(|t| self.fresh_temp(t)).collect();
                         let label = self.fresh_label("blk");
-                        self.frames.push(Frame { kind: FrameKind::Block, label, stmts: Vec::new(), stack_base: self.stack.len(), result_var: rvar, branched: false });
+                        self.frames.push(Frame { kind: FrameKind::Block, label, stmts: Vec::new(), stack_base: self.stack.len(), result_vars: rvars, branched: false });
                     }
                     0x03 => {
-                        let rty = self.block_result(&mut r)?;
-                        let rvar = rty.map(|t| self.fresh_temp(t));
+                        let rtys = self.block_results(&mut r)?;
+                        let rvars = rtys.into_iter().map(|t| self.fresh_temp(t)).collect();
                         let label = self.fresh_label("loop");
                         self.decisions += 1;
-                        self.frames.push(Frame { kind: FrameKind::Loop, label, stmts: Vec::new(), stack_base: self.stack.len(), result_var: rvar, branched: false });
+                        self.frames.push(Frame { kind: FrameKind::Loop, label, stmts: Vec::new(), stack_base: self.stack.len(), result_vars: rvars, branched: false });
                     }
                     0x04 => {
-                        let rty = self.block_result(&mut r)?;
+                        let rtys = self.block_results(&mut r)?;
                         let cond = self.pop();
-                        let rvar = rty.map(|t| self.fresh_temp(t));
+                        let rvars = rtys.into_iter().map(|t| self.fresh_temp(t)).collect();
                         let label = self.fresh_label("if");
                         self.decisions += 1;
                         self.frames.push(Frame {
@@ -502,21 +507,24 @@ impl<'a> Lifter<'a> {
                             label,
                             stmts: Vec::new(),
                             stack_base: self.stack.len(),
-                            result_var: rvar,
+                            result_vars: rvars,
                             branched: false,
                         });
                     }
                     0x05 => {
                         // else
-                        let mut save_rvar = None;
-                        if let Some(top) = self.frames.last() {
-                            if top.result_var.is_some() && self.stack.len() > top.stack_base {
-                                save_rvar = top.result_var.clone();
+                        let save_rvars = self
+                            .frames
+                            .last()
+                            .filter(|top| !top.result_vars.is_empty() && self.stack.len() > top.stack_base)
+                            .map(|top| top.result_vars.clone())
+                            .unwrap_or_default();
+                        if !save_rvars.is_empty() {
+                            let mut vals: Vec<Expr> = (0..save_rvars.len()).map(|_| self.pop()).collect();
+                            vals.reverse();
+                            for (rv, val) in save_rvars.into_iter().zip(vals) {
+                                self.emit(Stmt::Assign { target: Expr::Var(rv), value: val });
                             }
-                        }
-                        if let Some(rv) = save_rvar {
-                            let val = self.pop();
-                            self.emit(Stmt::Assign { target: Expr::Var(rv), value: val });
                         }
                         if let Some(top) = self.frames.last_mut() {
                             self.stack.truncate(top.stack_base);
@@ -530,11 +538,14 @@ impl<'a> Lifter<'a> {
                     0x0b => {
                         // end
                         let Some(mut frame) = self.frames.pop() else { return Ok(true) };
-                        let top_val = (self.stack.len() > frame.stack_base).then(|| self.pop());
+                        let avail = self.stack.len().saturating_sub(frame.stack_base);
+                        let take = if frame.result_vars.is_empty() { 0 } else { avail.min(frame.result_vars.len()) };
+                        let mut top_vals: Vec<Expr> = (0..take).map(|_| self.pop()).collect();
+                        top_vals.reverse();
                         self.stack.truncate(frame.stack_base);
                         match frame.kind {
                             FrameKind::Func => {
-                                if let Some(v) = top_val {
+                                if let Some(v) = top_vals.into_iter().next() {
                                     if ret_ty.is_some() {
                                         frame.stmts.push(Stmt::Return(Some(v)));
                                     }
@@ -543,7 +554,7 @@ impl<'a> Lifter<'a> {
                                 return Ok(true);
                             }
                             FrameKind::Block => {
-                                if let (Some(rv), Some(v)) = (&frame.result_var, top_val) {
+                                for (rv, v) in frame.result_vars.iter().zip(top_vals) {
                                     frame.stmts.push(Stmt::Assign { target: Expr::Var(rv.clone()), value: v });
                                 }
                                 for s in frame.stmts {
@@ -552,12 +563,12 @@ impl<'a> Lifter<'a> {
                                 if frame.branched {
                                     self.emit(Stmt::Label(frame.label));
                                 }
-                                if let Some(rv) = frame.result_var {
+                                for rv in frame.result_vars {
                                     self.stack.push(Expr::Var(rv));
                                 }
                             }
                             FrameKind::Loop => {
-                                if let (Some(rv), Some(v)) = (&frame.result_var, top_val) {
+                                for (rv, v) in frame.result_vars.iter().zip(top_vals) {
                                     frame.stmts.push(Stmt::Assign { target: Expr::Var(rv.clone()), value: v });
                                 }
                                 if frame.branched {
@@ -571,12 +582,12 @@ impl<'a> Lifter<'a> {
                                         self.emit(s);
                                     }
                                 }
-                                if let Some(rv) = frame.result_var {
+                                for rv in frame.result_vars {
                                     self.stack.push(Expr::Var(rv));
                                 }
                             }
                             FrameKind::If { cond, then_stmts, in_else } => {
-                                if let (Some(rv), Some(v)) = (&frame.result_var, top_val) {
+                                for (rv, v) in frame.result_vars.iter().zip(top_vals) {
                                     frame.stmts.push(Stmt::Assign { target: Expr::Var(rv.clone()), value: v });
                                 }
                                 let (then, otherwise) = if in_else { (then_stmts, frame.stmts) } else { (frame.stmts, Vec::new()) };
@@ -584,7 +595,7 @@ impl<'a> Lifter<'a> {
                                 if frame.branched {
                                     self.emit(Stmt::Label(frame.label));
                                 }
-                                if let Some(rv) = frame.result_var {
+                                for rv in frame.result_vars {
                                     self.stack.push(Expr::Var(rv));
                                 }
                             }
@@ -933,6 +944,180 @@ impl<'a> Lifter<'a> {
                                 self.raw += 1;
                                 self.emit(Stmt::Raw(format!("wasm_0xfc_{sub}")));
                                 return Ok(true);
+                            }
+                        }
+                    }
+                    0xfd => {
+                        // WebAssembly 128-bit SIMD prefix (all immediates decoded accurately).
+                        let sub = r.u32()?;
+                        match sub {
+                            // v128.load* (memarg: align, offset)
+                            0..=10 | 92 | 93 => {
+                                let _align = r.u32()?;
+                                let offset = r.u32()?;
+                                let base = self.pop();
+                                let addr = if offset == 0 {
+                                    base
+                                } else {
+                                    Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) }
+                                };
+                                let name = match sub {
+                                    0 => "v128_load",
+                                    7 => "v128_load8_splat",
+                                    8 => "v128_load16_splat",
+                                    9 => "v128_load32_splat",
+                                    10 => "v128_load64_splat",
+                                    92 => "v128_load32_zero",
+                                    93 => "v128_load64_zero",
+                                    _ => "v128_load_ext",
+                                };
+                                self.stack.push(Expr::Call(Box::new(Call {
+                                    target: Target::Primitive(name.into()),
+                                    arguments: vec![addr],
+                                })));
+                            }
+                            // v128.store (memarg: align, offset)
+                            11 => {
+                                let _align = r.u32()?;
+                                let offset = r.u32()?;
+                                let val = self.pop();
+                                let base = self.pop();
+                                let addr = if offset == 0 {
+                                    base
+                                } else {
+                                    Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) }
+                                };
+                                self.emit(Stmt::Call(Call {
+                                    target: Target::Primitive("v128_store".into()),
+                                    arguments: vec![addr, val],
+                                }));
+                            }
+                            // v128.const (16-byte literal)
+                            12 => {
+                                let b = r.bytes(16)?;
+                                let lo = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                                let hi = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                                self.stack.push(Expr::Call(Box::new(Call {
+                                    target: Target::Primitive("v128_const".into()),
+                                    arguments: vec![Expr::Int(lo.to_string()), Expr::Int(hi.to_string())],
+                                })));
+                            }
+                            // i8x16.shuffle (16 lane indices)
+                            13 => {
+                                let b = r.bytes(16)?;
+                                let lo = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                                let hi = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                                let rhs = self.pop();
+                                let lhs = self.pop();
+                                self.stack.push(Expr::Call(Box::new(Call {
+                                    target: Target::Primitive("i8x16_shuffle".into()),
+                                    arguments: vec![lhs, rhs, Expr::Int(lo.to_string()), Expr::Int(hi.to_string())],
+                                })));
+                            }
+                            // extract_lane (1-byte lane idx)
+                            21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => {
+                                let lane = r.u8()?;
+                                let vec = self.pop();
+                                self.stack.push(Expr::Call(Box::new(Call {
+                                    target: Target::Primitive("v128_extract_lane".into()),
+                                    arguments: vec![vec, Expr::Int(lane.to_string())],
+                                })));
+                            }
+                            // replace_lane (1-byte lane idx)
+                            23 | 26 | 28 | 30 | 32 | 34 => {
+                                let lane = r.u8()?;
+                                let val = self.pop();
+                                let vec = self.pop();
+                                self.stack.push(Expr::Call(Box::new(Call {
+                                    target: Target::Primitive("v128_replace_lane".into()),
+                                    arguments: vec![vec, Expr::Int(lane.to_string()), val],
+                                })));
+                            }
+                            // v128.load{8,16,32,64}_lane (memarg + 1-byte lane idx)
+                            84..=87 => {
+                                let _align = r.u32()?;
+                                let offset = r.u32()?;
+                                let lane = r.u8()?;
+                                let vec = self.pop();
+                                let base = self.pop();
+                                let addr = if offset == 0 {
+                                    base
+                                } else {
+                                    Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) }
+                                };
+                                self.stack.push(Expr::Call(Box::new(Call {
+                                    target: Target::Primitive("v128_load_lane".into()),
+                                    arguments: vec![addr, vec, Expr::Int(lane.to_string())],
+                                })));
+                            }
+                            // v128.store{8,16,32,64}_lane (memarg + 1-byte lane idx)
+                            88..=91 => {
+                                let _align = r.u32()?;
+                                let offset = r.u32()?;
+                                let lane = r.u8()?;
+                                let vec = self.pop();
+                                let base = self.pop();
+                                let addr = if offset == 0 {
+                                    base
+                                } else {
+                                    Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) }
+                                };
+                                self.emit(Stmt::Call(Call {
+                                    target: Target::Primitive("v128_store_lane".into()),
+                                    arguments: vec![addr, vec, Expr::Int(lane.to_string())],
+                                }));
+                            }
+                            // v128.bitselect (ternary, 0 immediates)
+                            82 => {
+                                let c = self.pop();
+                                let b = self.pop();
+                                let a = self.pop();
+                                self.stack.push(Expr::Call(Box::new(Call {
+                                    target: Target::Primitive("v128_bitselect".into()),
+                                    arguments: vec![a, b, c],
+                                })));
+                            }
+                            // Unary 0-immediate SIMD ops (splats, not, any_true, abs/neg/bitmask/conversions)
+                            15..=20
+                            | 77
+                            | 83
+                            | 94..=106
+                            | 124..=132
+                            | 160..=164
+                            | 192..=196
+                            | 224..=228
+                            | 236..=239
+                            | 248..=255 => {
+                                let name = match sub {
+                                    15 => "i8x16_splat",
+                                    16 => "i16x8_splat",
+                                    17 => "i32x4_splat",
+                                    18 => "i64x2_splat",
+                                    19 => "f32x4_splat",
+                                    20 => "f64x2_splat",
+                                    77 => "v128_not",
+                                    83 => "v128_any_true",
+                                    _ => "v128_unary",
+                                };
+                                self.prim1(name);
+                            }
+                            // Binary 0-immediate SIMD ops (swizzle, comparisons, bitwise, lane arithmetic)
+                            _ => {
+                                let name = match sub {
+                                    14 => "i8x16_swizzle",
+                                    78 => "v128_and",
+                                    79 => "v128_andnot",
+                                    80 => "v128_or",
+                                    81 => "v128_xor",
+                                    110 => "i8x16_add",
+                                    142 => "i16x8_add",
+                                    174 => "i32x4_add",
+                                    206 => "i64x2_add",
+                                    228 => "f32x4_add",
+                                    240 => "f64x2_add",
+                                    _ => "v128_binop",
+                                };
+                                self.prim2(name);
                             }
                         }
                     }
@@ -1324,6 +1509,8 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
         let is_entry = start_fn == Some(fidx as u32) || m.entry_points.contains(&body.file_offset);
         functions.push(Function {
             demangled: crate::analyze::demangle_name(&name),
+            source: None,
+            recognized: None,
             name,
             address: body.file_offset,
             size: body.size,
@@ -1460,6 +1647,7 @@ mod tests {
                 path: String::new(),
                 pdb: None,
                 dsym: None,
+                svd: None,
                 snapshot: None,
                 in_process: false,
                 sha256: String::new(),
@@ -1518,6 +1706,7 @@ mod tests {
                 path: String::new(),
                 pdb: None,
                 dsym: None,
+                svd: None,
                 snapshot: None,
                 in_process: false,
                 sha256: String::new(),
@@ -1542,5 +1731,71 @@ mod tests {
         let disp = m.functions.iter().find(|f| f.name == "dispatch").unwrap();
         assert!(disp.calls_through_pointers);
         assert!(disp.calls.contains(&"target".to_string()), "expected call_indirect target resolved: {:?}", disp.calls);
+    }
+
+    #[test]
+    fn simd_and_multivalue_blocks_lift_cleanly() {
+        // type 0: (i32) -> i32
+        // type 1: () -> (i32, i32)  (multi-value block signature)
+        // func 0 ("simd_add"): v128.const(1..), i32x4.splat(param_1), i32x4.add, i32x4.extract_lane 0
+        // func 1 ("pair_sum"): block (type 1) { i32.const 3; i32.const 4 } i32.add
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        wasm.extend_from_slice(&[1, 11, 2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 2, 0x7f, 0x7f]);
+        wasm.extend_from_slice(&[3, 3, 2, 0, 0]);
+        wasm.extend_from_slice(&[
+            7, 23, 2,
+            8, b's', b'i', b'm', b'd', b'_', b'a', b'd', b'd', 0, 0,
+            8, b'p', b'a', b'i', b'r', b'_', b's', b'u', b'm', 0, 1,
+        ]);
+        // body 0: 0 locals; v128.const (16 bytes); local.get 0; i32x4.splat (0xfd 17); i32x4.add (0xfd 174 = 0xae 0x01); extract_lane 0 (0xfd 27 0); end
+        let mut b0 = vec![0u8, 0xfd, 12];
+        b0.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        b0.extend_from_slice(&[0x20, 0, 0xfd, 17, 0xfd, 0xae, 0x01, 0xfd, 27, 0, 0x0b]);
+        // body 1: 0 locals; block (type=1); i32.const 3; i32.const 4; end; i32.add; end
+        let b1 = vec![0u8, 0x02, 0x01, 0x41, 3, 0x41, 4, 0x0b, 0x6a, 0x0b];
+        wasm.push(10);
+        wasm.push((1 + 1 + b0.len() + 1 + b1.len()) as u8);
+        wasm.push(2);
+        wasm.push(b0.len() as u8);
+        wasm.extend_from_slice(&b0);
+        wasm.push(b1.len() as u8);
+        wasm.extend_from_slice(&b1);
+
+        let mut m = crate::analyze::empty_model();
+        let opts = Options {
+            job: crate::engine::Job {
+                path: String::new(),
+                pdb: None,
+                dsym: None,
+                svd: None,
+                snapshot: None,
+                in_process: false,
+                sha256: String::new(),
+                arch: None,
+                base: 0,
+                entries: Vec::new(),
+                slice: None,
+                member: None,
+                scan_prologues: false,
+                max_insns: 1000,
+            },
+            jobs: 1,
+            timeout: std::time::Duration::from_secs(5),
+            max_functions: usize::MAX,
+            only: Vec::new(),
+            interface_only: false,
+            data_only: false,
+            skip_runtime: false,
+            quiet: true,
+        };
+        lift_module(&wasm, &Program::default(), &opts, &mut m).unwrap();
+        let simd = m.functions.iter().find(|f| f.name == "simd_add").unwrap();
+        assert_eq!(simd.recovery, "complete");
+        let sc = crate::emit::c::function_body(simd);
+        assert!(sc.contains("v128_const") && sc.contains("i32x4_add") && sc.contains("v128_extract_lane"), "{sc}");
+        let pair = m.functions.iter().find(|f| f.name == "pair_sum").unwrap();
+        assert_eq!(pair.recovery, "complete");
+        let pc = crate::emit::c::function_body(pair);
+        assert!(pc.contains("return (t_1 + t_2)") || pc.contains("return t_1 + t_2"), "{pc}");
     }
 }

@@ -265,6 +265,7 @@ pub fn render(m: &Model) -> String {
             }
         }
     }
+    let vt_ids: BTreeMap<&str, usize> = m.vtables.iter().enumerate().map(|(i, vt)| (vt.class.as_str(), i)).collect();
     for (i, vt) in m.vtables.iter().enumerate() {
         let _ = writeln!(o, "class \"vtable: {}\" as vt{i} <<vtable>> {{", text(&vt.class));
         for (slot, meth) in vt.methods.iter().enumerate() {
@@ -273,6 +274,14 @@ pub fn render(m: &Model) -> String {
         let _ = writeln!(o, "}}");
         if let Some(j) = ids.get(vt.class.as_str()) {
             let _ = writeln!(o, "t{j} ..> vt{i} : vtable");
+        }
+        for base in &vt.bases {
+            if let Some(&b) = vt_ids.get(base.as_str()) {
+                let _ = writeln!(o, "vt{b} <|-- vt{i}");
+            }
+            if let (Some(&b), Some(&d)) = (ids.get(base.as_str()), ids.get(vt.class.as_str())) {
+                let _ = writeln!(o, "t{b} <|-- t{d}");
+            }
         }
     }
     let _ = writeln!(o, "@enduml");

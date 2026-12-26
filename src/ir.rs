@@ -109,7 +109,7 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Model {
     #[serde(deserialize_with = "de_static")]
     pub schema: StaticStr,
@@ -162,7 +162,7 @@ pub struct Model {
     pub data: Option<BlobProfile>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Section {
     pub name: String,
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
@@ -175,7 +175,7 @@ pub struct Section {
     pub entropy: f64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Import {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
@@ -194,7 +194,7 @@ pub struct Import {
     pub arity: Option<usize>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Export {
     pub name: String,
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
@@ -205,7 +205,7 @@ pub struct Export {
     pub function: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Member {
     pub name: String,
     pub size: u64,
@@ -216,10 +216,12 @@ pub struct Vtable {
     pub class: String,
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bases: Vec<String>,
     pub methods: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Constant {
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
@@ -229,7 +231,7 @@ pub struct Constant {
     pub bytes: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct GlobalVariable {
     pub name: String,
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
@@ -269,11 +271,16 @@ pub struct Variable {
     pub ty: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Function {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub demangled: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Recognized standard library or CRT pattern (when unnamed in stripped binaries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognized: Option<String>,
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
     pub size: u64,
@@ -324,6 +331,10 @@ pub struct Declared {
     pub returns: String,
     #[serde(default)]
     pub parameters: Vec<Variable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locals: Vec<Variable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inlined: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -400,7 +411,7 @@ pub enum Expr {
     Raw(String),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct BlobProfile {
     pub entropy: f64,
     #[serde(default)]
@@ -411,7 +422,7 @@ pub struct BlobProfile {
     pub strings: Vec<StringRef>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Region {
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub offset: u64,
@@ -420,14 +431,14 @@ pub struct Region {
     pub class: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Signature {
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub offset: u64,
     pub format: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct StringRef {
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,

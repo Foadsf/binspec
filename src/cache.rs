@@ -25,6 +25,7 @@ pub struct CacheKey<'a> {
     pub binary_sha256: &'a str,
     pub pdb_sha256: Option<String>,
     pub dsym_sha256: Option<String>,
+    pub svd_sha256: Option<String>,
     pub arch: Option<&'a str>,
     pub base: u64,
     pub entries: &'a [u64],
@@ -56,6 +57,9 @@ impl CacheKey<'_> {
         }
         if let Some(d) = &self.dsym_sha256 {
             feed(&mut h, "dsym", d);
+        }
+        if let Some(s) = &self.svd_sha256 {
+            feed(&mut h, "svd", s);
         }
         if let Some(a) = self.arch {
             feed(&mut h, "arch", a);
@@ -125,6 +129,7 @@ mod tests {
             binary_sha256: "abc123",
             pdb_sha256: None,
             dsym_sha256: None,
+            svd_sha256: None,
             arch: None,
             base: 0,
             entries: &[],

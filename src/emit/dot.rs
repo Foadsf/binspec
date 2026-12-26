@@ -158,6 +158,8 @@ mod tests {
         m.functions.push(Function {
             name: "main".into(),
             demangled: None,
+            source: None,
+            recognized: None,
             address: 0x1000,
             size: 32,
             instructions: 8,
@@ -179,7 +181,7 @@ mod tests {
             strings: Vec::new(),
             body: Vec::new(),
         });
-        m.vtables.push(Vtable { class: "Shape".into(), address: 0x4000, methods: vec!["main".into()] });
+        m.vtables.push(Vtable { class: "Shape".into(), address: 0x4000, bases: Vec::new(), methods: vec!["main".into()] });
         let out = render(&m);
         assert!(out.starts_with("// ELF executable (x86_64)"));
         assert!(out.contains("digraph binspec {"));

@@ -75,7 +75,13 @@ fn every_platform_yields_the_same_facts() {
 
 #[test]
 fn output_does_not_depend_on_scheduling() {
-    for name in ["sample.x86_64-windows-gnu", "sample.mips-linux-gnueabi", "sample.aarch64-macos", "sample.riscv64-linux-gnu"] {
+    for name in [
+        "sample.x86_64-windows-gnu",
+        "sample.mips-linux-gnueabi",
+        "sample.aarch64-macos",
+        "sample.riscv64-linux-gnu",
+        "unoptimised.x86_64-linux-gnu",
+    ] {
         for format in ["json", "sysml", "plantuml", "mermaid", "c"] {
             let one = text(&fixture(name), &["-f", format, "-j", "1"]);
             assert_eq!(one, text(&fixture(name), &["-f", format, "-j", "7"]), "{name} {format}");
@@ -353,4 +359,67 @@ fn cache_skip_runtime_formats_and_library_api() {
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "binspec");
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
     assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("x86_64"));
+}
+
+#[test]
+fn firmware_ihex_svd_dwarf_source_and_system_linking() {
+    // 1. DWARF source location & non-param locals on unoptimised.x86_64-linux-gnu.
+    let unopt = fixture("unoptimised.x86_64-linux-gnu");
+    let um = json(&unopt, &[]);
+    let crc = um["functions"].as_array().unwrap().iter().find(|f| f["name"] == "crc32").expect("crc32");
+    let src = crc["source"].as_str().expect("DWARF source location on crc32");
+    assert!(src.starts_with("sample.c:"), "unexpected source: {src}");
+    let dlocals = crc["declared"]["locals"].as_array().expect("DWARF non-param locals on crc32");
+    assert!(!dlocals.is_empty(), "expected non-empty declared.locals");
+    let usysml = text(&unopt, &["--function", "crc32", "-f", "sysml"]);
+    assert!(usysml.contains("Source: sample.c:"), "{usysml}");
+
+    // 2. Intel HEX + CMSIS-SVD MMIO register recovery.
+    // x86_64 machine code at 0x00401000:
+    //   mov eax, dword ptr [0x40020000]  (8b 04 25 00 00 02 40)
+    //   add eax, 1                       (83 c0 01)
+    //   mov dword ptr [0x40020000], eax  (89 04 25 00 00 02 40)
+    //   ret                              (c3)
+    let code: [u8; 18] = [
+        0x8b, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40,
+        0x83, 0xc0, 0x01,
+        0x89, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40,
+        0xc3,
+    ];
+    let ihex_line = |rec_type: u8, addr: u16, payload: &[u8]| -> String {
+        let mut bytes = vec![payload.len() as u8, (addr >> 8) as u8, addr as u8, rec_type];
+        bytes.extend_from_slice(payload);
+        let csum = (0u8).wrapping_sub(bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+        bytes.push(csum);
+        format!(":{}\n", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())
+    };
+    let ihex = format!(
+        "{}{}{}{}",
+        ihex_line(0x04, 0x0000, &[0x00, 0x40]),
+        ihex_line(0x00, 0x1000, &code),
+        ihex_line(0x05, 0x0000, &[0x00, 0x40, 0x10, 0x00]),
+        ihex_line(0x01, 0x0000, &[]),
+    );
+    let svd_xml = r#"<device><peripherals><peripheral>
+        <name>GPIOA</name><baseAddress>0x40020000</baseAddress><size>32</size>
+        <registers><register><name>MODER</name><addressOffset>0x0</addressOffset></register></registers>
+    </peripheral></peripherals></device>"#;
+    let hex_file = temporary("mmio_fw.hex", ihex.as_bytes());
+    let svd_file = temporary("mmio_fw.svd", svd_xml.as_bytes());
+    let fm = json(&hex_file, &["--arch", "x86_64", "--svd", svd_file.to_str().unwrap()]);
+    assert_eq!(fm["format"], "Intel HEX");
+    let fc = text(&hex_file, &["--arch", "x86_64", "--svd", svd_file.to_str().unwrap(), "-f", "c"]);
+    assert!(fc.contains("GPIOA_MODER"), "expected CMSIS-SVD MMIO register name in C output:\n{fc}");
+
+    // 3. Multi-binary system linking (--link).
+    let sample = fixture("sample.x86_64-linux-gnu");
+    let sys_json = json(&sample, &["--link", unopt.to_str().unwrap()]);
+    assert_eq!(sys_json["schema"], "binspec-system/1");
+    assert_eq!(sys_json["modules"].as_array().unwrap().len(), 2);
+    let sys_sysml = text(&sample, &["--link", unopt.to_str().unwrap(), "-f", "sysml"]);
+    assert!(sys_sysml.contains("part def LinkedSystem"), "{sys_sysml}");
+    let sys_dot = text(&sample, &["--link", unopt.to_str().unwrap(), "-f", "dot"]);
+    assert!(sys_dot.contains("digraph binspec_system"), "{sys_dot}");
+    let sys_html = text(&sample, &["--link", unopt.to_str().unwrap(), "-f", "html"]);
+    assert!(sys_html.contains("binspec multi-binary system"), "{sys_html}");
 }

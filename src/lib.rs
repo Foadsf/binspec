@@ -12,12 +12,14 @@ pub mod debug;
 pub mod diff;
 pub mod emit;
 pub mod engine;
+pub mod firmware;
 pub mod image;
 pub mod ir;
 pub mod libc;
 pub mod lower;
 pub mod mcp;
 pub mod specs;
+pub mod system;
 pub mod wasm;
 
 use anyhow::{Context, Result};
@@ -48,6 +50,7 @@ pub fn analyze_file(path: &Path) -> Result<ir::Model> {
             path: full_str,
             pdb: None,
             dsym: None,
+            svd: None,
             snapshot: None,
             in_process: true,
             sha256: sha256(&data),

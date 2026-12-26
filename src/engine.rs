@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -442,6 +442,8 @@ pub struct Job {
     pub path: String,
     pub pdb: Option<String>,
     pub dsym: Option<String>,
+    #[serde(default)]
+    pub svd: Option<String>,
     /// Optional pre-parsed binary snapshot written once by the parent so N workers skip re-parsing.
     #[serde(default)]
     pub snapshot: Option<String>,
@@ -602,10 +604,30 @@ pub fn worker_main() -> Result<()> {
     std::thread::Builder::new().stack_size(64 << 20).spawn(worker_loop)?.join().expect("worker thread")
 }
 
+fn write_frame(w: &mut impl Write, payload: &[u8]) -> std::io::Result<()> {
+    w.write_all(&(payload.len() as u32).to_le_bytes())?;
+    w.write_all(payload)?;
+    w.flush()
+}
+
+fn read_frame(r: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(Some(buf))
+}
+
 fn worker_loop() -> Result<()> {
-    let mut lines = std::io::stdin().lock().lines();
-    let mut out = std::io::stdout().lock();
-    let job: Job = serde_json::from_str(&lines.next().context("no job")??)?;
+    let mut input = BufReader::with_capacity(64 * 1024, std::io::stdin().lock());
+    let mut out = BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    let job_bytes = read_frame(&mut input)?.context("no job")?;
+    let job: Job = serde_json::from_slice(&job_bytes)?;
     let specs = Specs::open()?;
     let (p, debug) = if let Some(snap) = &job.snapshot {
         read_snapshot(snap)?
@@ -616,21 +638,32 @@ fn worker_loop() -> Result<()> {
         }
         let Loaded::Program(p) = crate::image::load(&data, &specs, &job.options())? else { bail!("not a program") };
         let mut p = *p;
-        let debug = crate::debug::read(&data, &mut p, &job.options(), job.pdb.as_deref(), job.dsym.as_deref(), Some(&job.path))?;
+        let mut debug = crate::debug::read(&data, &mut p, &job.options(), job.pdb.as_deref(), job.dsym.as_deref(), Some(&job.path))?;
+        if let Some(svd_path) = job.svd.as_deref() {
+            let xml = std::fs::read_to_string(svd_path)?;
+            for reg in crate::firmware::parse_svd(&xml)? {
+                p.objects.entry(reg.addr).or_insert((reg.name.clone(), reg.size_bytes));
+                debug.globals.entry(reg.addr).or_insert(crate::debug::DebugGlobal {
+                    name: reg.name,
+                    ty: crate::firmware::svd_c_type(reg.size_bytes).into(),
+                    size: reg.size_bytes,
+                });
+            }
+        }
         (p, debug)
     };
     let engine = Engine::new(&p, &debug, &specs);
     match &engine {
-        Ok(_) => writeln!(out, "ready")?,
+        Ok(_) => write_frame(&mut out, b"ready")?,
         Err(e) => {
-            writeln!(out, "error {}", format!("{e:#}").replace('\n', " "))?;
+            let msg = format!("error {}", format!("{e:#}").replace('\n', " "));
+            write_frame(&mut out, msg.as_bytes())?;
             return Ok(());
         }
     }
-    out.flush()?;
     let engine = engine?;
-    for l in lines {
-        match serde_json::from_str(&l?)? {
+    while let Some(frame) = read_frame(&mut input)? {
+        match serde_json::from_slice(&frame)? {
             Request::Know(ks) => {
                 for k in ks {
                     engine.function(&k, true)?;
@@ -644,16 +677,15 @@ fn worker_loop() -> Result<()> {
 }
 
 fn answer(out: &mut impl Write, r: Output) -> Result<()> {
-    serde_json::to_writer(&mut *out, &r)?;
-    out.write_all(b"\n")?;
-    Ok(out.flush()?)
+    let payload = serde_json::to_vec(&r)?;
+    Ok(write_frame(out, &payload)?)
 }
 
 enum WorkerTransport {
     Subprocess {
         child: Child,
-        stdin: ChildStdin,
-        lines: Receiver<String>,
+        stdin: BufWriter<ChildStdin>,
+        frames: Receiver<Vec<u8>>,
     },
     InProcess {
         tx: Option<Sender<Request>>,
@@ -696,22 +728,25 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()
             .context("cannot start a worker process")?;
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let (tx, lines) = channel();
+        let mut stdin = BufWriter::with_capacity(64 * 1024, child.stdin.take().unwrap());
+        let mut stdout = BufReader::with_capacity(64 * 1024, child.stdout.take().unwrap());
+        let (tx, frames) = channel();
         std::thread::spawn(move || {
-            for l in stdout.lines().map_while(Result::ok) {
-                if tx.send(l).is_err() {
+            while let Ok(Some(frame)) = read_frame(&mut stdout) {
+                if tx.send(frame).is_err() {
                     break;
                 }
             }
         });
-        writeln!(stdin, "{}", serde_json::to_string(job)?)?;
-        let w = Worker { transport: WorkerTransport::Subprocess { child, stdin, lines }, told: 0 };
-        let WorkerTransport::Subprocess { lines, .. } = &w.transport else { unreachable!() };
-        match lines.recv_timeout(Duration::from_secs(300)) {
-            Ok(l) if l == "ready" => Ok(w),
-            Ok(l) => bail!("{}", l.trim_start_matches("error ")),
+        write_frame(&mut stdin, &serde_json::to_vec(job)?)?;
+        let w = Worker { transport: WorkerTransport::Subprocess { child, stdin, frames }, told: 0 };
+        let WorkerTransport::Subprocess { frames, .. } = &w.transport else { unreachable!() };
+        match frames.recv_timeout(Duration::from_secs(300)) {
+            Ok(b) if b == b"ready" => Ok(w),
+            Ok(b) => {
+                let s = String::from_utf8_lossy(&b);
+                bail!("{}", s.trim_start_matches("error "))
+            }
             Err(_) => bail!("the decompiler did not start"),
         }
     }
@@ -792,17 +827,17 @@ impl Worker {
     fn run_delta(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
         let crash = "the decompiler crashed on this function";
         match &mut self.transport {
-            WorkerTransport::Subprocess { stdin, lines, .. } => {
+            WorkerTransport::Subprocess { stdin, frames, .. } => {
                 if !delta.is_empty() {
-                    let s = serde_json::to_string(&Request::Know(delta.to_vec())).map_err(|_| crash)?;
-                    writeln!(stdin, "{s}").and_then(|_| stdin.flush()).map_err(|_| crash)?;
+                    let payload = serde_json::to_vec(&Request::Know(delta.to_vec())).map_err(|_| crash)?;
+                    write_frame(stdin, &payload).map_err(|_| crash)?;
                     self.told += delta.len();
                 }
                 let req = if stub { Request::Stub(addr) } else { Request::Run(addr) };
-                let s = serde_json::to_string(&req).map_err(|_| crash)?;
-                writeln!(stdin, "{s}").and_then(|_| stdin.flush()).map_err(|_| crash)?;
-                match lines.recv_timeout(limit) {
-                    Ok(l) => serde_json::from_str(&l).map_err(|_| "unreadable decompiler answer"),
+                let payload = serde_json::to_vec(&req).map_err(|_| crash)?;
+                write_frame(stdin, &payload).map_err(|_| crash)?;
+                match frames.recv_timeout(limit) {
+                    Ok(b) => serde_json::from_slice(&b).map_err(|_| "unreadable decompiler answer"),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("time limit reached (raise it with --timeout)"),
                     Err(_) => Err(crash),
                 }

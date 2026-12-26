@@ -901,6 +901,8 @@ mod tests {
         Function {
             name: name.into(),
             demangled: None,
+            source: None,
+            recognized: None,
             address: addr,
             size: 16,
             instructions: 4,

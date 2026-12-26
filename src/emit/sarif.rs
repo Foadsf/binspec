@@ -266,6 +266,8 @@ mod tests {
         m.functions.push(Function {
             name: "dispatch".into(),
             demangled: None,
+            source: None,
+            recognized: None,
             address: 0x2000,
             size: 16,
             instructions: 4,

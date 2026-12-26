@@ -136,9 +136,26 @@ pub fn render_model(m: &Model) -> String {
             }
             let _ = writeln!(
                 o,
-                "<p>Address <code>{:#x}</code> | {} bytes | {} instructions | complexity {} | found by <code>{}</code> | recovery <span class=\"badge {}\">{}</span></p>",
-                f.address, f.size, f.instructions, f.cyclomatic_complexity, f.found_by, f.recovery, f.recovery
+                "<p>Address <code>{:#x}</code> | {} bytes | {} instructions | complexity {} | found by <code>{}</code> | recovery <span class=\"badge {}\">{}</span>{}{}</p>",
+                f.address,
+                f.size,
+                f.instructions,
+                f.cyclomatic_complexity,
+                f.found_by,
+                f.recovery,
+                f.recovery,
+                f.source.as_ref().map_or(String::new(), |s| format!(" | source <code>{}</code>", esc(s))),
+                f.recognized.as_ref().map_or(String::new(), |r| format!(" | pattern <code>{}</code>", esc(r)))
             );
+            if let Some(d) = &f.declared {
+                if !d.locals.is_empty() {
+                    let ls: Vec<String> = d.locals.iter().map(|v| format!("{} {}", v.ty, v.name)).collect();
+                    let _ = writeln!(o, "<p><strong>Debug locals:</strong> <code>{}</code></p>", esc(&ls.join(", ")));
+                }
+                if !d.inlined.is_empty() {
+                    let _ = writeln!(o, "<p><strong>Inlined:</strong> <code>{}</code></p>", esc(&d.inlined.join(", ")));
+                }
+            }
             if !f.calls.is_empty() {
                 let _ = writeln!(o, "<p><strong>Calls:</strong> <code>{}</code></p>", esc(&f.calls.join(", ")));
             }
@@ -219,12 +236,13 @@ pub fn render_model(m: &Model) -> String {
         let _ = writeln!(o, "</tbody></table>");
     }
     if !m.vtables.is_empty() {
-        let _ = writeln!(o, "<h3>C++ Virtual Method Tables ({})</h3><table><thead><tr><th>Class</th><th>Address</th><th>Methods</th></tr></thead><tbody>", m.vtables.len());
+        let _ = writeln!(o, "<h3>C++ Virtual Method Tables ({})</h3><table><thead><tr><th>Class</th><th>Bases</th><th>Address</th><th>Methods</th></tr></thead><tbody>", m.vtables.len());
         for vt in &m.vtables {
             let _ = writeln!(
                 o,
-                "<tr><td><code>{}</code></td><td><code>{:#x}</code></td><td><code>{}</code></td></tr>",
+                "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{:#x}</code></td><td><code>{}</code></td></tr>",
                 esc(&vt.class),
+                esc(&vt.bases.join(", ")),
                 vt.address,
                 esc(&vt.methods.join(", "))
             );

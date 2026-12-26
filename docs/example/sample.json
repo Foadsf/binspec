@@ -1,6 +1,6 @@
 {
   "schema": "binspec/1",
-  "generator": "binspec 0.4.0",
+  "generator": "binspec 0.5.0",
   "sha256": "55ff20bcd3962cc8a40c62cdc9b04c403ceba8902bf5a3caec162050882a0aad",
   "size": 6520,
   "kind": "executable",
@@ -387,6 +387,7 @@
   "functions": [
     {
       "name": "entry",
+      "recognized": "crt:start",
       "address": "0x1001c40",
       "size": 43,
       "instructions": 12,

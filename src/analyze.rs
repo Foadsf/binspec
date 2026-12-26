@@ -67,7 +67,14 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
         Loaded::Data => {
             m.data = Some(blob::profile(data));
             if !o.data_only {
-                m.diagnostics.push("not a recognised program; use --arch (and --base) if this is raw machine code".into());
+                if let Some(fw) = crate::firmware::parse_container(data) {
+                    m.diagnostics.push(format!(
+                        "{} firmware image detected; pass --arch (for example --arch arm-cortex) to analyse",
+                        fw.format
+                    ));
+                } else {
+                    m.diagnostics.push("not a recognised program; use --arch (and --base) if this is raw machine code".into());
+                }
             }
         }
         Loaded::Archive(members) => {
@@ -96,7 +103,21 @@ struct Discovery {
 }
 
 fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Model) -> Result<()> {
-    let info = debug::read(data, &mut p, &o.job.options(), o.job.pdb.as_deref(), o.job.dsym.as_deref(), Some(&o.job.path))?;
+    let mut info = debug::read(data, &mut p, &o.job.options(), o.job.pdb.as_deref(), o.job.dsym.as_deref(), Some(&o.job.path))?;
+    if let Some(svd_path) = o.job.svd.as_deref() {
+        let xml = std::fs::read_to_string(svd_path).map_err(|e| anyhow::anyhow!("cannot read SVD '{svd_path}': {e}"))?;
+        let regs = crate::firmware::parse_svd(&xml)?;
+        let count = regs.len();
+        for reg in regs {
+            p.objects.entry(reg.addr).or_insert((reg.name.clone(), reg.size_bytes));
+            info.globals.entry(reg.addr).or_insert(crate::debug::DebugGlobal {
+                name: reg.name,
+                ty: crate::firmware::svd_c_type(reg.size_bytes).into(),
+                size: reg.size_bytes,
+            });
+        }
+        p.notes.push(format!("loaded {count} MMIO peripheral registers from CMSIS-SVD"));
+    }
     m.kind = p.kind.into();
     m.format = p.format.clone();
     m.os = p.os.clone();
@@ -639,7 +660,7 @@ fn header(code: &str, addr: u64) -> Option<String> {
 fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<u64> {
     let mut v = Vec::new();
     if let Some(l) = f.and_then(|f| f.lifted.as_ref()) {
-        if p.format == "raw" {
+        if p.kind == "raw_code" {
             return v; // small addresses are indistinguishable from numbers
         }
         let mask = if p.arch == "arm" { !1 } else { !0 };
@@ -775,7 +796,7 @@ impl Resolver<'_> {
                 },
                 _ => return,
             },
-            Expr::Int(n) if self.p.format != "raw" => {
+            Expr::Int(n) if self.p.kind != "raw_code" => {
                 let mut a: u64 = n.parse().unwrap_or(0);
                 if a < 0x1000 {
                     return;
@@ -998,8 +1019,59 @@ const NOISE: &[&str] = &["Globals starting with '_'", "Subroutine does not retur
 
 const PARTIAL: &[&str] = &["Bad instruction", "jumptable", "Unimplemented", "Truncating", "too many", "Unable to", "Heritage"];
 
-fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>)> {
+fn rtti_bases(p: &Program, rtti_addr: u64, ptr: usize, rtti_names: &BTreeMap<u64, String>) -> Vec<String> {
+    let mut bases = Vec::new();
+    let ptr_u = ptr as u64;
+    // Itanium __si_class_type_info: { vptr, __type_name, __base_type } -> base RTTI at +2*ptr.
+    if let Some(base_ptr) = p.read(rtti_addr.saturating_add(2 * ptr_u), ptr) {
+        if base_ptr != 0 && base_ptr != rtti_addr {
+            if let Some(bname) = rtti_names.get(&base_ptr) {
+                bases.push(bname.clone());
+                return bases;
+            }
+        }
+    }
+    // Itanium __vmi_class_type_info: { vptr, __type_name, uint32 flags, uint32 base_count, __base_class_type_info[] }
+    // where each __base_class_type_info is { const __class_type_info *__base_type, long __offset_flags } (2*ptr).
+    if let Some(count) = p.read(rtti_addr.saturating_add(2 * ptr_u + 4), 4) {
+        if (1..=16).contains(&count) {
+            let array_base = rtti_addr.saturating_add(2 * ptr_u + 8);
+            let mut found = Vec::with_capacity(count as usize);
+            let mut all_valid = true;
+            for k in 0..count {
+                let entry_addr = array_base.saturating_add(k * 2 * ptr_u);
+                if let Some(bp) = p.read(entry_addr, ptr) {
+                    if bp != 0 && bp != rtti_addr {
+                        if let Some(bname) = rtti_names.get(&bp) {
+                            found.push(bname.clone());
+                            continue;
+                        }
+                    }
+                }
+                all_valid = false;
+                break;
+            }
+            if all_valid && !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    bases
+}
+
+fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>, Vec<String>)> {
     let ptr = (p.bits / 8).max(4) as usize;
+    let mut rtti_names: BTreeMap<u64, String> = BTreeMap::new();
+    let mut rtti_by_suffix: BTreeMap<String, u64> = BTreeMap::new();
+    for (&addr, (name, _)) in &p.objects {
+        if let Some(suffix) = name.strip_prefix("_ZTI").or_else(|| name.strip_prefix("__ZTI")) {
+            let clean = demangle(name)
+                .map(|d| d.strip_prefix("typeinfo for ").unwrap_or(&d).to_string())
+                .unwrap_or_else(|| name.clone());
+            rtti_names.insert(addr, clean);
+            rtti_by_suffix.insert(suffix.to_string(), addr);
+        }
+    }
     let mut found = Vec::new();
     let candidates: Vec<(u64, String, u64)> = p
         .objects
@@ -1021,7 +1093,20 @@ fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>)> {
                     .unwrap_or(&d);
                 s.strip_prefix("const ").unwrap_or(s).to_string()
             })
-            .unwrap_or(raw);
+            .unwrap_or_else(|| raw.clone());
+        let bases = if is_itanium {
+            let rtti_ptr = p
+                .read(addr.saturating_add(ptr as u64), ptr)
+                .filter(|&a| a != 0 && rtti_names.contains_key(&a))
+                .or_else(|| {
+                    raw.strip_prefix("_ZTV")
+                        .or_else(|| raw.strip_prefix("__ZTV"))
+                        .and_then(|suf| rtti_by_suffix.get(suf).copied())
+                });
+            rtti_ptr.map(|a| rtti_bases(p, a, ptr, &rtti_names)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let start = if is_itanium { addr.saturating_add((2 * ptr) as u64) } else { addr };
         let limit = if size > 0 { addr.saturating_add(size) } else { start.saturating_add((64 * ptr) as u64) };
         let mut methods = Vec::new();
@@ -1037,7 +1122,7 @@ fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>)> {
             cur = cur.saturating_add(ptr as u64);
         }
         if !methods.is_empty() {
-            found.push((class, addr, methods));
+            found.push((class, addr, methods, bases));
         }
     }
     found
@@ -1093,13 +1178,118 @@ fn is_runtime_boilerplate(name: &str) -> bool {
     PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+fn classify_static_pattern(f: &Function) -> Option<&'static str> {
+    if f.entry_point
+        && f.name != "main"
+        && f.uses.iter().any(|u| matches!(u.as_str(), "__libc_start_main" | "__uClibc_main" | "__libc_start1"))
+    {
+        return Some("crt:start");
+    }
+    if !f.name.starts_with("fn_") || f.declared.is_some() || f.recovery != "complete" || f.body.is_empty() {
+        return None;
+    }
+    if f.size <= 96 && f.uses.iter().any(|u| u == "__cxa_finalize") {
+        return Some("crt:global_dtors");
+    }
+    if !f.calls.is_empty() || !f.uses.is_empty() || f.calls_through_pointers {
+        return None;
+    }
+    let mut has_loop = false;
+    let mut deref_stores = 0usize;
+    let mut deref_loads = 0usize;
+    let mut byte_derefs = 0usize;
+    let mut compares_zero = false;
+    let mut has_bitshift_or_xor = false;
+    fn inspect_stmts(
+        stmts: &[Stmt],
+        has_loop: &mut bool,
+        deref_stores: &mut usize,
+        deref_loads: &mut usize,
+        byte_derefs: &mut usize,
+        compares_zero: &mut bool,
+        has_bitshift_or_xor: &mut bool,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::While { body, condition } | Stmt::DoWhile { body, condition } => {
+                    *has_loop = true;
+                    inspect_expr(condition, deref_loads, byte_derefs, compares_zero, has_bitshift_or_xor);
+                    inspect_stmts(body, has_loop, deref_stores, deref_loads, byte_derefs, compares_zero, has_bitshift_or_xor);
+                }
+                Stmt::If { condition, then, otherwise } => {
+                    inspect_expr(condition, deref_loads, byte_derefs, compares_zero, has_bitshift_or_xor);
+                    inspect_stmts(then, has_loop, deref_stores, deref_loads, byte_derefs, compares_zero, has_bitshift_or_xor);
+                    inspect_stmts(otherwise, has_loop, deref_stores, deref_loads, byte_derefs, compares_zero, has_bitshift_or_xor);
+                }
+                Stmt::Assign { target, value } => {
+                    if matches!(target, Expr::Deref(_) | Expr::Index { .. }) {
+                        *deref_stores += 1;
+                    }
+                    inspect_expr(value, deref_loads, byte_derefs, compares_zero, has_bitshift_or_xor);
+                }
+                Stmt::Return(Some(e)) => {
+                    inspect_expr(e, deref_loads, byte_derefs, compares_zero, has_bitshift_or_xor);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn inspect_expr(
+        e: &Expr,
+        deref_loads: &mut usize,
+        byte_derefs: &mut usize,
+        compares_zero: &mut bool,
+        has_bitshift_or_xor: &mut bool,
+    ) {
+        walk_expr_ref(
+            e,
+            &mut |x| match x {
+                Expr::Deref(inner) => {
+                    *deref_loads += 1;
+                    if let Expr::Cast { to, .. } = &**inner {
+                        if to.contains("char") || to.contains("int8") || to.contains("byte") {
+                            *byte_derefs += 1;
+                        }
+                    }
+                }
+                Expr::Index { .. } => *deref_loads += 1,
+                Expr::Binary { op: "==" | "!=", left, right } => {
+                    if matches!(&**left, Expr::Int(v) if v == "0") || matches!(&**right, Expr::Int(v) if v == "0") {
+                        *compares_zero = true;
+                    }
+                }
+                Expr::Binary { op: "^" | "<<" | ">>", .. } => *has_bitshift_or_xor = true,
+                _ => {}
+            },
+            &mut |_| {},
+        );
+    }
+    inspect_stmts(&f.body, &mut has_loop, &mut deref_stores, &mut deref_loads, &mut byte_derefs, &mut compares_zero, &mut has_bitshift_or_xor);
+    if !has_loop || has_bitshift_or_xor {
+        return None;
+    }
+    let is_int_ret = !matches!(f.returns.as_str(), "void" | "float" | "double");
+    let first_is_ptr = f.parameters.first().is_some_and(|p| p.ty.contains('*'));
+    if f.parameters.len() == 1 && first_is_ptr && is_int_ret && deref_stores == 0 && deref_loads >= 1 && compares_zero && f.size <= 128 {
+        return Some("libc:strlen");
+    }
+    if f.parameters.len() == 3 && first_is_ptr && deref_stores >= 1 && deref_loads == 0 && f.size <= 192 {
+        return Some("libc:memset");
+    }
+    if f.parameters.len() == 3 && first_is_ptr && deref_stores >= 1 && deref_loads >= 1 && !compares_zero && f.size <= 256 {
+        return Some("libc:memcpy");
+    }
+    if f.parameters.len() == 2 && first_is_ptr && is_int_ret && deref_stores == 0 && deref_loads >= 2 && (byte_derefs >= 1 || compares_zero) && f.size <= 192 {
+        return Some("libc:strcmp");
+    }
+    None
+}
+
 fn filter_runtime_functions(m: &mut Model) {
     let before = m.functions.len();
     m.functions.retain(|f| {
-        let stripped_crt_entry = f.entry_point
-            && f.name != "main"
-            && f.uses.iter().any(|u| matches!(u.as_str(), "__libc_start_main" | "__uClibc_main" | "__libc_start1"));
-        !is_runtime_boilerplate(&f.name) && !stripped_crt_entry
+        let crt_pattern = f.recognized.as_deref().is_some_and(|r| r.starts_with("crt:"));
+        !is_runtime_boilerplate(&f.name) && !crt_pattern
     });
     let removed = before.saturating_sub(m.functions.len());
     if removed > 0 {
@@ -1107,7 +1297,7 @@ fn filter_runtime_functions(m: &mut Model) {
     }
 }
 
-fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model, vtable_slots: &[(String, u64, Vec<u64>)]) {
+fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model, vtable_slots: &[(String, u64, Vec<u64>, Vec<String>)]) {
     // `main` as handed to the C runtime.
     let mut main = None;
     let ext: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
@@ -1191,8 +1381,14 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     for (&addr, g) in &info.globals {
         addresses.entry(g.name.clone()).or_insert(addr);
     }
-    for a in addrs {
-        let f = d.done.remove(&a).unwrap();
+    struct AssembledFn {
+        func: Function,
+        arity: BTreeMap<String, usize>,
+        globals: BTreeMap<String, BTreeMap<String, usize>>,
+        tables: BTreeSet<u64>,
+        addresses: BTreeMap<String, u64>,
+    }
+    let build_one = |a: u64, f: Found| -> AssembledFn {
         let mut out = f.out;
         let mut body = Vec::new();
         let (mut returns, mut parameters, mut locals, mut raw) = ("unknown".to_string(), Vec::new(), Vec::new(), 0);
@@ -1220,10 +1416,13 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         let vars: BTreeSet<&str> = parameters.iter().chain(&locals).map(|v: &Variable| v.name.as_str()).collect();
         let (mut calls, mut uses, mut strings) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut touched = BTreeSet::new();
+        let mut local_arity: BTreeMap<String, usize> = BTreeMap::new();
+        let mut local_tables: BTreeSet<u64> = BTreeSet::new();
+        let mut local_addresses: BTreeMap<String, u64> = BTreeMap::new();
         walk(
             &mut body,
             &mut |e| {
-                r.fix(e, &vars, &mut addresses);
+                r.fix(e, &vars, &mut local_addresses);
                 if let Expr::Text(t) = e {
                     strings.insert(t.clone());
                 }
@@ -1231,7 +1430,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                     touched.insert(n.clone());
                 }
                 if let Expr::Int(n) = e {
-                    tables.extend(n.parse::<u64>().ok().and_then(|a| p.table_near(a)));
+                    local_tables.extend(n.parse::<u64>().ok().and_then(|a| p.table_near(a)));
                 }
             },
             &mut |c| {
@@ -1243,7 +1442,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                             Target::Function(n)
                         }
                         Callee::Import(n) => {
-                            let k = arity.entry(n.clone()).or_default();
+                            let k = local_arity.entry(n.clone()).or_default();
                             *k = (*k).max(c.arguments.len());
                             uses.insert(n.clone());
                             Target::Import(n)
@@ -1258,16 +1457,17 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         for v in clift::globals_with_types(&out.globals, &extra_types) {
             let address = ram_address(&v.name);
             let mut e = Expr::Var(v.name);
-            r.fix(&mut e, &vars, &mut addresses);
+            r.fix(&mut e, &vars, &mut local_addresses);
             if let Expr::Global(n) = e {
-                addresses.extend(address.map(|a| (n.clone(), a)));
+                local_addresses.extend(address.map(|a| (n.clone(), a)));
                 types.entry(n).or_insert(v.ty);
             }
         }
         let touched: Vec<Variable> =
             touched.into_iter().map(|n| Variable { ty: types.remove(&n).unwrap_or_else(|| "unknown".into()), name: n }).collect();
+        let mut local_globals: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
         for v in &touched {
-            *globals.entry(v.name.clone()).or_default().entry(v.ty.clone()).or_default() += 1;
+            *local_globals.entry(v.name.clone()).or_default().entry(v.ty.clone()).or_default() += 1;
         }
         let known = parameters.iter().chain(&locals).chain(&touched).map(|v| (v.name.clone(), v.ty.clone())).collect();
         crate::lower::settle_unsigned(
@@ -1293,8 +1493,10 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         warnings.extend(out.error);
         let name = functions[&a].clone();
         let seed = p.seeds.get(&a);
-        m.functions.push(Function {
+        let mut func = Function {
             demangled: demangle(&name),
+            source: info.functions.get(&a).and_then(|f| f.source.clone()),
+            recognized: None,
             name,
             address: a,
             size: seed.and_then(|s| s.size).unwrap_or(out.end.saturating_sub(a)),
@@ -1316,7 +1518,50 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             calls_through_pointers: out.indirect > 0,
             strings: strings.into_iter().collect(),
             body: if o.interface_only { Vec::new() } else { body },
-        });
+        };
+        func.recognized = classify_static_pattern(&func).map(String::from);
+        AssembledFn { func, arity: local_arity, globals: local_globals, tables: local_tables, addresses: local_addresses }
+    };
+
+    let items: Vec<(u64, Found)> = addrs.into_iter().map(|a| (a, d.done.remove(&a).unwrap())).collect();
+    let n_threads = if items.len() >= 16 && o.jobs > 1 { o.jobs.min(items.len() / 8).clamp(1, 8) } else { 1 };
+    let assembled: Vec<AssembledFn> = if n_threads == 1 {
+        items.into_iter().map(|(a, f)| build_one(a, f)).collect()
+    } else {
+        let mut buckets: Vec<Vec<(u64, Found)>> = (0..n_threads).map(|_| Vec::new()).collect();
+        let chunk = items.len().div_ceil(n_threads);
+        for (idx, item) in items.into_iter().enumerate() {
+            buckets[(idx / chunk).min(n_threads - 1)].push(item);
+        }
+        let build_ref = &build_one;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .map(|bucket| s.spawn(move || bucket.into_iter().map(|(a, f)| build_ref(a, f)).collect::<Vec<_>>()))
+                .collect();
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().expect("assemble worker"));
+            }
+            all
+        })
+    };
+    for part in assembled {
+        m.functions.push(part.func);
+        for (k, v) in part.arity {
+            let e = arity.entry(k).or_default();
+            *e = (*e).max(v);
+        }
+        for (gname, counts) in part.globals {
+            let ge = globals.entry(gname).or_default();
+            for (ty, n) in counts {
+                *ge.entry(ty).or_default() += n;
+            }
+        }
+        tables.extend(part.tables);
+        for (k, v) in part.addresses {
+            addresses.entry(k).or_insert(v);
+        }
     }
     let failed = m.functions.iter().filter(|f| f.recovery == "failed").count();
     let partial = m.functions.iter().filter(|f| f.recovery == "partial").count();
@@ -1390,9 +1635,10 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         .collect();
     m.vtables = vtable_slots
         .iter()
-        .map(|(class, addr, slots)| Vtable {
+        .map(|(class, addr, slots, bases)| Vtable {
             class: class.clone(),
             address: *addr,
+            bases: bases.clone(),
             methods: slots
                 .iter()
                 .map(|a| functions.get(a).cloned().unwrap_or_else(|| format!("fn_{a:x}")))
@@ -1470,5 +1716,111 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].address, 0x2000);
         assert_eq!(found[0].value, "line1\n\tline2");
+    }
+
+    #[test]
+    fn itanium_rtti_single_and_multiple_inheritance_recovery() {
+        // Synthetic 64-bit program with:
+        // code at 0x1000 (method at 0x1000)
+        // rodata at 0x2000:
+        //   0x2000: _ZTI4Base (24 bytes)
+        //   0x2020: _ZTI5Mixin (24 bytes)
+        //   0x2040: _ZTI6Single (__si_class_type_info: base at +16 = 0x2000)
+        //   0x2080: _ZTI5Multi  (__vmi_class_type_info: count=2 at +20, bases at +24=0x2000, +40=0x2020)
+        //   0x2100: _ZTV6Single (rtti at +8 = 0x2040, slot0 at +16 = 0x1000)
+        //   0x2140: _ZTV5Multi  (rtti at +8 = 0x2080, slot0 at +16 = 0x1000)
+        let mut ro = vec![0u8; 0x200];
+        ro[0x40 + 16..0x40 + 24].copy_from_slice(&0x2000u64.to_le_bytes());
+        ro[0x80 + 20..0x80 + 24].copy_from_slice(&2u32.to_le_bytes());
+        ro[0x80 + 24..0x80 + 32].copy_from_slice(&0x2000u64.to_le_bytes());
+        ro[0x80 + 40..0x80 + 48].copy_from_slice(&0x2020u64.to_le_bytes());
+        ro[0x100 + 8..0x100 + 16].copy_from_slice(&0x2040u64.to_le_bytes());
+        ro[0x100 + 16..0x100 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        ro[0x140 + 8..0x140 + 16].copy_from_slice(&0x2080u64.to_le_bytes());
+        ro[0x140 + 16..0x140 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        let mut p = Program {
+            format: "ELF".into(),
+            arch: "x86_64".into(),
+            bits: 64,
+            segments: vec![
+                image::Segment { addr: 0x1000, size: 16, data: vec![0xc3; 16], write: false, exec: true },
+                image::Segment { addr: 0x2000, size: ro.len() as u64, data: ro, write: false, exec: false },
+            ],
+            ..Default::default()
+        };
+        p.objects.insert(0x2000, ("_ZTI4Base".into(), 24));
+        p.objects.insert(0x2020, ("_ZTI5Mixin".into(), 24));
+        p.objects.insert(0x2040, ("_ZTI6Single".into(), 24));
+        p.objects.insert(0x2080, ("_ZTI5Multi".into(), 56));
+        p.objects.insert(0x2100, ("_ZTV6Single".into(), 24));
+        p.objects.insert(0x2140, ("_ZTV5Multi".into(), 24));
+
+        let vts = scan_vtables(&mut p);
+        let single = vts.iter().find(|v| v.0 == "Single").expect("Single vtable");
+        assert_eq!(single.3, vec!["Base".to_string()]);
+        let multi = vts.iter().find(|v| v.0 == "Multi").expect("Multi vtable");
+        assert_eq!(multi.3, vec!["Base".to_string(), "Mixin".to_string()]);
+    }
+
+    #[test]
+    fn static_pattern_recognizes_strlen_and_memset() {
+        let l_strlen = clift::lift("int8 fn_1000(char *p)\n{\n int8 n;\n n = 0;\n while (*(char *)(p + n) != 0) {\n  n = n + 1;\n }\n return n;\n}\n").unwrap();
+        let f_strlen = Function {
+            name: "fn_1000".into(),
+            demangled: None,
+            source: None,
+            recognized: None,
+            address: 0x1000,
+            size: 32,
+            instructions: 8,
+            cyclomatic_complexity: 2,
+            found_by: "call_or_pointer",
+            entry_point: false,
+            exported: false,
+            never_returns: false,
+            recovery: "complete",
+            warnings: Vec::new(),
+            returns: l_strlen.returns,
+            parameters: l_strlen.parameters,
+            declared: None,
+            locals: l_strlen.locals,
+            globals: Vec::new(),
+            calls: Vec::new(),
+            uses: Vec::new(),
+            calls_through_pointers: false,
+            strings: Vec::new(),
+            body: l_strlen.body,
+        };
+        assert_eq!(classify_static_pattern(&f_strlen), Some("libc:strlen"));
+
+        let l_memset = clift::lift("void * fn_2000(char *dst, int4 val, int8 n)\n{\n int8 i;\n i = 0;\n while (i < n) {\n  *(char *)(dst + i) = (char)val;\n  i = i + 1;\n }\n return dst;\n}\n").unwrap();
+        let f_memset = Function {
+            name: "fn_2000".into(),
+            demangled: None,
+            source: None,
+            recognized: None,
+            address: 0x2000,
+            size: 40,
+            instructions: 10,
+            cyclomatic_complexity: 2,
+            found_by: "call_or_pointer",
+            entry_point: false,
+            exported: false,
+            never_returns: false,
+            recovery: "complete",
+            warnings: Vec::new(),
+            returns: l_memset.returns,
+            parameters: l_memset.parameters,
+            declared: None,
+            locals: l_memset.locals,
+            globals: Vec::new(),
+            calls: Vec::new(),
+            uses: Vec::new(),
+            calls_through_pointers: false,
+            strings: Vec::new(),
+            body: l_memset.body,
+        };
+        assert_eq!(classify_static_pattern(&f_memset), Some("libc:memset"));
     }
 }

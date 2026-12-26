@@ -872,7 +872,10 @@ int bs_add_global(Session *s, uint64_t addr, const char *name, const char *type_
     AddrSpace *spc = s->arch->getDefaultDataSpace();
     Address a(spc, AddrSpace::byteToAddress(addr, spc->getWordSize()));
     if (s->global()->findAddr(a, Address()) != nullptr) return;
-    s->global()->addSymbol(name, dt, a, Address());
+    SymbolEntry *entry = s->global()->addSymbol(name, dt, a, Address());
+    if (entry != nullptr && entry->getSymbol() != nullptr) {
+      s->global()->setAttribute(entry->getSymbol(), Varnode::typelock | Varnode::namelock);
+    }
   });
 }
 

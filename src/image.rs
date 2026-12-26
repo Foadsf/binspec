@@ -134,7 +134,7 @@ impl Program {
     /// Is this the address of read-only data in a section of its own?
     pub fn is_table(&self, a: u64) -> bool {
         a >= 0x1000
-            && self.format != "raw"
+            && self.kind != "raw_code"
             && self
                 .sections_at(a)
                 .any(|s| matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const"))
@@ -403,15 +403,24 @@ fn fat_slices(data: &[u8]) -> Option<Vec<(String, usize, usize)>> {
 fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<Program> {
     let id = specs.resolve(arch)?;
     let l = &specs.languages[&id];
+    let (format, segments, fw_entries) = match crate::firmware::parse_container(data) {
+        Some(fw) => (fw.format.to_string(), fw.segments, fw.entries),
+        None => (
+            "raw".to_string(),
+            vec![Segment { addr: o.base, size: data.len() as u64, data: data.to_vec(), write: false, exec: true }],
+            Vec::new(),
+        ),
+    };
+    let primary_base = segments.first().map_or(o.base, |s| s.addr);
     let mut p = Program {
-        format: "raw".into(),
+        format,
         kind: "raw_code",
         os: "none".into(),
         arch: id.split(':').next().unwrap_or("").to_ascii_lowercase(),
         bits: l.size.max(8),
         big: l.big,
         compiler: specs.compiler(&id, "default")?.to_string(),
-        segments: vec![Segment { addr: o.base, size: data.len() as u64, data: data.to_vec(), write: false, exec: true }],
+        segments,
         stripped: true,
         ..Default::default()
     };
@@ -421,15 +430,18 @@ fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<P
         p.seed(e, None, None, "user_entry");
         p.entries.push(e);
     }
-    if o.scan_prologues {
-        scan_prologues(&mut p);
+    for e in fw_entries {
+        p.seed(e, None, None, "entry_point");
+        if !p.entries.contains(&e) {
+            p.entries.push(e);
+        }
     }
-    if cortex && o.entries.is_empty() {
+    if cortex && o.entries.is_empty() && p.entries.is_empty() {
         // ARMv7-M vector table: initial stack pointer, then handlers with bit 0 set.
-        let sp = p.read(o.base, 4).unwrap_or(0);
+        let sp = p.read(primary_base, 4).unwrap_or(0);
         if (0x1000_0000..0x4000_0000).contains(&sp) {
             for i in 1..256u64 {
-                let Some(v) = p.read(o.base + 4 * i, 4) else { break };
+                let Some(v) = p.read(primary_base + 4 * i, 4) else { break };
                 if v == 0 {
                     continue;
                 }
@@ -447,8 +459,8 @@ fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<P
         scan_prologues(&mut p);
     }
     if p.seeds.is_empty() {
-        p.seed(o.base, None, None, "blob_start");
-        p.entries.push(o.base);
+        p.seed(primary_base, None, None, "blob_start");
+        p.entries.push(primary_base);
     }
     Ok(p)
 }

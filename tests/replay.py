@@ -40,20 +40,43 @@ class Return(Exception):
         self.value = value
 
 
-def size_of(ty, ptr):
+def norm_type(ty):
+    t = ty.strip()
+    while True:
+        for p in ("const ", "volatile ", "restrict ", "struct ", "union ", "enum "):
+            if t.startswith(p):
+                t = t[len(p):].strip()
+                break
+        else:
+            return t
+
+
+def size_of(ty, ptr, type_sizes=None):
+    ty = ty.strip()
     if ty.endswith("*") or "(*" in ty:
         return ptr
     m = re.match(r"(.*?)\[(\d+)\](.*)", ty)
     if m:
-        return int(m[2]) * size_of((m[1] + m[3]).strip(), ptr)
-    if ty in ("bool", "char", "void", "code", "undefined"):
+        return int(m[2]) * size_of((m[1] + m[3]).strip(), ptr, type_sizes)
+    t = norm_type(ty)
+    if type_sizes and t in type_sizes:
+        return type_sizes[t]
+    if t in ("bool", "char", "signed char", "unsigned char", "void", "code", "undefined"):
         return 1
-    if ty in ("float", "double"):
-        return 4 if ty == "float" else 8
-    if ty == "unknown":
+    if t in ("short", "signed short", "unsigned short", "short int", "unsigned short int"):
+        return 2
+    if t in ("int", "signed int", "unsigned int", "unsigned", "signed"):
+        return 4
+    if t in ("long", "signed long", "unsigned long", "long int", "unsigned long int"):
         return ptr
-    n = int(re.search(r"\d+", ty)[0])
-    return n // 8 if ty.endswith("_t") else n
+    if t in ("long long", "signed long long", "unsigned long long"):
+        return 8
+    if t in ("float", "double"):
+        return 4 if t == "float" else 8
+    if t == "unknown":
+        return ptr
+    n = int(re.search(r"\d+", t)[0])
+    return n // 8 if t.endswith("_t") else n
 
 
 def pointee(ty):
@@ -72,6 +95,12 @@ class Machine:
         self.top = 0x7000_0000
         self.functions = {f["name"]: f for f in model["functions"]}
         self.at = {int(f["address"], 16): f["name"] for f in model["functions"]}
+        self.type_sizes = {t["name"]: t["size"] for t in model.get("types", []) if t.get("size")}
+        self.type_fields = {
+            t["name"]: {fld["name"]: (fld["offset"], fld["type"]) for fld in t.get("fields", [])}
+            for t in model.get("types", [])
+            if t.get("fields")
+        }
         self.by_address = {}
         self.names = {}
         self.output = []
@@ -118,27 +147,40 @@ class Machine:
     def is_float(self, ty):
         return ty in ("float", "double")
 
+    def sz(self, ty):
+        return size_of(ty, self.ptr, self.type_sizes)
+
+    def field_info(self, ty, name):
+        rec = norm_type(ty)
+        if rec in self.type_fields and name in self.type_fields[rec]:
+            return self.type_fields[rec][name]
+        for fields in self.type_fields.values():
+            if name in fields:
+                return fields[name]
+        raise KeyError(f"{ty}.{name}")
+
     def is_signed(self, ty):
-        return ty.startswith("int") or ty == "char"
+        t = norm_type(ty)
+        return t.startswith("int") or t in ("char", "signed char", "short", "int", "long", "long long")
 
     def convert(self, v, ty):
         if self.is_float(ty):
             return struct.unpack("f", struct.pack("f", v))[0] if ty == "float" else float(v)
         if ty == "bool":
             return int(bool(v))
-        bits = 8 * size_of(ty, self.ptr)
+        bits = 8 * self.sz(ty)
         v = int(v) & ((1 << bits) - 1)
         return v - (1 << bits) if self.is_signed(ty) and v >> (bits - 1) else v
 
     def load(self, a, ty):
-        n = size_of(ty, self.ptr)
+        n = self.sz(ty)
         raw = bytes(self.memory.get(a + i, 0) for i in range(n))
         if self.is_float(ty):
             return struct.unpack((">" if self.big else "<") + ("f" if n == 4 else "d"), raw)[0]
         return self.convert(int.from_bytes(raw, "big" if self.big else "little"), ty)
 
     def store(self, a, v, ty):
-        n = size_of(ty, self.ptr)
+        n = self.sz(ty)
         if self.is_float(ty):
             raw = struct.pack((">" if self.big else "<") + ("f" if n == 4 else "d"), v)
         else:
@@ -161,7 +203,16 @@ class Machine:
         if kind == "index":
             base, ty = self.eval(x["base"], frame)
             to = pointee(ty)
-            return self.address(base + self.eval(x["index"], frame)[0] * size_of(to, self.ptr)), to
+            return self.address(base + self.eval(x["index"], frame)[0] * self.sz(to)), to
+        if kind == "field":
+            if x.get("arrow"):
+                base, ty = self.eval(x["base"], frame)
+                a = self.address(base)
+                rec = pointee(ty) or ty
+            else:
+                a, rec = self.place(x["base"], frame)
+            off, fty = self.field_info(rec, x["field"])
+            return self.address(a + off), fty
         if kind == "part":
             a, _ = self.place(x["base"], frame)
             return a + x["offset"], "undefined%d" % x["size"]
@@ -173,11 +224,11 @@ class Machine:
         return v & ((1 << 8 * self.ptr) - 1)
 
     def promote(self, ty):
-        return ty if self.is_float(ty) or pointee(ty) or size_of(ty, self.ptr) >= 4 else "int32_t"
+        return ty if self.is_float(ty) or pointee(ty) or self.sz(ty) >= 4 else "int32_t"
 
     def eval(self, e, frame):
         (kind, x), = e.items()
-        if kind in ("var", "global", "deref", "index", "part"):
+        if kind in ("var", "global", "deref", "index", "part", "field"):
             a, ty = self.place(e, frame)
             return (a, pointee(ty) + " *") if "[" in ty else (self.load(a, ty), ty)
         if kind == "function":
@@ -226,15 +277,15 @@ class Machine:
         lp, rp = pointee(lt), pointee(rt)
         if op in "+-" and (lp or rp):
             if lp and rp:
-                return (l - r) // size_of(lp, self.ptr), "int64_t"
-            return (l + (r if op == "+" else -r) * size_of(lp, self.ptr), lt) if lp else (r + l * size_of(rp, self.ptr), rt)
+                return (l - r) // self.sz(lp), "int64_t"
+            return (l + (r if op == "+" else -r) * self.sz(lp), lt) if lp else (r + l * self.sz(rp), rt)
         lt, rt = self.promote(lt), self.promote(rt)
         if op in ("<<", ">>"):
             return self.convert(l << r if op == "<<" else l >> r, lt), lt
         if self.is_float(lt) or self.is_float(rt):
             ty = "double"
         else:
-            a, b = size_of(lt, self.ptr), size_of(rt, self.ptr)
+            a, b = self.sz(lt), self.sz(rt)
             wide = lt if a > b else rt if b > a else rt if self.is_signed(lt) else lt
             ty = wide
         l, r = self.convert(l, ty), self.convert(r, ty)
@@ -347,7 +398,7 @@ class Machine:
         for v in f["parameters"] + f.get("locals", []):
             # Names like iStack_48 tell the place in the stack frame; neighbours can form an array.
             m = re.search(r"Stack_([0-9a-f]+)$", v["name"])
-            frame[v["name"]] = base - int(m[1], 16) if m else self.alloc(size_of(v["type"], self.ptr)), v["type"]
+            frame[v["name"]] = base - int(m[1], 16) if m else self.alloc(self.sz(v["type"])), v["type"]
         for p, (v, _) in zip(f["parameters"], args):
             self.store(*(frame[p["name"]][0], self.convert(v, p["type"]), p["type"]))
         try:

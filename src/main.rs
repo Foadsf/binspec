@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, diff, emit, engine, ir, mcp, parse_number, sha256, specs};
+use binspec::{analyze, cache, diff, emit, engine, ir, mcp, parse_number, sha256, specs, system};
 use clap::{Parser, ValueEnum};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -69,6 +69,10 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     dsym: Option<PathBuf>,
 
+    /// CMSIS-SVD XML file describing memory-mapped peripheral registers (for firmware)
+    #[arg(long, value_name = "FILE")]
+    svd: Option<PathBuf>,
+
     /// Compare the binary against a second binary and emit a semantic diff
     #[arg(long, value_name = "OTHER")]
     diff: Option<PathBuf>,
@@ -80,6 +84,10 @@ struct Cli {
     /// Separate DWARF debug bundle or file for the second binary in --diff
     #[arg(long, value_name = "FILE", requires = "diff")]
     diff_dsym: Option<PathBuf>,
+
+    /// Link companion shared libraries/binaries to resolve cross-module imports and exports; can be repeated
+    #[arg(long = "link", value_name = "FILE", conflicts_with = "diff")]
+    links: Vec<PathBuf>,
 
     /// Reuse cached analysis models on disk to speed up repeated exports and diffs
     #[arg(long)]
@@ -228,6 +236,7 @@ fn run() -> Result<()> {
                 binary_sha256: &bin_sha,
                 pdb_sha256: pdb.and_then(cache::file_sha256),
                 dsym_sha256: dsym.and_then(cache::file_sha256),
+                svd_sha256: cli.svd.as_deref().and_then(cache::file_sha256),
                 arch: cli.arch.as_deref(),
                 base: cli.base,
                 entries: &cli.entries,
@@ -253,6 +262,7 @@ fn run() -> Result<()> {
                 path: text(&full)?,
                 pdb: pdb.map(|p| text(&std::path::absolute(p)?)).transpose()?,
                 dsym: dsym.map(|p| text(&std::path::absolute(p)?)).transpose()?,
+                svd: cli.svd.as_deref().map(|p| text(&std::path::absolute(p)?)).transpose()?,
                 snapshot: None,
                 in_process: false,
                 sha256: bin_sha,
@@ -280,6 +290,36 @@ fn run() -> Result<()> {
         Ok(model)
     };
     let model = build_model(&path, cli.pdb.as_deref(), cli.dsym.as_deref())?;
+    if !cli.links.is_empty() {
+        let mut owned_models: Vec<(String, ir::Model)> = Vec::with_capacity(1 + cli.links.len());
+        let primary_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("primary").to_string();
+        owned_models.push((primary_name, model));
+        for lp in &cli.links {
+            let lname = lp.file_name().and_then(|n| n.to_str()).unwrap_or("module").to_string();
+            let lm = build_model(lp, None, None)?;
+            owned_models.push((lname, lm));
+        }
+        let refs: Vec<(String, &ir::Model)> = owned_models.iter().map(|(n, m)| (n.clone(), m)).collect();
+        let sys = system::link_models(&refs);
+        if let Some(dir) = cli.output_dir {
+            std::fs::create_dir_all(&dir).with_context(|| format!("cannot create '{}'", dir.display()))?;
+            write_file(&dir.join("system.sysml"), &system::render_sysml(&sys))?;
+            write_file(&dir.join("system.dot"), &system::render_dot(&sys))?;
+            write_file(&dir.join("system.html"), &system::render_html(&sys))?;
+            write_file(&dir.join("system.json"), &(serde_json::to_string_pretty(&sys)? + "\n"))?;
+            return Ok(());
+        }
+        let out = match cli.format {
+            Format::Json => serde_json::to_string_pretty(&sys)? + "\n",
+            Format::Dot => system::render_dot(&sys),
+            Format::Html => system::render_html(&sys),
+            _ => system::render_sysml(&sys),
+        };
+        return match cli.output {
+            Some(p) => write_file(&p, &out),
+            None => print(&out),
+        };
+    }
     if let Some(other) = cli.diff.as_deref() {
         let after = build_model(other, cli.diff_pdb.as_deref(), cli.diff_dsym.as_deref())?;
         let report = diff::compare(&model, &after);
