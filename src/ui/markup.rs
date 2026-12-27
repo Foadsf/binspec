@@ -913,8 +913,26 @@ fn parse_qml(src: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                         *pos += 1;
                     }
                     if !tok.is_empty() && bytes.get(*pos) == Some(&b'{') && tok.as_bytes()[0].is_ascii_uppercase() {
-                        *pos = save;
-                        children.extend(parse_block(s, pos, out, seq, depth + 1));
+                        if depth >= 16 {
+                            // Depth cap reached: skip the nested `{ ... }` block so `*pos` always advances.
+                            *pos += 1;
+                            let mut nest = 1usize;
+                            while *pos < bytes.len() && nest > 0 {
+                                match bytes[*pos] {
+                                    b'{' => nest += 1,
+                                    b'}' => nest -= 1,
+                                    _ => {}
+                                }
+                                *pos += 1;
+                            }
+                        } else {
+                            *pos = save;
+                            let before = *pos;
+                            children.extend(parse_block(s, pos, out, seq, depth + 1));
+                            if *pos <= before {
+                                *pos = before + 1;
+                            }
+                        }
                     } else if !tok.is_empty() && bytes.get(*pos) == Some(&b':') {
                         *pos += 1;
                         let vstart = *pos;

@@ -316,6 +316,7 @@ fn run() -> Result<()> {
             data_only: cli.data,
             skip_runtime: cli.skip_runtime,
             bundle: cli.bundle,
+            fn_cache_dir: cache_dir.clone(),
             quiet: cli.quiet,
         };
         let mut model = analyze::analyze(&data, &options)?;

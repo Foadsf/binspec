@@ -1,6 +1,6 @@
 {
   "schema": "binspec/1",
-  "generator": "binspec 0.7.0",
+  "generator": "binspec 0.8.0",
   "sha256": "55ff20bcd3962cc8a40c62cdc9b04c403ceba8902bf5a3caec162050882a0aad",
   "size": 6520,
   "kind": "executable",
@@ -2801,5 +2801,31 @@
         }
       ]
     }
-  ]
+  ],
+  "security": {
+    "hardening": {
+      "pie": false,
+      "nx": true,
+      "relro": "full",
+      "stack_canary": false
+    },
+    "findings": [
+      {
+        "rule_id": "BSSEC006",
+        "severity": "note",
+        "category": "missing_pie",
+        "message": "Executable is not position-independent (PIE / DYNAMIC_BASE disabled)",
+        "location": "binary::hardening"
+      }
+    ]
+  },
+  "protocols": {
+    "crypto": [
+      {
+        "algorithm": "CRC32-IEEE",
+        "kind": "lookup_table_le",
+        "offset": "0x630"
+      }
+    ]
+  }
 }

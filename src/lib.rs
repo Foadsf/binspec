@@ -11,15 +11,19 @@ pub mod capture;
 pub mod clift;
 pub mod debug;
 pub mod diff;
+pub mod dotnet;
 pub mod emit;
 pub mod engine;
 pub mod firmware;
 pub mod image;
 pub mod ir;
+pub mod jvm;
 pub mod libc;
 pub mod lower;
 pub mod mcp;
+pub mod protocols;
 pub mod redact;
+pub mod security;
 pub mod specs;
 pub mod surfaces;
 pub mod system;
@@ -74,6 +78,7 @@ pub fn analyze_file(path: &Path) -> Result<ir::Model> {
         data_only: false,
         skip_runtime: false,
         bundle: false,
+        fn_cache_dir: None,
         quiet: true,
     };
     analyze::analyze(&data, &opts)

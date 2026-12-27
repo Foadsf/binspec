@@ -1642,6 +1642,8 @@ mod tests {
             members: Vec::new(),
             ui: None,
             surfaces: None,
+            security: None,
+            protocols: None,
             data: None,
         };
         let opts = Options {
@@ -1669,6 +1671,7 @@ mod tests {
             data_only: false,
             skip_runtime: false,
             bundle: false,
+            fn_cache_dir: None,
             quiet: true,
         };
         lift_module(&wasm, &Program::default(), &opts, &mut m).unwrap();
@@ -1729,6 +1732,7 @@ mod tests {
             data_only: false,
             skip_runtime: false,
             bundle: false,
+            fn_cache_dir: None,
             quiet: true,
         };
         lift_module(&wasm, &Program::default(), &opts, &mut m).unwrap();
@@ -1791,6 +1795,7 @@ mod tests {
             data_only: false,
             skip_runtime: false,
             bundle: false,
+            fn_cache_dir: None,
             quiet: true,
         };
         lift_module(&wasm, &Program::default(), &opts, &mut m).unwrap();

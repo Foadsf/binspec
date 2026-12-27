@@ -26,6 +26,8 @@ pub struct Options {
     pub skip_runtime: bool,
     /// Inspect sibling files beside the binary (AppxManifest, Electron ASAR, toolkit DLLs, `.ui`/`.qml`, `.desktop`).
     pub bundle: bool,
+    /// Optional cache directory for per-function incremental decompilation caching.
+    pub fn_cache_dir: Option<std::path::PathBuf>,
     pub quiet: bool,
 }
 
@@ -59,6 +61,8 @@ pub fn empty_model() -> Model {
         members: Vec::new(),
         ui: None,
         surfaces: None,
+        security: None,
+        protocols: None,
         data: None,
     }
 }
@@ -72,18 +76,32 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
     } else {
         None
     };
+
+    // Native JVM `.class` / `.jar` bytecode lifter (before generic archive/data fallback)
+    if !o.data_only && (crate::jvm::is_jvm_class(data) || crate::jvm::is_jar_archive(data)) {
+        if crate::jvm::lift_if_jvm(data, &mut m, o.max_functions, o.interface_only) {
+            m.ui = crate::ui::extract_with_bundle(data, &m, bundle.as_ref());
+            m.surfaces = crate::surfaces::discover(data, &m, bundle.as_ref());
+            m.security = crate::security::audit(data, &m);
+            m.protocols = crate::protocols::extract(data);
+            return Ok(m);
+        }
+    }
+
     match loaded {
         Loaded::Data => {
             m.data = Some(blob::profile(data));
             if !o.data_only {
                 m.ui = crate::ui::extract_with_bundle(data, &m, bundle.as_ref());
                 m.surfaces = crate::surfaces::discover(data, &m, bundle.as_ref());
+                m.security = crate::security::audit(data, &m);
+                m.protocols = crate::protocols::extract(data);
                 if let Some(fw) = crate::firmware::parse_container(data) {
                     m.diagnostics.push(format!(
                         "{} firmware image detected; pass --arch (for example --arch arm-cortex) to analyse",
                         fw.format
                     ));
-                } else if m.ui.is_none() {
+                } else if m.ui.is_none() && m.protocols.is_none() {
                     m.diagnostics.push("not a recognised program; use --arch (and --base) if this is raw machine code".into());
                 }
             }
@@ -167,6 +185,17 @@ fn program(
         m.diagnostics.push("packed with UPX; unpack it (upx -d) before relying on this specification".into());
     }
 
+    // Native .NET PE/CLR (ECMA-335 BSJB) lifter
+    if p.format == "PE" && crate::dotnet::is_dotnet_pe(data) {
+        if crate::dotnet::lift_if_dotnet(data, m, o.max_functions, o.interface_only) {
+            m.ui = crate::ui::extract_with_bundle(data, m, bundle);
+            m.surfaces = crate::surfaces::discover(data, m, bundle);
+            m.security = crate::security::audit(data, m);
+            m.protocols = crate::protocols::extract(data);
+            return Ok(());
+        }
+    }
+
     // Seed C++ virtual method table slots so methods invoked only through vtables are discovered.
     let vtable_slots = scan_vtables(&mut p);
 
@@ -176,8 +205,11 @@ fn program(
         if o.skip_runtime {
             filter_runtime_functions(m);
         }
+        refine_callgraph_signatures(m);
         m.ui = crate::ui::extract_with_bundle(data, m, bundle);
         m.surfaces = crate::surfaces::discover(data, m, bundle);
+        m.security = crate::security::audit(data, m);
+        m.protocols = crate::protocols::extract(data);
         return Ok(());
     }
     if let Some(l) = &p.language {
@@ -193,9 +225,153 @@ fn program(
     if o.skip_runtime {
         filter_runtime_functions(m);
     }
+    refine_callgraph_signatures(m);
     m.ui = crate::ui::extract_with_bundle(data, m, bundle);
     m.surfaces = crate::surfaces::discover(data, m, bundle);
+    m.security = crate::security::audit(data, m);
+    m.protocols = crate::protocols::extract(data);
     Ok(())
+}
+
+fn is_weak_type(ty: &str) -> bool {
+    ty.is_empty() || ty == "unknown" || ty.starts_with("undefined")
+}
+
+fn infer_expr_type(e: &Expr, var_types: &BTreeMap<&str, &str>, fn_returns: &BTreeMap<String, String>) -> Option<String> {
+    match e {
+        Expr::Text(_) => Some("char *".into()),
+        Expr::Bool(_) => Some("bool".into()),
+        Expr::Real(_) => Some("double".into()),
+        Expr::Var(v) => var_types.get(v.as_str()).filter(|t| !is_weak_type(t)).map(|t| (*t).to_string()),
+        Expr::Cast { to, .. } if !is_weak_type(to) => Some(to.clone()),
+        Expr::Call(c) => match &c.target {
+            Target::Function(n) | Target::Import(n) => fn_returns.get(n).filter(|t| !is_weak_type(t) && *t != "void").cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Two-pass call-graph signature refinement for stripped functions with `unknown`/`undefined*` types.
+/// Pass 1 propagates concrete callee return types upward to callers that return callee results.
+/// Pass 2 propagates unanimous concrete call-site argument types downward to stripped callees.
+fn refine_callgraph_signatures(m: &mut Model) {
+    if m.functions.is_empty() {
+        return;
+    }
+    // Pass 1: Return-type propagation (fixed-point, up to 3 iterations).
+    for _ in 0..3 {
+        let mut fn_returns: BTreeMap<String, String> = BTreeMap::new();
+        for imp in &m.imports {
+            if let Some(r) = &imp.returns {
+                if !is_weak_type(r) {
+                    fn_returns.insert(imp.name.clone(), r.clone());
+                }
+            }
+        }
+        for f in &m.functions {
+            if !is_weak_type(&f.returns) {
+                fn_returns.insert(f.name.clone(), f.returns.clone());
+            }
+        }
+        let mut changed = false;
+        for f in &mut m.functions {
+            if f.declared.is_some() || !is_weak_type(&f.returns) || f.body.is_empty() {
+                continue;
+            }
+            let var_types: BTreeMap<&str, &str> = f
+                .parameters
+                .iter()
+                .chain(&f.locals)
+                .map(|v| (v.name.as_str(), v.ty.as_str()))
+                .collect();
+            let mut inferred: BTreeSet<String> = BTreeSet::new();
+            fn collect_returns(
+                stmts: &[Stmt],
+                var_types: &BTreeMap<&str, &str>,
+                fn_returns: &BTreeMap<String, String>,
+                out: &mut BTreeSet<String>,
+            ) {
+                for s in stmts {
+                    match s {
+                        Stmt::Return(Some(e)) => {
+                            if let Some(t) = infer_expr_type(e, var_types, fn_returns) {
+                                out.insert(t);
+                            }
+                        }
+                        Stmt::If { then, otherwise, .. } => {
+                            collect_returns(then, var_types, fn_returns, out);
+                            collect_returns(otherwise, var_types, fn_returns, out);
+                        }
+                        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                            collect_returns(body, var_types, fn_returns, out);
+                        }
+                        Stmt::Switch { cases, .. } => {
+                            for c in cases {
+                                collect_returns(&c.body, var_types, fn_returns, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            collect_returns(&f.body, &var_types, &fn_returns, &mut inferred);
+            if inferred.len() == 1 {
+                f.returns = inferred.into_iter().next().unwrap();
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Pass 2: Unanimous call-site parameter type propagation into stripped callees.
+    let fn_returns: BTreeMap<String, String> = m
+        .functions
+        .iter()
+        .filter(|f| !is_weak_type(&f.returns))
+        .map(|f| (f.name.clone(), f.returns.clone()))
+        .collect();
+    let mut arg_votes: BTreeMap<(String, usize), BTreeSet<String>> = BTreeMap::new();
+    for caller in &m.functions {
+        if caller.body.is_empty() {
+            continue;
+        }
+        let var_types: BTreeMap<&str, &str> = caller
+            .parameters
+            .iter()
+            .chain(&caller.locals)
+            .map(|v| (v.name.as_str(), v.ty.as_str()))
+            .collect();
+        walk_ref(
+            &caller.body,
+            &mut |_| {},
+            &mut |c| {
+                if let Target::Function(callee) = &c.target {
+                    for (idx, arg) in c.arguments.iter().enumerate() {
+                        if let Some(ty) = infer_expr_type(arg, &var_types, &fn_returns) {
+                            arg_votes.entry((callee.clone(), idx)).or_default().insert(ty);
+                        }
+                    }
+                }
+            },
+        );
+    }
+    for f in &mut m.functions {
+        if f.declared.is_some() {
+            continue;
+        }
+        for (idx, param) in f.parameters.iter_mut().enumerate() {
+            if is_weak_type(&param.ty) {
+                if let Some(votes) = arg_votes.get(&(f.name.clone(), idx)) {
+                    if votes.len() == 1 {
+                        param.ty = votes.iter().next().unwrap().clone();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Addresses at which linkers put import stubs.
@@ -365,8 +541,72 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             });
         };
 
-        let initial: Vec<u64> = std::mem::take(&mut pending).into_iter().collect();
-        run_stream(&mut pool, d, initial, true, &mut completed_count, &mut applied_nr, &mut applied_jumps);
+        let initial_all: Vec<u64> = std::mem::take(&mut pending).into_iter().collect();
+        let fn_ctx_digest = o.fn_cache_dir.as_ref().map(|_| {
+            let mut buf = String::new();
+            for imp in &p.imports {
+                buf.push_str(&format!("{}:{:#x};", imp.name, imp.addr));
+            }
+            for (&a, (nm, sz)) in &p.objects {
+                buf.push_str(&format!("g:{a:#x}:{nm}:{sz};"));
+            }
+            crate::sha256(buf.as_bytes())
+        });
+        let fn_bytes = |a: u64| -> Option<&[u8]> {
+            let sz = p.seeds.get(&a).and_then(|s| s.size)? as usize;
+            if sz == 0 || sz > 256 * 1024 {
+                return None;
+            }
+            let seg = p.segment_at(a)?;
+            let rel = (a - seg.addr) as usize;
+            seg.data.get(rel..rel.checked_add(sz)?)
+        };
+        let mut initial = Vec::with_capacity(initial_all.len());
+        let mut cache_hits = 0usize;
+        if let (Some(cdir), Some(ctx_d)) = (&o.fn_cache_dir, &fn_ctx_digest) {
+            let lang = p.language.as_deref().unwrap_or(&p.arch);
+            for a in initial_all {
+                let sig = info.functions.get(&a).map(|df| format!("{}:{:?}", df.declared.returns, df.declared.parameters));
+                let hit = fn_bytes(a)
+                    .map(|cb| crate::cache::fn_digest(lang, &p.compiler, a, cb, ctx_d, sig.as_deref()))
+                    .and_then(|k| crate::cache::get_fn(cdir, &k));
+                if let Some(mut out) = hit {
+                    // Only reuse cached output if all of its direct callees are already known seeds
+                    let callees_known = out.calls.iter().all(|(t, _)| {
+                        let t = p.aliases.get(t).copied().unwrap_or(*t);
+                        d.known.contains(&t) || externals.contains_key(&t)
+                    });
+                    if callees_known && out.error.is_none() && !out.noreturn && out.jumps.is_empty() {
+                        let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
+                        d.done.insert(a, Found { out, lifted });
+                        cache_hits += 1;
+                        continue;
+                    }
+                }
+                initial.push(a);
+            }
+        } else {
+            initial = initial_all;
+        }
+        if !initial.is_empty() {
+            run_stream(&mut pool, d, initial, true, &mut completed_count, &mut applied_nr, &mut applied_jumps);
+        }
+        // Persist newly decompiled functions into the per-function incremental cache.
+        if let (Some(cdir), Some(ctx_d)) = (&o.fn_cache_dir, &fn_ctx_digest) {
+            let lang = p.language.as_deref().unwrap_or(&p.arch);
+            for (&a, found) in &d.done {
+                if found.out.error.is_none() {
+                    if let Some(cb) = fn_bytes(a) {
+                        let sig = info.functions.get(&a).map(|df| format!("{}:{:?}", df.declared.returns, df.declared.parameters));
+                        let k = crate::cache::fn_digest(lang, &p.compiler, a, cb, ctx_d, sig.as_deref());
+                        let _ = crate::cache::put_fn(cdir, &k, &found.out);
+                    }
+                }
+            }
+            if cache_hits > 0 {
+                m.diagnostics.push(format!("reused {cache_hits}/{} functions from incremental function cache", d.done.len()));
+            }
+        }
         // One pass for weak code pointers (callbacks, vtables) after direct reachability finishes.
         let mut covered: Vec<(u64, u64)> = Vec::new();
         for f in d.done.values() {

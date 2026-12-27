@@ -129,6 +129,53 @@ pub fn put(dir: &Path, key: &str, model: &Model) -> Result<()> {
     Ok(())
 }
 
+/// Content-addressed key for an individual function's decompiler `Output`.
+pub fn fn_digest(
+    arch: &str,
+    compiler: &str,
+    addr: u64,
+    code_bytes: &[u8],
+    context_digest: &str,
+    declared_sig: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(b"|");
+    h.update(arch.as_bytes());
+    h.update(b"|");
+    h.update(compiler.as_bytes());
+    h.update(b"|");
+    h.update(addr.to_le_bytes());
+    h.update(b"|");
+    h.update(context_digest.as_bytes());
+    h.update(b"|");
+    if let Some(sig) = declared_sig {
+        h.update(sig.as_bytes());
+    }
+    h.update(b"|");
+    h.update(code_bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn get_fn(dir: &Path, key: &str) -> Option<crate::engine::Output> {
+    let text = std::fs::read_to_string(dir.join("fns").join(format!("{key}.json"))).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn put_fn(dir: &Path, key: &str, out: &crate::engine::Output) -> Result<()> {
+    let fdir = dir.join("fns");
+    std::fs::create_dir_all(&fdir)?;
+    let final_path = fdir.join(format!("{key}.json"));
+    let tmp_path = fdir.join(format!("{key}.{}.tmp", std::process::id()));
+    let json = serde_json::to_vec(out)?;
+    std::fs::write(&tmp_path, json)?;
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = std::fs::remove_file(&final_path);
+        std::fs::rename(&tmp_path, &final_path)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +235,8 @@ mod tests {
             members: Vec::new(),
             ui: None,
             surfaces: None,
+            security: None,
+            protocols: None,
             data: None,
         };
         put(&dir, &key, &m).unwrap();

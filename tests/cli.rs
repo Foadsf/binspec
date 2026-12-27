@@ -357,7 +357,7 @@ fn cache_skip_runtime_formats_and_library_api() {
     let lines: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "binspec");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
     assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("x86_64"));
 }
 
@@ -539,4 +539,76 @@ fn surfaces_bundle_redact_fusion_and_breaking_drift() {
     assert!(ok_out.status.success(), "expected exit 0 on identical diff");
 
     let _ = std::fs::remove_dir_all(&bdir);
+}
+
+#[test]
+fn jvm_security_protocols_and_incremental_cache() {
+    // 1. Standalone JVM `.class` lifted natively into JSON, C, and SysML v2.
+    let mut cls = Vec::new();
+    cls.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+    cls.extend_from_slice(&0u16.to_be_bytes());
+    cls.extend_from_slice(&52u16.to_be_bytes());
+    cls.extend_from_slice(&8u16.to_be_bytes());
+    let utf8 = |b: &mut Vec<u8>, s: &str| {
+        b.push(1);
+        b.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    utf8(&mut cls, "MathBox");
+    cls.push(7);
+    cls.extend_from_slice(&1u16.to_be_bytes());
+    utf8(&mut cls, "java/lang/Object");
+    cls.push(7);
+    cls.extend_from_slice(&3u16.to_be_bytes());
+    utf8(&mut cls, "mul");
+    utf8(&mut cls, "(II)I");
+    utf8(&mut cls, "Code");
+    cls.extend_from_slice(&0x0021u16.to_be_bytes());
+    cls.extend_from_slice(&2u16.to_be_bytes());
+    cls.extend_from_slice(&4u16.to_be_bytes());
+    cls.extend_from_slice(&0u16.to_be_bytes());
+    cls.extend_from_slice(&0u16.to_be_bytes());
+    cls.extend_from_slice(&1u16.to_be_bytes());
+    cls.extend_from_slice(&0x0009u16.to_be_bytes());
+    cls.extend_from_slice(&5u16.to_be_bytes());
+    cls.extend_from_slice(&6u16.to_be_bytes());
+    cls.extend_from_slice(&1u16.to_be_bytes());
+    let code = [0x1au8, 0x1b, 0x68, 0xac]; // iload_0; iload_1; imul; ireturn
+    cls.extend_from_slice(&7u16.to_be_bytes());
+    cls.extend_from_slice(&((12 + code.len()) as u32).to_be_bytes());
+    cls.extend_from_slice(&2u16.to_be_bytes());
+    cls.extend_from_slice(&2u16.to_be_bytes());
+    cls.extend_from_slice(&(code.len() as u32).to_be_bytes());
+    cls.extend_from_slice(&code);
+    cls.extend_from_slice(&0u16.to_be_bytes());
+    cls.extend_from_slice(&0u16.to_be_bytes());
+    cls.extend_from_slice(&0u16.to_be_bytes());
+
+    let cls_file = temporary("MathBox.class", &cls);
+    let jm = json(&cls_file, &[]);
+    assert_eq!(jm["format"], "JVM Class");
+    assert_eq!(jm["functions"][0]["name"], "MathBox.mul");
+    let jc = text(&cls_file, &["-f", "c"]);
+    assert!(jc.contains("param_0 * param_1"), "{jc}");
+
+    // 2. Security hardening + SARIF rules on real ELF fixture.
+    let sample = fixture("sample.x86_64-linux-gnu");
+    let sm = json(&sample, &[]);
+    assert!(sm["security"]["hardening"].is_object(), "expected ELF hardening audit: {sm}");
+    let sarif: Value = serde_json::from_str(&text(&sample, &["-f", "sarif"])).unwrap();
+    let rules = sarif["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["id"] == "BSSEC001") && rules.iter().any(|r| r["id"] == "BSSEC006"));
+
+    // 3. Crypto + PEM + Protobuf protocol artifact extraction into JSON, SysML, and HTML.
+    let mut pblob = Vec::new();
+    pblob.extend_from_slice(&[0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76]);
+    pblob.extend_from_slice(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    let pfile = temporary("proto_crypto.bin", &pblob);
+    let pm = json(&pfile, &[]);
+    assert_eq!(pm["protocols"]["crypto"][0]["algorithm"], "AES");
+    assert_eq!(pm["protocols"]["certificates"].as_array().unwrap().len(), 1);
+    let psysml = text(&pfile, &["-f", "sysml"]);
+    assert!(psysml.contains("part def ProtocolArtifacts"), "{psysml}");
+    let phtml = text(&pfile, &["-f", "html"]);
+    assert!(phtml.contains("tab-sec") && phtml.contains("AES"), "{phtml}");
 }

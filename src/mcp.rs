@@ -115,6 +115,7 @@ impl ServerState {
                 data_only: false,
                 skip_runtime,
                 bundle,
+                fn_cache_dir: self.disk_cache.clone(),
                 quiet: true,
             };
             let mut m = analyze::analyze(&data, &opts)?;
@@ -216,6 +217,18 @@ fn tool_list() -> Value {
                     "properties": {
                         "path": { "type": "string" },
                         "bundle": { "type": "boolean", "description": "Inspect sibling bundle files beside the binary" },
+                        "redact_secrets": { "type": "boolean" }
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "inspect_security",
+                "description": "Return binary hardening posture (PIE, NX, RELRO, canary, CFG, RWX), AST security sink findings, detected crypto constants, certificates, and embedded Protobuf schemas.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
                         "redact_secrets": { "type": "boolean" }
                     },
                     "required": ["path"]
@@ -383,6 +396,14 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
             let m = state.load_model(path, None, None, None, false, bool_arg("bundle"), bool_arg("redact_secrets"))?;
             Ok(serde_json::to_string_pretty(&m.surfaces)?)
         }
+        "inspect_security" => {
+            let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
+            let m = state.load_model(path, None, None, None, false, false, bool_arg("redact_secrets"))?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "security": m.security,
+                "protocols": m.protocols,
+            }))?)
+        }
         "diff_binaries" => {
             let before = str_arg("before").ok_or_else(|| anyhow!("missing 'before'"))?;
             let after = str_arg("after").ok_or_else(|| anyhow!("missing 'after'"))?;
@@ -486,9 +507,10 @@ mod tests {
         let list = handle_message(&mut st, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let lv: Value = serde_json::from_str(&list).unwrap();
         let tools = lv["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         assert!(tools.iter().any(|t| t["name"] == "decompile_function"));
         assert!(tools.iter().any(|t| t["name"] == "inspect_ui"));
         assert!(tools.iter().any(|t| t["name"] == "inspect_surfaces"));
+        assert!(tools.iter().any(|t| t["name"] == "inspect_security"));
     }
 }

@@ -79,6 +79,8 @@ fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> 
         "compiler_helper" => "compiler_helper",
         "function_starts" => "function_starts",
         "wasm" => "wasm",
+        "jvm" => "jvm",
+        "dotnet" => "dotnet",
         "vtable" => "vtable",
         "prologue" => "prologue",
         "-" => "-",
@@ -164,6 +166,12 @@ pub struct Model {
     /// Discovered programmatic, CLI, scripting, plugin, IPC, and network surfaces, plus UI observability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surfaces: Option<AppSurfaces>,
+    /// Binary hardening mitigations and AST-level security audit findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityAudit>,
+    /// Detected cryptographic constants, embedded certificates, and Protobuf schemas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<ProtocolArtifacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<BlobProfile>,
 }
@@ -567,6 +575,99 @@ pub struct NetworkEndpoint {
     pub request_shape: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_shape: Option<String>,
+}
+
+/// Binary hardening posture and semantic security findings (feeds SARIF v2.1.0 & HTML).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecurityAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardening: Option<HardeningInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<SecurityFinding>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HardeningInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pie: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nx: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relro: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_canary: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fortify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rwx_sections: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SecurityFinding {
+    /// Rule ID: "BSSEC001".."BSSEC006"
+    pub rule_id: String,
+    /// "error", "warning", or "note"
+    pub severity: String,
+    pub category: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+}
+
+/// Cryptographic constants, embedded X.509 certificates, and Protobuf wire descriptors.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtocolArtifacts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crypto: Vec<CryptoConstant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificates: Vec<CertificateInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protobufs: Vec<ProtobufSchema>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CryptoConstant {
+    pub algorithm: String,
+    pub kind: String,
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
+    pub offset: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CertificateInfo {
+    pub kind: String,
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProtobufSchema {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<ProtobufMessage>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProtobufMessage {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ProtobufField>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProtobufField {
+    pub number: u32,
+    pub name: String,
+    pub ty: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

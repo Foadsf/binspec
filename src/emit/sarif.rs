@@ -121,6 +121,32 @@ pub fn render_model(m: &Model) -> String {
             });
         }
     }
+    if let Some(sec) = &m.security {
+        for sf in &sec.findings {
+            let rid: &'static str = match sf.rule_id.as_str() {
+                "BSSEC001" => "BSSEC001",
+                "BSSEC002" => "BSSEC002",
+                "BSSEC003" => "BSSEC003",
+                "BSSEC004" => "BSSEC004",
+                "BSSEC005" => "BSSEC005",
+                _ => "BSSEC006",
+            };
+            let lvl: &'static str = match sf.severity.as_str() {
+                "error" => "error",
+                "warning" => "warning",
+                _ => "note",
+            };
+            let name = sf.function.as_deref().unwrap_or(&sf.category);
+            let fqn = sf.location.clone().unwrap_or_else(|| format!("security::{name}"));
+            let kind = if sf.function.is_some() { "function" } else { "module" };
+            results.push(SarifResult {
+                rule_id: rid,
+                level: lvl,
+                message: SarifText { text: sf.message.clone() },
+                locations: logical(name, fqn, kind),
+            });
+        }
+    }
     let log = SarifLog {
         schema: SARIF_SCHEMA,
         version: SARIF_VERSION,
@@ -135,6 +161,12 @@ pub fn render_model(m: &Model) -> String {
                         rule("BS002", "PartialFunctionRecovery", "Function was only partially recovered; inspect warnings."),
                         rule("BS003", "IndirectPointerCall", "Function invokes dynamic targets through function pointers."),
                         rule("BS004", "BinaryDiagnostic", "Binary-level analysis diagnostic or packing indicator."),
+                        rule("BSSEC001", "FormatStringSink", "Non-constant format string passed to printf-family function."),
+                        rule("BSSEC002", "UnboundedBufferCopy", "Unbounded string/memory copy routine called."),
+                        rule("BSSEC003", "CommandInjectionSink", "Non-constant command passed to shell/process execution routine."),
+                        rule("BSSEC004", "HardcodedSecret", "Credential or API token pattern detected in binary strings."),
+                        rule("BSSEC005", "WritableExecutableSection", "Binary contains a writable and executable (RWX) section."),
+                        rule("BSSEC006", "MissingBinaryHardening", "Binary lacks standard exploit mitigation (NX/DEP or PIE/ASLR)."),
                     ],
                 },
             },

@@ -1454,6 +1454,9 @@ pub fn render(m: &Model) -> String {
     if let Some(surf) = &m.surfaces {
         emit_sysml_surfaces(surf, &mut o);
     }
+    if let Some(proto) = &m.protocols {
+        emit_sysml_protocols(proto, &mut o);
+    }
     o + "}\n"
 }
 
@@ -1657,7 +1660,47 @@ fn emit_sysml_surfaces(s: &AppSurfaces, o: &mut String) {
     let _ = writeln!(o, "    }}");
 }
 
-/// The number a variable starts with, from its bytes in the file.
+fn emit_sysml_protocols(p: &ProtocolArtifacts, o: &mut String) {
+    let _ = writeln!(o, "\n    part def ProtocolArtifacts {{");
+    let mut names = Names::default();
+    names.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+    for (i, c) in p.crypto.iter().enumerate() {
+        let cname = names.add(&format!("crypto_{}", i + 1));
+        let _ = writeln!(o, "        part {cname} {{");
+        let _ = writeln!(o, "            attribute algorithm : String = {};", string(&c.algorithm));
+        let _ = writeln!(o, "            attribute kind : String = {};", string(&c.kind));
+        let _ = writeln!(o, "            attribute offset : Integer = {};", c.offset);
+        let _ = writeln!(o, "        }}");
+    }
+    for (i, cert) in p.certificates.iter().enumerate() {
+        let cname = names.add(&format!("cert_{}", i + 1));
+        let _ = writeln!(o, "        part {cname} {{");
+        let _ = writeln!(o, "            attribute kind : String = {};", string(&cert.kind));
+        let _ = writeln!(o, "            attribute offset : Integer = {};", cert.offset);
+        let _ = writeln!(o, "            attribute bytes : Integer = {};", cert.bytes);
+        let _ = writeln!(o, "        }}");
+    }
+    for (i, pb) in p.protobufs.iter().enumerate() {
+        let pname = names.add(&format!("proto_{}", i + 1));
+        let _ = writeln!(o, "        part {pname} {{");
+        let _ = writeln!(o, "            attribute file : String = {};", string(&pb.file));
+        if let Some(pkg) = &pb.package {
+            let _ = writeln!(o, "            attribute protoPackage : String = {};", string(pkg));
+        }
+        let mut mnames = Names::default();
+        mnames.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        mnames.used.extend(["file", "protoPackage"].map(String::from));
+        for msg in &pb.messages {
+            let mn = mnames.add(&format!("msg_{}", msg.name));
+            let fdesc: Vec<String> = msg.fields.iter().map(|f| format!("{} {} = {}", f.ty, f.name, f.number)).collect();
+            let _ = writeln!(o, "            part {mn} {{");
+            doc(o, "                ", &[format!("Protobuf message {}: {}.", msg.name, fdesc.join("; "))]);
+            let _ = writeln!(o, "            }}");
+        }
+        let _ = writeln!(o, "        }}");
+    }
+    let _ = writeln!(o, "    }}");
+}
 fn initial(bytes: &str, ty: &str, m: &Model) -> Option<String> {
     let (sizes, returns) = (BTreeMap::new(), BTreeMap::new());
     let types = Types { vars: BTreeMap::new(), pointer: (m.bits as u64 / 8).max(1), sizes: &sizes, returns: &returns, fields: None };

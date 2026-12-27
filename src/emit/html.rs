@@ -118,6 +118,11 @@ pub fn render_model(m: &Model) -> String {
     } else {
         ""
     };
+    let sec_tab = if m.security.is_some() || m.protocols.is_some() {
+        "<button class=\"tab\" onclick=\"showTab('sec',this)\">Security &amp; Protocols</button>"
+    } else {
+        ""
+    };
     let _ = writeln!(
         o,
         "<nav class=\"tabs\">\
@@ -125,7 +130,7 @@ pub fn render_model(m: &Model) -> String {
 <button class=\"tab\" onclick=\"showTab('sections',this)\">Sections ({})</button>\
 <button class=\"tab\" onclick=\"showTab('ifaces',this)\">Imports &amp; Exports</button>\
 <button class=\"tab\" onclick=\"showTab('types',this)\">Types, Vtables &amp; Globals</button>\
-{ui_tab}{surf_tab}\
+{ui_tab}{surf_tab}{sec_tab}\
 </nav>",
         m.functions.len(),
         m.sections.len()
@@ -433,6 +438,75 @@ pub fn render_model(m: &Model) -> String {
                 );
             }
             let _ = writeln!(o, "</tbody></table>");
+        }
+        let _ = writeln!(o, "</section>");
+    }
+
+    if m.security.is_some() || m.protocols.is_some() {
+        let _ = writeln!(o, "<section id=\"tab-sec\" class=\"panel\">");
+        if let Some(sec) = &m.security {
+            if let Some(h) = &sec.hardening {
+                let flag = |v: Option<bool>| match v { Some(true) => "enabled", Some(false) => "disabled", None => "n/a" };
+                let _ = writeln!(
+                    o,
+                    "<div class=\"card\" style=\"margin-bottom:14px;\"><strong>Hardening:</strong> PIE <code>{}</code> | NX <code>{}</code> | RELRO <code>{}</code> | Canary <code>{}</code> | CFG <code>{}</code> | Fortify <code>{}</code></div>",
+                    flag(h.pie),
+                    flag(h.nx),
+                    esc(h.relro.as_deref().unwrap_or("n/a")),
+                    flag(h.stack_canary),
+                    flag(h.cfg),
+                    flag(h.fortify)
+                );
+            }
+            if !sec.findings.is_empty() {
+                let _ = writeln!(o, "<h3>Security Findings ({})</h3><table><thead><tr><th>Rule</th><th>Severity</th><th>Category</th><th>Location</th><th>Message</th></tr></thead><tbody>", sec.findings.len());
+                for f in &sec.findings {
+                    let _ = writeln!(
+                        o,
+                        "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                        esc(&f.rule_id),
+                        esc(&f.severity),
+                        esc(&f.category),
+                        esc(f.location.as_deref().unwrap_or("")),
+                        esc(&f.message)
+                    );
+                }
+                let _ = writeln!(o, "</tbody></table>");
+            }
+        }
+        if let Some(proto) = &m.protocols {
+            if !proto.crypto.is_empty() {
+                let _ = writeln!(o, "<h3>Detected Cryptographic Constants ({})</h3><table><thead><tr><th>Algorithm</th><th>Kind</th><th>Offset</th></tr></thead><tbody>", proto.crypto.len());
+                for c in &proto.crypto {
+                    let _ = writeln!(o, "<tr><td><code>{}</code></td><td>{}</td><td><code>{:#x}</code></td></tr>", esc(&c.algorithm), esc(&c.kind), c.offset);
+                }
+                let _ = writeln!(o, "</tbody></table>");
+            }
+            if !proto.certificates.is_empty() {
+                let _ = writeln!(o, "<h3>Embedded Certificates ({})</h3><table><thead><tr><th>Kind</th><th>Offset</th><th>Bytes</th></tr></thead><tbody>", proto.certificates.len());
+                for c in &proto.certificates {
+                    let _ = writeln!(o, "<tr><td>{}</td><td><code>{:#x}</code></td><td>{}</td></tr>", esc(&c.kind), c.offset, c.bytes);
+                }
+                let _ = writeln!(o, "</tbody></table>");
+            }
+            if !proto.protobufs.is_empty() {
+                let _ = writeln!(o, "<h3>Recovered Protobuf Schemas ({})</h3>", proto.protobufs.len());
+                for pb in &proto.protobufs {
+                    let mut ptxt = format!("// {}\n", pb.file);
+                    if let Some(pkg) = &pb.package {
+                        ptxt.push_str(&format!("package {pkg};\n\n"));
+                    }
+                    for msg in &pb.messages {
+                        ptxt.push_str(&format!("message {} {{\n", msg.name));
+                        for fld in &msg.fields {
+                            let lbl = fld.label.as_deref().map(|l| format!("{l} ")).unwrap_or_default();
+                            ptxt.push_str(&format!("  {lbl}{} {} = {};\n", fld.ty, fld.name, fld.number));
+                        }
+                        ptxt.push_str("}\n");
+                    }
+                    let _ = writeln!(o, "<pre>{}</pre>", esc(&ptxt));
+                }
+            }
         }
         let _ = writeln!(o, "</section>");
     }
