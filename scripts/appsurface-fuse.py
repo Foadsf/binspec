@@ -50,12 +50,18 @@ def main() -> int:
     try:
         cap_file = None
         if appsurface:
-            target_name = args.target or bin_path.stem
+            target_name = args.target or str(bin_path)
             probe = subprocess.run(
-                [sys.executable, appsurface, "probe", target_name, "--json"],
+                [sys.executable, appsurface, "capture", target_name, "--static-only", "--json"],
                 capture_output=True,
                 text=True,
             )
+            if probe.returncode != 0 or not probe.stdout.strip().startswith("{"):
+                probe = subprocess.run(
+                    [sys.executable, appsurface, "probe", args.target or bin_path.stem, "--json"],
+                    capture_output=True,
+                    text=True,
+                )
             if probe.stdout.strip().startswith("{"):
                 try:
                     payload = json.loads(probe.stdout)
