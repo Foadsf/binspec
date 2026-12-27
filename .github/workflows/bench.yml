@@ -44,7 +44,6 @@ jobs:
           - { name: check-linux, run: 'BINSPEC_CHECK=1 b/binspec-new -q -j 1 -f json -o /dev/null --max-functions 300 old/binspec-linux-x86_64' }
           - { name: accuracy, run: 'for seed in 1 2 3; do for t in old/binspec-linux-x86_64 b/binspec-new; do echo "$t $seed"; python3 scripts/accuracy.py $t b/binspec-symbols 200 $seed; done; done' }
           - { name: phases, run: 'b/binspec-new -q --stats -f json -o /dev/null --max-functions 600 old/binspec-windows-x86_64.exe' }
-          - { name: everything-old, run: 'old/binspec-linux-x86_64 -q -f json -o self.json b/binspec-new && python3 scripts/accuracy.py b/binspec-new b/binspec-symbols --model self.json && python3 scripts/waste.py self.json' }
           - { name: everything-new, run: 'b/binspec-new -q --stats -f json -o self.json b/binspec-new && python3 scripts/accuracy.py b/binspec-new b/binspec-symbols --model self.json && python3 scripts/waste.py self.json' }
     name: ${{ matrix.name }}
     steps:

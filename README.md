@@ -168,6 +168,8 @@ $ cargo test --profile fast
 
 `specs/specs.bin` can be rebuilt from Ghidra's sources: `cargo run --release -p specpack -- PATH_TO_GHIDRA specs/specs.bin`. The result is identical, and [a workflow](.github/workflows/specs.yml) checks that.
 
+binspec is measured on its own executables: pushing to a branch `perf/...` runs [bench.yml](.github/workflows/bench.yml), which compares speed, recovery and accuracy with the last release and checks that the number of workers does not change the output. `BINSPEC_CHECK=1` in the environment repeats every reading in a new worker process and names the function whose reading left something behind.
+
 ## Licence
 
 MIT or Apache-2.0, at your choice. The executable contains third-party software, mainly the Ghidra decompiler (Apache-2.0); `binspec --licenses` prints all notices, which are also in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt). This project is not affiliated with the National Security Agency or the Ghidra project.

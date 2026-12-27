@@ -787,7 +787,16 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 },
             );
         }
+        // A function with variable arguments saves all argument registers, whether the caller set
+        // them or not (on x86-64 the register AL tells). Holding its callers to that list would make
+        // them, and everything that calls them, take and pass six and more parameters.
+        let variadic = |callee: u64| {
+            d.done.get(&callee).and_then(|f| f.lifted.as_ref()).is_some_and(|l| l.parameters.len() >= 14 || l.locals.iter().any(|v| v.name == "in_AL"))
+        };
         let short = |callee: u64| -> Vec<u64> {
+            if variadic(callee) {
+                return Vec::new();
+            }
             let Some(l) = d.done.get(&callee).and_then(|f| f.lifted.as_ref()).filter(|_| !info.functions.contains_key(&callee)) else { return Vec::new() };
             let calls = sites.get(&callee).into_iter().flatten();
             calls.filter(|c| c.2 < l.parameters.len() && c.0 != callee && !tried.contains(&(c.0, callee))).map(|c| c.0).collect()
@@ -825,7 +834,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         let (mut asked, mut cut) = (Vec::new(), Vec::new());
         let mut declare = Vec::new();
         let mut again: BTreeSet<u64> = BTreeSet::new();
-        for (callee, f) in d.done.iter().filter(|(a, _)| !info.functions.contains_key(a) && !open.contains(a)) {
+        for (callee, f) in d.done.iter().filter(|(a, _)| !info.functions.contains_key(a) && !open.contains(a) && !variadic(**a)) {
             let calls: &[(u64, u64, usize, usize)] = sites.get(callee).map_or(&[], |v| v);
             let (Some(l), Some(header)) = (&f.lifted, header(&f.out.code, *callee)) else { continue };
             let returns = (l.returns == "void" && !f.out.noreturn)
