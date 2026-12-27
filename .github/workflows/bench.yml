@@ -39,6 +39,9 @@ jobs:
           - { name: same-c, run: 'python3 scripts/compare.py --same - b/binspec-new /usr/bin/grep /usr/bin/sed /usr/bin/find' }
           - { name: same-large, run: 'python3 scripts/compare.py --same - b/binspec-new /usr/bin/tar /usr/bin/ssh' }
           - { name: same-c++, run: 'python3 scripts/compare.py --same - b/binspec-new /usr/bin/apt-get /usr/lib/x86_64-linux-gnu/libapt-private.so.0.0' }
+          - { name: check-gzip, run: 'BINSPEC_CHECK=1 b/binspec-new -q -f json -o /dev/null /usr/bin/gzip' }
+          - { name: check-windows, run: 'BINSPEC_CHECK=1 b/binspec-new -q -f json -o /dev/null --max-functions 600 old/binspec-windows-x86_64.exe' }
+          - { name: check-linux, run: 'BINSPEC_CHECK=1 b/binspec-new -q -f json -o /dev/null --max-functions 300 old/binspec-linux-x86_64' }
           - { name: accuracy, run: 'for seed in 1 2 3; do for t in old/binspec-linux-x86_64 b/binspec-new; do echo "$t $seed"; python3 scripts/accuracy.py $t b/binspec-symbols 200 $seed; done; done' }
           - { name: accuracy-whole-old, run: 'python3 scripts/accuracy.py --first old/binspec-linux-x86_64 b/binspec-symbols 1500' }
           - { name: accuracy-whole-new, run: 'python3 scripts/accuracy.py --first b/binspec-new b/binspec-symbols 1500' }

@@ -89,6 +89,16 @@ fn output_does_not_depend_on_scheduling() {
     }
 }
 
+/// Repeats every reading in a new worker; what the first one read before must not matter.
+#[test]
+fn nothing_survives_in_a_worker() {
+    for name in ["sample.x86_64-windows-gnu", "sample.arm-linux-gnueabihf"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture(name)).args(["-q", "-f", "json", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && !said.contains("not the same"), "{name}: {said}");
+    }
+}
+
 #[test]
 fn a_kept_reading_gives_the_same_specification() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("kept_{}", std::process::id()));

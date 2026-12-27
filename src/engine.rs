@@ -726,6 +726,8 @@ enum WorkerTransport {
 struct Worker {
     transport: WorkerTransport,
     told: usize,
+    /// Only while checking: the facts this worker was told and the functions it read.
+    past: Option<(Vec<Known>, Vec<u64>)>,
 }
 
 impl Drop for Worker {
@@ -768,7 +770,7 @@ impl Worker {
             }
         });
         write_frame(&mut stdin, &serde_json::to_vec(job)?)?;
-        let w = Worker { transport: WorkerTransport::Subprocess { child, stdin, frames }, told: 0 };
+        let w = Worker { transport: WorkerTransport::Subprocess { child, stdin, frames }, told: 0, past: std::env::var_os("BINSPEC_CHECK").map(|_| Default::default()) };
         let WorkerTransport::Subprocess { frames, .. } = &w.transport else { unreachable!() };
         match frames.recv_timeout(Duration::from_secs(300)) {
             Ok(b) if b == b"ready" => Ok(w),
@@ -847,6 +849,7 @@ impl Worker {
             Ok(Ok(())) => Ok(Worker {
                 transport: WorkerTransport::InProcess { tx: Some(req_tx), rx: res_rx, handle: Some(handle) },
                 told: 0,
+                past: None,
             }),
             Ok(Err(e)) => bail!("{e}"),
             Err(_) => bail!("the decompiler did not start"),
@@ -856,6 +859,13 @@ impl Worker {
     fn run_delta(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
         let started = std::time::Instant::now();
         let mut r = self.ask(addr, stub, delta, limit);
+        if let Some((facts, read)) = &mut self.past {
+            facts.extend_from_slice(delta);
+            if let (false, Ok(out), Some(job)) = (stub, &r, CHECKED.get()) {
+                check(job, facts, read, out, limit);
+            }
+            read.push(addr);
+        }
         if !stub {
             if r.is_err() {
                 crate::stats::count("crashes and time limits", 1);
@@ -907,6 +917,50 @@ impl Worker {
     }
 }
 
+/// Set while checking, see [`check`].
+static CHECKED: std::sync::OnceLock<Job> = std::sync::OnceLock::new();
+
+/// With BINSPEC_CHECK in the environment, every reading is repeated by a new worker that knows the
+/// same but has read nothing. A difference means that something survives inside a worker, which
+/// makes the result depend on scheduling. The functions whose reading causes it are named.
+fn check(job: &Job, facts: &[Known], read: &[u64], out: &Output, limit: Duration) {
+    let again = |first: &[u64]| -> Option<Output> {
+        let mut w = Worker::start(job).ok()?;
+        w.past = None;
+        let mut delta = facts;
+        for a in first {
+            let _ = w.ask(*a, false, delta, limit);
+            delta = &[];
+        }
+        w.ask(out.addr, false, delta, limit).ok()
+    };
+    let same = |o: &Option<Output>| o.as_ref().is_none_or(|o| o.code == out.code && o.globals == out.globals && o.warnings == out.warnings);
+    let fresh = again(&[]);
+    if same(&fresh) {
+        return;
+    }
+    let fresh = fresh.unwrap_or_default();
+    let change = out.code.lines().zip(fresh.code.lines()).find(|(a, b)| a != b);
+    eprintln!("not the same: fn_{:x} after {} others with {} facts: {change:?} {:?} {:?}", out.addr, read.len(), facts.len(), out.warnings, fresh.warnings);
+    if !same(&again(read)) {
+        eprintln!("  nor when the others are read again with the same facts");
+        return;
+    }
+    // Halve the list of functions read before as long as one half is enough.
+    let mut cause = read.to_vec();
+    while cause.len() > 1 {
+        let (a, b) = cause.split_at(cause.len() / 2);
+        cause = if same(&again(b)) {
+            b.to_vec()
+        } else if same(&again(a)) {
+            a.to_vec()
+        } else {
+            break;
+        };
+    }
+    eprintln!("  caused by reading {}", cause.iter().map(|a| format!("fn_{a:x}")).collect::<Vec<_>>().join(" "));
+}
+
 pub struct Pool {
     job: Job,
     snapshot_path: Option<PathBuf>,
@@ -937,6 +991,9 @@ impl Pool {
         }
         // Start one now, so that a broken set-up is reported instead of hidden in every function.
         let _t = crate::stats::phase("start first worker");
+        if std::env::var_os("BINSPEC_CHECK").is_some() {
+            let _ = CHECKED.set(job.clone());
+        }
         let first = Worker::start(&job)?;
         let mut v: Vec<Option<Worker>> = vec![Some(first)];
         v.resize_with(workers.max(1), || None);

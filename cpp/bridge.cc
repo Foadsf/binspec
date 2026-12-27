@@ -1376,6 +1376,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     for (const Address &a : s->arch->lookups->asked)
       if (a.getSpace() == spc && s->bytes(a) != addr) emit(ctx, K_LOOKUP, s->bytes(a), "", 0);
     s->tables.clear();
+    // Kept by address only: whether something is a text depends on who asked first, and for which type.
+    s->arch->stringManager->clear();
     if (fd != nullptr) {
       for (int4 i = 0; i < fd->numJumpTables(); ++i) {
         JumpTable *jt = fd->getJumpTable(i);

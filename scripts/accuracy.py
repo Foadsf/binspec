@@ -43,10 +43,10 @@ def signature(name):
 
 
 def main():
-    tool, program = sys.argv[1:3]
     first = "--first" in sys.argv
     if first:  # the program's first functions instead of a sample, read like a whole program
         sys.argv.remove("--first")
+    tool, program = sys.argv[1:3]
     count, seed = int((sys.argv + ["300"])[3]), int((sys.argv + ["", "1"])[4]) if len(sys.argv) > 4 else 1
     symbols = subprocess.check_output(["nm", "-S", "--defined-only", program], text=True).splitlines()
     table = collections.defaultdict(set)
