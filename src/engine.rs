@@ -909,6 +909,8 @@ pub struct Pool {
     known: Vec<Known>,
     /// Sizes as the file states them. Large functions go first, so that none is left for the end.
     sizes: BTreeMap<u64, u64>,
+    /// Where finished readings are kept, and what they depend on besides the function's address.
+    cache: Option<(PathBuf, String)>,
 }
 
 impl Drop for Pool {
@@ -932,7 +934,20 @@ impl Pool {
         let mut v: Vec<Option<Worker>> = vec![Some(first)];
         v.resize_with(workers.max(1), || None);
         let sizes = p.seeds.iter().filter_map(|(a, s)| Some((*a, s.size?))).collect();
-        Ok(Pool { job, snapshot_path, workers: v, limit, known: Vec::new(), sizes })
+        Ok(Pool { job, snapshot_path, workers: v, limit, known: Vec::new(), sizes, cache: None })
+    }
+
+    pub fn use_cache(&mut self, dir: PathBuf, context: String) {
+        self.cache = Some((dir, context));
+    }
+
+    /// Keep readings that were made with everything there is to know.
+    pub fn store<'a>(&self, outputs: impl Iterator<Item = &'a Output>) {
+        if let Some((dir, context)) = &self.cache {
+            for o in outputs.filter(|o| o.error.is_none() && o.knew != usize::MAX) {
+                let _ = crate::cache::put_fn(dir, &crate::cache::fn_digest(context, o.addr), o);
+            }
+        }
     }
 
     /// How many facts the workers know, or will know before their next function.
@@ -964,6 +979,7 @@ impl Pool {
         let (tx, rx) = channel::<Output>();
         let job = &self.job;
         let limit = self.limit;
+        let cache = &self.cache;
         let mut in_flight = queue_state.0.lock().unwrap().0.len();
 
         std::thread::scope(|s| {
@@ -981,6 +997,15 @@ impl Pool {
                             None => break,
                         }
                     };
+                    let kept = cache.as_ref().and_then(|(dir, context)| crate::cache::get_fn(dir, &crate::cache::fn_digest(context, addr)));
+                    if let Some(mut out) = kept {
+                        crate::stats::count("readings from the cache", 1);
+                        out.knew = usize::MAX;
+                        if tx.send(out).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     if slot.is_none() {
                         *slot = Worker::start(job).ok();
                     }

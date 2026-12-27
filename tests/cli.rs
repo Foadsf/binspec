@@ -90,6 +90,30 @@ fn output_does_not_depend_on_scheduling() {
 }
 
 #[test]
+fn a_kept_reading_gives_the_same_specification() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("kept_{}", std::process::id()));
+    let kept = ["--cache-dir", dir.to_str().unwrap()];
+    for name in ["sample.x86_64-linux-gnu", "sample.arm-linux-gnueabihf", "forward.aarch64-linux-gnu", "sample.riscv64-linux-gnu"] {
+        let f = fixture(name);
+        // The whole model is found again with the same options, single functions with others.
+        let first = text(&f, &[&kept[..], &["-f", "json"]].concat());
+        let again = text(&f, &[&kept[..], &["-f", "json", "--redact-secrets"]].concat());
+        assert_eq!(first, text(&f, &["-f", "json"]), "{name}");
+        assert_eq!(again, text(&f, &["-f", "json", "--redact-secrets"]), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn text_that_only_looks_like_the_start_of_a_secret_does_no_harm() {
+    for (i, s) in ["Authorization: Bearer ", "header Bearer \u{e9}t\u{e9}", "Basic \u{1f600}", "?token=\u{e9}", "password="].iter().enumerate() {
+        let f = temporary(&format!("prefix{i}"), format!("{s}\0some more text here\0").as_bytes());
+        for args in [&["-f", "json"][..], &["-f", "sysml", "--redact-secrets"]] {
+            text(&f, args);
+        }
+    }
+}
+#[test]
 fn unoptimised_switch_is_a_switch() {
     let c = text(&fixture("unoptimised.x86_64-linux-gnu"), &["-f", "c", "--function", "describe"]);
     for want in ["switch (param_1)", "case 6:", "\"star\"", "default:", "\"unknown shape\""] {
@@ -601,7 +625,19 @@ fn jvm_security_protocols_and_incremental_cache() {
 
     // 3. Crypto + PEM + Protobuf protocol artifact extraction into JSON, SysML, and HTML.
     let mut pblob = Vec::new();
-    pblob.extend_from_slice(&[0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76]);
+    // The complete S-box of AES, from its definition; the first bytes alone prove nothing.
+    let mut sbox = [0x63u8; 256];
+    let (mut p, mut q) = (1u8, 1u8);
+    for _ in 0..255 {
+        p ^= (p << 1) ^ if p & 0x80 != 0 { 0x1b } else { 0 };
+        q ^= q << 1;
+        q ^= q << 2;
+        q ^= q << 4;
+        q ^= if q & 0x80 != 0 { 0x09 } else { 0 };
+        sbox[p as usize] = 0x63 ^ q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4);
+    }
+    assert!(json(&temporary("proto_prefix.bin", &sbox[..16]), &[])["protocols"].is_null());
+    pblob.extend_from_slice(&sbox);
     pblob.extend_from_slice(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
     let pfile = temporary("proto_crypto.bin", &pblob);
     let pm = json(&pfile, &[]);

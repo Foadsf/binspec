@@ -595,4 +595,32 @@ mod tests {
         assert!(cli.notable_flags.contains(&"--json".to_string()));
         assert!(s.network_endpoints.iter().any(|e| e.host.as_deref() == Some("api.myapp.io") && e.path == "/v1/projects"));
     }
+
+    #[test]
+    fn a_program_that_looks_for_frameworks_does_not_use_them() {
+        let mut m = crate::analyze::empty_model();
+        (m.format, m.os, m.kind) = ("PE".into(), "windows".into(), "executable".into());
+        m.libraries = vec!["KERNEL32.dll".into(), "ntdll.dll".into()];
+        let known = "WRY_WEBVIEWChrome_WidgetWin_0WebView2Loader--remote-debugging-portorg.gtk.Actionsorg.freedesktop.DBus";
+        m.strings.push(StringRef { address: 0x1000, value: known.into() });
+        let mut pe = vec![0u8; 0x120];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[0xdc..0xde].copy_from_slice(&3u16.to_le_bytes()); // console
+        pe.extend_from_slice(b"BSJB.bamlMSBAMLXBF\0 more");
+
+        m.ui = crate::ui::extract(&pe, &m);
+        assert!(m.ui.is_none());
+        let looks = discover(&pe, &m, None);
+        if let Some(s) = &looks {
+            assert_eq!(s.fabric, "cli");
+            assert_eq!(s.ui_observability, "none_confirmed");
+            assert!(s.app_model.is_none() && s.scripting_engines.is_empty() && s.ipc_protocols.is_empty());
+        }
+        // The same text in a program that opens windows is evidence.
+        m.libraries.push("USER32.dll".into());
+        assert_eq!(discover(&pe, &m, None).unwrap().app_model.as_deref(), Some("chromium"));
+    }
 }

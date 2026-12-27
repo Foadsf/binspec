@@ -129,34 +129,10 @@ pub fn put(dir: &Path, key: &str, model: &Model) -> Result<()> {
     Ok(())
 }
 
-/// Content-addressed key for an individual function's decompiler `Output`.
-pub fn fn_digest(
-    arch: &str,
-    compiler: &str,
-    addr: u64,
-    code_bytes: &[u8],
-    context_digest: &str,
-    declared_sig: Option<&str>,
-) -> String {
-    let mut h = Sha256::new();
-    h.update(env!("CARGO_PKG_VERSION").as_bytes());
-    h.update(b"|");
-    h.update(arch.as_bytes());
-    h.update(b"|");
-    h.update(compiler.as_bytes());
-    h.update(b"|");
-    h.update(addr.to_le_bytes());
-    h.update(b"|");
-    h.update(context_digest.as_bytes());
-    h.update(b"|");
-    if let Some(sig) = declared_sig {
-        h.update(sig.as_bytes());
-    }
-    h.update(b"|");
-    h.update(code_bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+/// Key of one function's reading. `context` stands for the program, its debug information and the options.
+pub fn fn_digest(context: &str, addr: u64) -> String {
+    crate::sha256(format!("{context}|{addr:x}").as_bytes())
 }
-
 pub fn get_fn(dir: &Path, key: &str) -> Option<crate::engine::Output> {
     let text = std::fs::read_to_string(dir.join("fns").join(format!("{key}.json"))).ok()?;
     serde_json::from_str(&text).ok()

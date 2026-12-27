@@ -551,79 +551,25 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                     || f.out.jumps.iter().any(|j| *j != addr && starts.outdated(*j, f.out.knew))
                     || code_pointers(Some(f), p).iter().any(|j| *j != addr && starts.outdated(*j, f.out.knew));
                 let mut again: BTreeSet<u64> = late.then_some(addr).into_iter().collect();
-                again.extend(now_noreturn.iter().filter_map(|a| ends.readers.get(a)).flatten());
-                again.extend(fresh.keys().filter_map(|a| starts.readers.get(a)).flatten());
+                let older = |a: &&u64| d.done.get(a).is_some_and(|f| f.out.knew < facts);
+                again.extend(now_noreturn.iter().filter_map(|a| ends.readers.get(a)).flatten().filter(older));
+                again.extend(fresh.keys().filter_map(|a| starts.readers.get(a)).flatten().filter(older));
                 more.extend(again.into_iter().filter(|a| queued.insert(*a)));                (more, new_known)
             });
         };
 
         let initial_all: Vec<u64> = std::mem::take(&mut pending).into_iter().collect();
-        let fn_ctx_digest = o.fn_cache_dir.as_ref().map(|_| {
-            let mut buf = String::new();
-            for imp in &p.imports {
-                buf.push_str(&format!("{}:{:#x};", imp.name, imp.addr));
-            }
-            for (&a, (nm, sz)) in &p.objects {
-                buf.push_str(&format!("g:{a:#x}:{nm}:{sz};"));
-            }
-            crate::sha256(buf.as_bytes())
-        });
-        let fn_bytes = |a: u64| -> Option<&[u8]> {
-            let sz = p.seeds.get(&a).and_then(|s| s.size)? as usize;
-            if sz == 0 || sz > 256 * 1024 {
-                return None;
-            }
-            let seg = p.segment_at(a)?;
-            let rel = (a - seg.addr) as usize;
-            seg.data.get(rel..rel.checked_add(sz)?)
-        };
-        let mut initial = Vec::with_capacity(initial_all.len());
-        let mut cache_hits = 0usize;
-        if let (Some(cdir), Some(ctx_d)) = (&o.fn_cache_dir, &fn_ctx_digest) {
-            let lang = p.language.as_deref().unwrap_or(&p.arch);
-            for a in initial_all {
-                let sig = info.functions.get(&a).map(|df| format!("{}:{:?}", df.declared.returns, df.declared.parameters));
-                let hit = fn_bytes(a)
-                    .map(|cb| crate::cache::fn_digest(lang, &p.compiler, a, cb, ctx_d, sig.as_deref()))
-                    .and_then(|k| crate::cache::get_fn(cdir, &k));
-                if let Some(mut out) = hit {
-                    // Only reuse cached output if all of its direct callees are already known seeds
-                    let callees_known = out.calls.iter().all(|(t, _)| {
-                        let t = p.aliases.get(t).copied().unwrap_or(*t);
-                        d.known.contains(&t) || externals.contains_key(&t)
-                    });
-                    if callees_known && out.error.is_none() && !out.noreturn && out.jumps.is_empty() {
-                        let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
-                        d.done.insert(a, Found { out, lifted });
-                        cache_hits += 1;
-                        continue;
-                    }
-                }
-                initial.push(a);
-            }
-        } else {
-            initial = initial_all;
+        // Everything a reading depends on apart from what the analysis itself finds out, which is
+        // the same every time. A finished reading can then be used again as it is.
+        if let Some(dir) = &o.fn_cache_dir {
+            let mut job = o.job.clone();
+            (job.path, job.pdb, job.dsym, job.svd, job.snapshot, job.measure) = (String::new(), None, None, None, None, false);
+            let context = crate::sha256(&serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), &job, &p.language, &p.compiler, info))?);
+            pool.use_cache(dir.clone(), context);
         }
-        if !initial.is_empty() {
-            run_stream(&mut pool, d, initial, true, &mut completed_count, &mut ends, &mut starts);
-        }
-        // Persist newly decompiled functions into the per-function incremental cache.
-        if let (Some(cdir), Some(ctx_d)) = (&o.fn_cache_dir, &fn_ctx_digest) {
-            let lang = p.language.as_deref().unwrap_or(&p.arch);
-            for (&a, found) in &d.done {
-                if found.out.error.is_none() {
-                    if let Some(cb) = fn_bytes(a) {
-                        let sig = info.functions.get(&a).map(|df| format!("{}:{:?}", df.declared.returns, df.declared.parameters));
-                        let k = crate::cache::fn_digest(lang, &p.compiler, a, cb, ctx_d, sig.as_deref());
-                        let _ = crate::cache::put_fn(cdir, &k, &found.out);
-                    }
-                }
-            }
-            if cache_hits > 0 {
-                m.diagnostics.push(format!("reused {cache_hits}/{} functions from incremental function cache", d.done.len()));
-            }
-        }
-        // One pass for weak code pointers (callbacks, vtables) after direct reachability finishes.
+        if !initial_all.is_empty() {
+            run_stream(&mut pool, d, initial_all, true, &mut completed_count, &mut ends, &mut starts);
+        }        // One pass for weak code pointers (callbacks, vtables) after direct reachability finishes.
         let mut covered: Vec<(u64, u64)> = Vec::new();
         for f in d.done.values() {
             let size = p.seeds.get(&f.out.addr).and_then(|s| s.size).unwrap_or(0);
@@ -648,6 +594,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             let init_more: Vec<u64> = init_more.into_iter().collect();
             run_stream(&mut pool, d, init_more, false, &mut completed_count, &mut ends, &mut starts);
         }
+        pool.store(d.done.values().map(|f| &f.out));
     } else {
     // Bounded wave discovery when `--function` or `--max-functions` constrains the subset.
     for _ in 0..64 {
