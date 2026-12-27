@@ -15,7 +15,50 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
+
+// The decompiler builds its graphs from millions of small nodes. The allocators of Windows and of
+// musl spend a large part of the run on them, so the C++ side uses mimalloc instead.
+extern "C" {
+void *mi_malloc(size_t size);
+void mi_free(void *p);
+}
+#ifdef _WIN32
+extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread(void);
+extern "C" __declspec(dllimport) int __stdcall GetThreadTimes(void *, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
+#else
+#include <time.h>
+#endif
+/// Processor time of this thread in microseconds. It does not depend on what else is running.
+extern "C" uint64_t bs_cpu_time(void)
+{
+#ifdef _WIN32
+  uint64_t t[4] = {0, 0, 0, 0};
+  GetThreadTimes(GetCurrentThread(), &t[0], &t[1], &t[2], &t[3]);
+  return (t[2] + t[3]) / 10;
+#else
+  struct timespec t = {0, 0};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+  return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+#endif
+}
+static void *obtain(size_t n)
+{
+  void *p = mi_malloc(n);
+  if (p == nullptr) throw std::bad_alloc();
+  return p;
+}
+void *operator new(size_t n) { return obtain(n); }
+void *operator new[](size_t n) { return obtain(n); }
+void *operator new(size_t n, const std::nothrow_t &) noexcept { return mi_malloc(n); }
+void *operator new[](size_t n, const std::nothrow_t &) noexcept { return mi_malloc(n); }
+void operator delete(void *p) noexcept { mi_free(p); }
+void operator delete[](void *p) noexcept { mi_free(p); }
+void operator delete(void *p, size_t) noexcept { mi_free(p); }
+void operator delete[](void *p, size_t) noexcept { mi_free(p); }
+void operator delete(void *p, const std::nothrow_t &) noexcept { mi_free(p); }
+void operator delete[](void *p, const std::nothrow_t &) noexcept { mi_free(p); }
 
 using namespace ghidra;
 
@@ -1047,9 +1090,24 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     arch->print->docFunction(fd);
     string text = out.str();
     emit(ctx, K_CODE, 0, text.data(), text.size());
+    // Declarations of the globals this code names. Printing all of them costs more than the function
+    // itself in programs with debug information.
     ostringstream globals;
     arch->print->setOutputStream(&globals);
-    arch->print->docAllGlobals();
+    PrintC *printer = dynamic_cast<PrintC *>(arch->print);
+    std::set<string> names;
+    for (size_t i = 0; i < text.size();) {
+      size_t from = i;
+      while (i < text.size() && (isalnum((unsigned char)text[i]) || text[i] == '_')) ++i;
+      if (i > from && !isdigit((unsigned char)text[from])) names.insert(text.substr(from, i - from));
+      if (i == from) ++i;
+    }
+    for (const string &n : names) {
+      vector<Symbol *> found;
+      s->global()->queryByName(n, found);
+      for (const Symbol *sym : found)
+        if (dynamic_cast<const FunctionSymbol *>(sym) == nullptr && dynamic_cast<const LabSymbol *>(sym) == nullptr) printer->docSingleGlobal(sym);
+    }
     text = globals.str();
     emit(ctx, K_GLOBALS, 0, text.data(), text.size());
 

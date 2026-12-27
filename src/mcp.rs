@@ -106,6 +106,7 @@ impl ServerState {
                     member: None,
                     scan_prologues: false,
                     max_insns: 100_000,
+                    measure: false,
                 },
                 jobs: cores.max(1),
                 timeout: Duration::from_secs(120),

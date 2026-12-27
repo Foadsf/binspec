@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, capture, diff, emit, engine, ir, mcp, parse_number, redact, sha256, specs, system};
+use binspec::{analyze, cache, capture, diff, emit, engine, ir, mcp, parse_number, redact, sha256, specs, stats, system};
 use clap::{Parser, ValueEnum};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Turn any binary into a deterministic specification of its architecture and algorithms.
 ///
@@ -149,6 +152,10 @@ struct Cli {
     #[arg(short, long)]
     quiet: bool,
 
+    /// Report on standard error where the time went
+    #[arg(long)]
+    stats: bool,
+
     /// List the supported processors
     #[arg(long)]
     list_archs: bool,
@@ -251,6 +258,16 @@ fn run() -> Result<()> {
     if cli.mcp {
         return mcp::serve_stdio();
     }
+    let started = std::time::Instant::now();
+    if cli.stats {
+        stats::enable();
+    }
+    let done = |r: Result<()>| {
+        if let Some(text) = stats::report(started.elapsed()) {
+            eprint!("{text}");
+        }
+        r
+    };
     let path = cli.binary.unwrap();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     let jobs = cli.jobs.unwrap_or(cores).max(1);
@@ -307,6 +324,7 @@ fn run() -> Result<()> {
                 member: cli.member.clone(),
                 scan_prologues: cli.scan_prologues,
                 max_insns: cli.max_instructions,
+                measure: cli.stats,
             },
             jobs,
             timeout,
@@ -418,13 +436,16 @@ fn run() -> Result<()> {
             write_file(&dir.join(format!("{stem}.slint")), &render(&model, Format::Slint)?)?;
             write_file(&dir.join(format!("{stem}.qml")), &render(&model, Format::Qml)?)?;
         }
-        return Ok(());
+        return done(Ok(()));
     }
-    let out = render(&model, cli.format)?;
-    match cli.output {
+    let out = {
+        let _t = stats::phase("write output");
+        render(&model, cli.format)?
+    };
+    done(match cli.output {
         Some(p) => write_file(&p, &out),
         None => print(&out),
-    }
+    })
 }
 
 fn main() -> ExitCode {

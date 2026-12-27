@@ -6,7 +6,7 @@ use crate::engine::{Job, Known, Output, Pool};
 use crate::image::{self, Loaded, Program};
 use crate::ir::*;
 use crate::specs::Specs;
-use crate::{blob, libc};
+use crate::{blob, libc, stats};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
@@ -69,7 +69,9 @@ pub fn empty_model() -> Model {
 
 pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
     let specs = Specs::open()?;
+    let t = stats::phase("read file");
     let loaded = if o.data_only { Loaded::Data } else { image::load(data, &specs, &o.job.options())? };
+    drop(t);
     let mut m = Model { sha256: o.job.sha256.clone(), size: data.len() as u64, ..empty_model() };
     let bundle = if o.bundle && !o.job.path.is_empty() {
         Some(crate::ui::bundle::scan_bundle(std::path::Path::new(&o.job.path)))
@@ -139,7 +141,9 @@ fn program(
     m: &mut Model,
     bundle: Option<&crate::ui::bundle::BundleScanResult>,
 ) -> Result<()> {
+    let t = stats::phase("read debug information");
     let mut info = debug::read(data, &mut p, &o.job.options(), o.job.pdb.as_deref(), o.job.dsym.as_deref(), Some(&o.job.path))?;
+    drop(t);
     if let Some(svd_path) = o.job.svd.as_deref() {
         let xml = std::fs::read_to_string(svd_path).map_err(|e| anyhow::anyhow!("cannot read SVD '{svd_path}': {e}"))?;
         let regs = crate::firmware::parse_svd(&xml)?;
@@ -221,15 +225,25 @@ fn program(
         m.diagnostics.push(format!("no processor specification for {}: functions are not analysed", p.arch));
     }
     let _ = specs;
+    let t = stats::phase("assemble model");
     assemble(&p, &info, o, d, m, &vtable_slots);
     if o.skip_runtime {
         filter_runtime_functions(m);
     }
     refine_callgraph_signatures(m);
+    drop(t);
+    let t = stats::phase("user interface");
     m.ui = crate::ui::extract_with_bundle(data, m, bundle);
+    drop(t);
+    let t = stats::phase("surfaces");
     m.surfaces = crate::surfaces::discover(data, m, bundle);
+    drop(t);
+    let t = stats::phase("security");
     m.security = crate::security::audit(data, m);
+    drop(t);
+    let t = stats::phase("protocols");
     m.protocols = crate::protocols::extract(data);
+    drop(t);
     Ok(())
 }
 
@@ -405,6 +419,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
     };
 
+    let t = stats::phase("import stubs");
     // Import stubs first: callers need to know which of them never return.
     let mut candidates = stub_candidates(p);
     candidates.extend(&p.stubs);
@@ -422,6 +437,8 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     pool.tell(d.thunks.iter().map(|(&a, t)| Known { addr: a, noreturn: d.noreturn.contains(&a), thumb: None, like: externals.get(t).copied(), declare: None }));
     d.known.extend(d.thunks.keys());
 
+    drop(t);
+    let t = stats::phase("decompile");
     let wanted: Option<BTreeSet<u64>> = (!o.only.is_empty()).then(|| {
         let by_name = |n: &str| p.seeds.iter().filter(|s| s.1.name.as_deref() == Some(n)).map(|s| *s.0).collect::<Vec<_>>();
         o.only
@@ -456,15 +473,27 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         // waiting for the slowest function in a batch. Fixed-point tracking of noreturn callees
         // and jump targets keeps the final IR independent of worker completion order.
         let mut completed_count = 0usize;
-        let mut applied_nr: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-        let mut applied_jumps: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        // Who depends on a function that does not return, or on a jump target being a function,
+        // and when the workers were told. A reading that is older than such a fact is repeated.
+        #[derive(Default)]
+        struct Dependence {
+            told: BTreeMap<u64, usize>,
+            readers: BTreeMap<u64, BTreeSet<u64>>,
+        }
+        impl Dependence {
+            fn outdated(&self, on: u64, knew: usize) -> bool {
+                self.told.get(&on).is_some_and(|&at| at >= knew)
+            }
+        }
+        let (mut ends, mut starts) = (Dependence::default(), Dependence::default());
         let run_stream = |pool: &mut Pool,
                           d: &mut Discovery,
                           initial: Vec<u64>,
                           check_entries: bool,
                           completed_count: &mut usize,
-                          applied_nr: &mut BTreeMap<u64, BTreeSet<u64>>,
-                          applied_jumps: &mut BTreeMap<u64, BTreeSet<u64>>| {
+                          ends: &mut Dependence,
+                          starts: &mut Dependence| {
+            let mut facts = pool.facts();
             let mut queued: BTreeSet<u64> = initial.iter().copied().collect();
             pool.run_streaming(initial, |out| {
                 queued.remove(&out.addr);
@@ -508,36 +537,23 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                         more.push(a);
                     }
                 }
-                // Check whether `addr` itself missed a noreturn callee or jump target discovered while it was in flight.
-                if let Some(f) = d.done.get(&addr) {
-                    let cur_nr: BTreeSet<u64> = f.out.calls.iter().map(|c| c.0).filter(|c| d.noreturn.contains(c)).collect();
-                    let cur_jp: BTreeSet<u64> = f.out.jumps.iter().copied().filter(|j| d.known.contains(j) && *j != addr).collect();
-                    let nr_changed = applied_nr.get(&addr).is_none_or(|prev| prev != &cur_nr) && !cur_nr.is_empty();
-                    let jp_changed = applied_jumps.get(&addr).is_none_or(|prev| prev != &cur_jp) && !cur_jp.is_empty();
-                    if nr_changed || jp_changed {
-                        applied_nr.insert(addr, cur_nr);
-                        applied_jumps.insert(addr, cur_jp);
-                        if queued.insert(addr) {
-                            more.push(addr);
-                        }
-                    }
+                for (i, k) in new_known.iter().enumerate() {
+                    let at = if k.noreturn { &mut ends.told } else { &mut starts.told };
+                    at.entry(k.addr).or_insert(facts + i);
                 }
-                if !now_noreturn.is_empty() || !fresh.is_empty() {
-                    for f in d.done.values() {
-                        let a = f.out.addr;
-                        let again = f.out.calls.iter().any(|c| now_noreturn.contains(&c.0)) || f.out.jumps.iter().any(|j| fresh.contains_key(j));
-                        if again {
-                            let cur_nr: BTreeSet<u64> = f.out.calls.iter().map(|c| c.0).filter(|c| d.noreturn.contains(c)).collect();
-                            let cur_jp: BTreeSet<u64> = f.out.jumps.iter().copied().filter(|j| d.known.contains(j) && *j != a).collect();
-                            applied_nr.insert(a, cur_nr);
-                            applied_jumps.insert(a, cur_jp);
-                            if queued.insert(a) {
-                                more.push(a);
-                            }
-                        }
-                    }
-                }
-                (more, new_known)
+                facts += new_known.len();
+                let f = &d.done[&addr];
+                f.out.calls.iter().for_each(|c| _ = ends.readers.entry(c.0).or_default().insert(addr));
+                let code = f.out.jumps.iter().copied().chain(code_pointers(Some(f), p));
+                code.filter(|j| *j != addr).for_each(|j| _ = starts.readers.entry(j).or_default().insert(addr));
+                // Readings that were made without a fact that came up since, this one included.
+                let late = f.out.calls.iter().any(|c| ends.outdated(c.0, f.out.knew))
+                    || f.out.jumps.iter().any(|j| *j != addr && starts.outdated(*j, f.out.knew))
+                    || code_pointers(Some(f), p).iter().any(|j| *j != addr && starts.outdated(*j, f.out.knew));
+                let mut again: BTreeSet<u64> = late.then_some(addr).into_iter().collect();
+                again.extend(now_noreturn.iter().filter_map(|a| ends.readers.get(a)).flatten());
+                again.extend(fresh.keys().filter_map(|a| starts.readers.get(a)).flatten());
+                more.extend(again.into_iter().filter(|a| queued.insert(*a)));                (more, new_known)
             });
         };
 
@@ -589,7 +605,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             initial = initial_all;
         }
         if !initial.is_empty() {
-            run_stream(&mut pool, d, initial, true, &mut completed_count, &mut applied_nr, &mut applied_jumps);
+            run_stream(&mut pool, d, initial, true, &mut completed_count, &mut ends, &mut starts);
         }
         // Persist newly decompiled functions into the per-function incremental cache.
         if let (Some(cdir), Some(ctx_d)) = (&o.fn_cache_dir, &fn_ctx_digest) {
@@ -624,16 +640,13 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
         let weak_fresh: Vec<u64> = weak.into_iter().filter(|a| !d.known.contains(a) && !inside(*a)).collect();
         if !weak_fresh.is_empty() {
+            starts.told.extend(weak_fresh.iter().enumerate().map(|(i, a)| (*a, pool.facts() + i)));
             pool.tell(weak_fresh.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
             d.known.extend(&weak_fresh);
-            let weak_set: BTreeSet<u64> = weak_fresh.iter().copied().collect();
-            let mut init_more = weak_fresh;
-            for f in d.done.values() {
-                if f.out.jumps.iter().any(|j| weak_set.contains(j)) {
-                    init_more.push(f.out.addr);
-                }
-            }
-            run_stream(&mut pool, d, init_more, false, &mut completed_count, &mut applied_nr, &mut applied_jumps);
+            let mut init_more: BTreeSet<u64> = weak_fresh.iter().filter_map(|a| starts.readers.get(a)).flatten().copied().collect();
+            init_more.extend(weak_fresh);
+            let init_more: Vec<u64> = init_more.into_iter().collect();
+            run_stream(&mut pool, d, init_more, false, &mut completed_count, &mut ends, &mut starts);
         }
     } else {
     // Bounded wave discovery when `--function` or `--max-functions` constrains the subset.
@@ -728,7 +741,10 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
     }
     }
+    drop(t);
+    let t = stats::phase("repair signatures");
     repair_signatures(&mut pool, info, p, d);
+    drop(t);
     if show {
         eprint!("\r                              \r");
     }
@@ -780,8 +796,12 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     // Calls that were read again already; whatever they lack now cannot be found.
     let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // Reading a very large function takes as long as reading hundreds of others. These wait until
+    // nothing changes among the rest, and are then read once with everything that was learned.
+    const LARGE: u64 = 2000;
+    let mut postponed: BTreeSet<u64> = BTreeSet::new();
     // From the bottom of the call graph upwards, one level per round.
-    for _ in 0..12 {
+    for round in 0..16 {
         let mut sites: BTreeMap<u64, Vec<(u64, u64, usize)>> = BTreeMap::new();
         let mut used: BTreeSet<u64> = BTreeSet::new();
         for (&caller, f) in &d.done {
@@ -865,6 +885,11 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 let text = format!("extern {};", header.replacen(&own, &format!("fn_{at:x}("), 1));
                 declare.push(Known { addr: at, noreturn: d.noreturn.contains(&at), thumb: None, like: None, declare: Some(text) });
             }
+        }
+        postponed.extend(again.iter().copied().filter(|a| d.done.get(a).is_some_and(|f| f.out.instructions > LARGE)));
+        again.retain(|a| !postponed.contains(a));
+        if again.is_empty() || round == 15 {
+            again.append(&mut postponed);
         }
         if again.is_empty() {
             return;

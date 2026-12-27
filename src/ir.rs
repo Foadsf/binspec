@@ -635,6 +635,9 @@ pub struct CryptoConstant {
     pub kind: String,
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub offset: u64,
+    /// complete table, or constant only for values too short to prove that the cipher is there.
+    #[serde(default)]
+    pub evidence: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

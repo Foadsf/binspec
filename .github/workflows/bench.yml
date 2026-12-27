@@ -1,0 +1,68 @@
+# Speed and precision, measured on binspec's own executables. Nothing waits for this.
+name: bench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['perf/**']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: x86_64-unknown-linux-musl }
+      - run: pip install --user --break-system-packages ziglang==0.15.1 cargo-zigbuild
+      - run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl --config 'profile.release.strip=false'
+      - run: |
+          mkdir b && cp target/x86_64-unknown-linux-musl/release/binspec b/binspec-symbols
+          strip -s -o b/binspec-new b/binspec-symbols && ls -l b
+      - uses: actions/upload-artifact@v7
+        with: { name: bench, path: b }
+
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [speed-linux, speed-windows, accuracy, everything]
+    name: ${{ matrix.what }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bench, path: b }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.8.0 -p 'binspec-linux-x86_64' -p 'binspec-windows-x86_64.exe' -D old
+          chmod +x b/* old/binspec-linux-x86_64
+      - if: matrix.what == 'speed-linux'
+        run: python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 300 old/binspec-linux-x86_64
+      - if: matrix.what == 'speed-windows'
+        run: |
+          python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 600 old/binspec-windows-x86_64.exe
+          python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new /usr/bin/ls /usr/bin/gzip
+      - if: matrix.what == 'accuracy'
+        run: |
+          for seed in 1 2 3; do
+            echo "old:"; python3 scripts/accuracy.py old/binspec-linux-x86_64 b/binspec-symbols 300 $seed
+            echo "new:"; python3 scripts/accuracy.py b/binspec-new b/binspec-symbols 300 $seed
+          done
+      - if: matrix.what == 'everything'
+        run: |
+          b/binspec-new -q --stats -f json -o self.json b/binspec-new
+          python3 - <<'E'
+          import json, collections
+          m = json.load(open("self.json")); f = m["functions"]
+          print(len(f), collections.Counter(x["recovery"] for x in f), m["diagnostics"])
+          w = collections.Counter("".join("#" if c.isdigit() else c for c in y)[:100] for x in f if x["recovery"] != "complete" for y in x.get("warnings", []))
+          print(*w.most_common(25), sep="\n")
+          for k in ("security", "protocols", "ui", "surfaces"): print(k, json.dumps(m.get(k))[:1500])
+          E

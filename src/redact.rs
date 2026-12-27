@@ -58,7 +58,7 @@ pub fn redact_str(input: &str) -> (String, usize) {
                 count += 1;
                 search_from = val_start + REDACTED.len();
             } else {
-                search_from = val_start + val_len.max(1);
+                search_from = val_start + val_len;
             }
         }
     }
@@ -114,7 +114,9 @@ pub fn redact_str(input: &str) -> (String, usize) {
             }
             let rest = &s[start..];
             let len = rest.bytes().take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')).count();
-            if len >= min_len {
+            // A list of such prefixes, as scanners carry it, is not a key.
+            let listed = PREFIXES.iter().filter(|p| p.0.len() > 3 && rest[pfx.len()..len.max(pfx.len())].contains(p.0)).count() >= 2;
+            if len >= min_len && !listed {
                 s.replace_range(start..start + len, REDACTED);
                 count += 1;
                 search_from = start + REDACTED.len();
@@ -156,12 +158,13 @@ pub fn redact_str(input: &str) -> (String, usize) {
                 .bytes()
                 .take_while(|&b| !matches!(b, b'&' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b';' | b',' | b')' | b'}'))
                 .count();
-            if val_len >= 6 {
+            let listed = PARAM_KEYS.iter().any(|k| rest[..val_len].to_ascii_lowercase().contains(k));
+            if val_len >= 6 && !listed {
                 s.replace_range(val_start..val_start + val_len, REDACTED);
                 count += 1;
                 search_from = val_start + REDACTED.len();
             } else {
-                search_from = val_start + val_len.max(1);
+                search_from = val_start + val_len;
             }
         }
     }
@@ -261,6 +264,22 @@ pub fn redact_model(m: &mut Model) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn prefixes_at_the_end_or_before_other_text_are_no_secrets() {
+        for s in ["Authorization: Bearer ", "Bearer é", "token ", "x?token=", "token=é", "password=", "https://é@", "Basic \u{1f600}"] {
+            let _ = redact_str(s); // used to run past the end of the text
+        }
+        assert_eq!(redact_str("Authorization: Bearer ").1, 0);
+        assert_eq!(redact_str("x?token=é&y=1").1, 0);
+    }
+
+    #[test]
+    fn lists_of_patterns_are_not_secrets_but_real_ones_next_to_them_are() {
+        assert_eq!(redact_str("AKIAASIAAIzaghp_gho_ghu_ghs_ghr_github_pat_sk-ant-sk-proj-sk-rk_live_pk_live_").1, 0);
+        assert_eq!(redact_str("access_token=refresh_token=api_key=apikey=client_secret=password=").1, 0);
+        assert_eq!(redact_str(&format!("key {}{}", "AKIA", "IOSFODNN7EXAMPLE")).1, 1);
+        assert_eq!(redact_str("?a=1&token=abc123def456").1, 1);
+    }
     #[test]
     fn redaction_scrubs_tokens_urls_and_is_idempotent() {
         let sample = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789 \

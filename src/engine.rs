@@ -21,12 +21,15 @@ use std::time::Duration;
 
 #[allow(unused_imports)]
 use ghidra_decompiler as _;
+#[allow(unused_imports)]
+use mimalloc as _; // the bridge calls it
 
 type EmitFn = extern "C" fn(*mut c_void, c_int, u64, *const c_char, usize);
 
 extern "C" {
     fn bs_new(id: *const c_char, p: *const u8, pn: usize, c: *const u8, cn: usize, s: *const u8, sn: usize) -> *mut c_void;
     fn bs_free(s: *mut c_void);
+    fn bs_cpu_time() -> u64;
     fn bs_error(s: *mut c_void) -> *const c_char;
     fn bs_add_truncation(s: *mut c_void, xml: *const c_char);
     fn bs_add_segment(s: *mut c_void, addr: u64, size: u64, data: *const u8, n: usize, readonly: c_int);
@@ -91,6 +94,12 @@ pub struct Output {
     /// Pre-lifted C AST produced inside the worker process so the coordinator avoids serial C parsing.
     #[serde(default)]
     pub lifted: Option<crate::clift::Lifted>,
+    /// Microseconds of processor time for taking in what the worker was told, and for this function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent: Option<(u64, u64)>,
+    /// How many facts the workers had been told when this function was read.
+    #[serde(skip)]
+    pub knew: usize,
 }
 
 struct Engine {
@@ -460,6 +469,9 @@ pub struct Job {
     #[serde(default)]
     pub scan_prologues: bool,
     pub max_insns: u32,
+    /// Report the time spent with every answer.
+    #[serde(default)]
+    pub measure: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -662,14 +674,24 @@ fn worker_loop() -> Result<()> {
         }
     }
     let engine = engine?;
+    let mut told = 0;
+    let now = || unsafe { bs_cpu_time() };
     while let Some(frame) = read_frame(&mut input)? {
+        let start = now();
         match serde_json::from_slice(&frame)? {
             Request::Know(ks) => {
                 for k in ks {
                     engine.function(&k, true)?;
                 }
+                told += now() - start;
             }
-            Request::Run(a) => answer(&mut out, engine.decompile(a, job.max_insns, false))?,
+            Request::Run(a) => {
+                let mut r = engine.decompile(a, job.max_insns, false);
+                if job.measure {
+                    r.spent = Some((std::mem::take(&mut told), now() - start));
+                }
+                answer(&mut out, r)?;
+            }
             Request::Stub(a) => answer(&mut out, engine.decompile(a, 64, true))?,
         }
     }
@@ -825,6 +847,19 @@ impl Worker {
     }
 
     fn run_delta(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
+        let started = std::time::Instant::now();
+        let mut r = self.ask(addr, stub, delta, limit);
+        if !stub {
+            if r.is_err() {
+                crate::stats::count("crashes and time limits", 1);
+            }
+            let spent = r.as_mut().ok().and_then(|o| o.spent.take());
+            crate::stats::reading(addr, started.elapsed(), r.as_ref().map_or(0, |o| o.instructions), spent);
+        }
+        r
+    }
+
+    fn ask(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
         let crash = "the decompiler crashed on this function";
         match &mut self.transport {
             WorkerTransport::Subprocess { stdin, frames, .. } => {
@@ -872,6 +907,8 @@ pub struct Pool {
     limit: Duration,
     /// Everything the workers were told so far; replayed after a crash.
     known: Vec<Known>,
+    /// Sizes as the file states them. Large functions go first, so that none is left for the end.
+    sizes: BTreeMap<u64, u64>,
 }
 
 impl Drop for Pool {
@@ -890,10 +927,21 @@ impl Pool {
             job.snapshot = sp.to_str().map(String::from);
         }
         // Start one now, so that a broken set-up is reported instead of hidden in every function.
+        let _t = crate::stats::phase("start first worker");
         let first = Worker::start(&job)?;
         let mut v: Vec<Option<Worker>> = vec![Some(first)];
         v.resize_with(workers.max(1), || None);
-        Ok(Pool { job, snapshot_path, workers: v, limit, known: Vec::new() })
+        let sizes = p.seeds.iter().filter_map(|(a, s)| Some((*a, s.size?))).collect();
+        Ok(Pool { job, snapshot_path, workers: v, limit, known: Vec::new(), sizes })
+    }
+
+    /// How many facts the workers know, or will know before their next function.
+    pub fn facts(&self) -> usize {
+        self.known.len()
+    }
+
+    fn largest_first(&self, addrs: &mut [u64]) {
+        addrs.sort_by_key(|a| (std::cmp::Reverse(self.sizes.get(a).copied().unwrap_or(0)), *a));
     }
 
     pub fn tell(&mut self, k: impl IntoIterator<Item = Known>) {
@@ -902,13 +950,14 @@ impl Pool {
 
     /// Stream functions through the worker pool without batch barriers: as each function completes,
     /// `on_output` receives its result and returns `(new_addrs, new_known)` to enqueue immediately.
-    pub fn run_streaming<F>(&mut self, initial: Vec<u64>, mut on_output: F)
+    pub fn run_streaming<F>(&mut self, mut initial: Vec<u64>, mut on_output: F)
     where
         F: FnMut(Output) -> (Vec<u64>, Vec<Known>),
     {
         if initial.is_empty() {
             return;
         }
+        self.largest_first(&mut initial);
         let n = self.workers.len().max(1);
         let queue_state = (Mutex::new((VecDeque::from(initial), false)), Condvar::new());
         let known_lock = RwLock::new(std::mem::take(&mut self.known));
@@ -935,19 +984,20 @@ impl Pool {
                     if slot.is_none() {
                         *slot = Worker::start(job).ok();
                     }
-                    let delta = {
+                    let (delta, knew) = {
                         let guard = known_lock.read().unwrap();
                         let told = slot.as_ref().map_or(0, |w| w.told);
-                        if told < guard.len() { guard[told..].to_vec() } else { Vec::new() }
+                        (if told < guard.len() { guard[told..].to_vec() } else { Vec::new() }, guard.len())
                     };
                     let r = match slot {
                         Some(w) => w.run_delta(addr, false, &delta, limit),
                         None => Err("cannot start a worker process"),
                     };
-                    let r = r.unwrap_or_else(|e| {
+                    let mut r = r.unwrap_or_else(|e| {
                         *slot = None;
                         Output { addr, error: Some(e.into()), ..Default::default() }
                     });
+                    r.knew = knew;
                     if tx.send(r).is_err() {
                         break;
                     }
@@ -980,6 +1030,9 @@ impl Pool {
 
     /// Decompile all functions; results come back in the order of `addrs`.
     pub fn run(&mut self, addrs: &[u64], stubs: bool, progress: &(dyn Fn(usize) + Sync)) -> Vec<Output> {
+        let mut order: Vec<usize> = (0..addrs.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.sizes.get(&addrs[i]).copied().unwrap_or(0)));
+        let order = &order;
         let next = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
         let results: Mutex<Vec<Option<Output>>> = Mutex::new((0..addrs.len()).map(|_| None).collect());
@@ -990,10 +1043,7 @@ impl Pool {
             for slot in self.workers.iter_mut().take(n) {
                 let (next, done, results) = (&next, &done, &results);
                 s.spawn(move || loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= addrs.len() {
-                        break;
-                    }
+                    let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                     if slot.is_none() {
                         *slot = Worker::start(job).ok();
                     }

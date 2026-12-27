@@ -476,9 +476,9 @@ pub fn render_model(m: &Model) -> String {
         }
         if let Some(proto) = &m.protocols {
             if !proto.crypto.is_empty() {
-                let _ = writeln!(o, "<h3>Detected Cryptographic Constants ({})</h3><table><thead><tr><th>Algorithm</th><th>Kind</th><th>Offset</th></tr></thead><tbody>", proto.crypto.len());
+                let _ = writeln!(o, "<h3>Detected Cryptographic Constants ({})</h3><table><thead><tr><th>Algorithm</th><th>Kind</th><th>Evidence</th><th>Offset</th></tr></thead><tbody>", proto.crypto.len());
                 for c in &proto.crypto {
-                    let _ = writeln!(o, "<tr><td><code>{}</code></td><td>{}</td><td><code>{:#x}</code></td></tr>", esc(&c.algorithm), esc(&c.kind), c.offset);
+                    let _ = writeln!(o, "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><code>{:#x}</code></td></tr>", esc(&c.algorithm), esc(&c.kind), esc(&c.evidence), c.offset);
                 }
                 let _ = writeln!(o, "</tbody></table>");
             }

@@ -25,6 +25,7 @@ pub mod protocols;
 pub mod redact;
 pub mod security;
 pub mod specs;
+pub mod stats;
 pub mod surfaces;
 pub mod system;
 pub mod ui;
@@ -69,6 +70,7 @@ pub fn analyze_file(path: &Path) -> Result<ir::Model> {
             member: None,
             scan_prologues: false,
             max_insns: 100_000,
+            measure: false,
         },
         jobs: 1,
         timeout: Duration::from_secs(120),
