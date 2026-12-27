@@ -383,6 +383,8 @@ class TableReader : public PcodeEmit {
 public:
   std::map<Place, std::set<uintb>> constants; ///< addresses that single instructions put into registers
   bool found = false;
+  bool byteIndex = false; ///< some unknown value of one byte was extended
+  bool masked = false;    ///< some value was limited by calculation
   Value target;
 
   void begin(const std::map<Place, std::set<uintb>> *all)
@@ -407,8 +409,15 @@ public:
     case CPUI_COPY:
       r = a;
       break;
+    case CPUI_INT_AND:
+      if (cb && b.base != 0xff) masked = true;
+      break;
+    case CPUI_INT_REM:
+      masked = true;
+      break;
     case CPUI_INT_ZEXT:
     case CPUI_INT_SEXT:
+      if (a.kind == Value::unknown && in[0].size == 1) byteIndex = true;
       r = a;
       if (r.kind == Value::entry && !r.extended) {
         r.extended = true;
@@ -466,6 +475,9 @@ struct FormatSpec {
   int4 bits;
 };
 
+/// The C parser keeps its state in global variables.
+std::mutex parseCMutex;
+
 struct Session {
   ostringstream log;
   DocumentStorage store;
@@ -484,6 +496,30 @@ struct Session {
   }
   uintb bytes(const Address &a) const { return AddrSpace::addressToByte(a.getOffset(), a.getSpace()->getWordSize()); }
   Scope *global(void) const { return arch->symboltab->getGlobalScope(); }
+
+  std::map<uintb, string> fixups, declared; // by word address of the function
+  /// Replace what is known about a function by what was said about it.
+  void renew(const Address &a)
+  {
+    Funcdata *old = global()->queryFunction(a);
+    if (old == nullptr) return;
+    string name = old->getName();
+    global()->removeSymbol(old->getSymbol());
+    Funcdata *fd = global()->addFunction(a, name)->getFunction();
+    auto f = functions.find(a.getOffset());
+    if (f != functions.end() && f->second) fd->getFuncProto().setNoReturn(true);
+    auto x = fixups.find(a.getOffset());
+    if (x != fixups.end()) {
+      int4 id = arch->pcodeinjectlib->getPayloadId(InjectPayload::CALLFIXUP_TYPE, x->second);
+      if (id >= 0) fd->getFuncProto().setInjectId(id);
+    }
+    auto d = declared.find(a.getOffset());
+    if (d != declared.end()) {
+      std::lock_guard<std::mutex> lock(parseCMutex);
+      istringstream in(d->second);
+      parse_C(arch.get(), in);
+    }
+  }
 };
 
 template <typename F> int guard(Session *s, F f)
@@ -897,6 +933,7 @@ int bs_add_function(Session *s, uint64_t addr, int noreturn, const char *fixup)
     if (fixup != nullptr && *fixup != 0) {
       int4 id = s->arch->pcodeinjectlib->getPayloadId(InjectPayload::CALLFIXUP_TYPE, fixup);
       if (id >= 0) fd->getFuncProto().setInjectId(id);
+      s->fixups[a.getOffset()] = fixup;
     }
     bool &nr = s->functions[a.getOffset()];
     if (noreturn) nr = true;
@@ -1074,18 +1111,27 @@ int bs_add_global(Session *s, uint64_t addr, const char *name, const char *type_
 
 int bs_declare(Session *s, const char *text)
 {
-  static std::mutex parseCMutex;
   return guard(s, [&] {
+    string t = text;
+    size_t at = t.compare(0, 7, "extern ") == 0 ? t.find("fn_") : string::npos;
+    Address a;
+    if (at != string::npos) {
+      a = s->code(std::strtoull(t.c_str() + at + 3, nullptr, 16));
+      // A new declaration replaces the one before, instead of being added to it.
+      if (s->declared.erase(a.getOffset()) != 0) s->renew(a);
+    }
     std::lock_guard<std::mutex> lock(parseCMutex);
-    istringstream in(text);
+    istringstream in(t);
     parse_C(s->arch.get(), in);
+    if (at != string::npos) s->declared[a.getOffset()] = t;
   });
 }
 
-/// `last`: when set, ends the jump tables found by the previous call, for the same function, at the
-/// first entry outside of [addr, last).
+/// `last`: where the function ends, or 0.
+/// `retry`: end the jump tables found by the previous call, for the same function, at the first
+/// entry outside of [addr, last).
 /// `stub`: the address is expected to be an import stub, where a computed call is final too.
-int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uint64_t last, EmitFn emit, void *ctx)
+int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uint64_t last, int retry, EmitFn emit, void *ctx)
 {
   s->error.clear();
   s->arch->lookups->asked.clear();
@@ -1110,11 +1156,12 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     std::map<uintb, int4> seen;
     std::vector<uintb> work{entry.getOffset()};
     std::vector<uintb> tails, indirects;
-    std::set<uintb> jumps, forwards;
+    std::set<uintb> jumps, forwards, checks;
     bool plainReturn = false;
     uint64_t decisions = 0;
     bool anyBranch = false;
     std::map<uintb, std::vector<Address>> read; // jump tables found here, by position of the jump
+    std::map<uintb, std::pair<uintb, int4>> bases; // where they start, and the size of an entry
     auto follow = [&] {
     while (!work.empty() && seen.size() < max_insns) {
       uintb pc = work.back();
@@ -1134,6 +1181,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         for (uintb t : scan.cbranch) {
           decisions += 1;
           anyBranch = true;
+          checks.insert(pc);
           work.push_back(t);
         }
         for (uintb t : scan.branch) {
@@ -1170,16 +1218,20 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     }
     };
     follow();
-    // Second attempt: read the tables the decompiler found no end for.
+    // On a retry, read the tables the decompiler found no end for. The first time, only those with
+    // an index of one byte that nothing tests: the decompiler takes them to have 256 entries, and
+    // following what lies behind the real ones can take minutes.
     if (last != 0 && !is_stub && spc->getWordSize() == 1) {
       uintb end = s->code(last).getOffset();
-      std::set<uintb> tried;
+      std::set<uintb> tried, scanned;
+      TableReader all; // for the addresses that the function names
       for (size_t next = 0; next < indirects.size(); ++next) {
         uintb at = indirects[next];
         auto known = s->tables.find(at);
-        if (!tried.insert(at).second || (known != s->tables.end() && !known->second.empty())) continue;
-        TableReader all, reader;
+        if (!tried.insert(at).second || (retry && known != s->tables.end() && !known->second.empty())) continue;
+        TableReader reader;
         for (const auto &i : seen) {
+          if (!scanned.insert(i.first).second) continue;
           all.begin(nullptr); // one instruction at a time
           try {
             trans->oneInstruction(all, Address(spc, i.first));
@@ -1201,6 +1253,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           continue;
         }
         if (!reader.found) continue;
+        bool checked = reader.masked || std::any_of(path.begin(), path.end(), [&](uintb p) { return checks.count(p) != 0; });
+        if (!retry && (checked || !reader.byteIndex)) continue;
         const auto &t = reader.target;
         std::set<uintb> starts; // other tables and texts end this one
         for (const auto &c : all.constants) starts.insert(c.second.begin(), c.second.end());
@@ -1225,7 +1279,15 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         decisions += std::set<Address>(list.begin(), list.end()).size() - 1;
         anyBranch = true;
         read[at] = list;
+        bases[at] = {t.base, t.size};
         follow();
+      }
+      // The code behind one table may name the next one, which then ends the first.
+      for (auto &r : read) {
+        const auto &b = bases[r.first];
+        for (const auto &c : all.constants)
+          for (uintb a : c.second)
+            if (a > b.first && (a - b.first) / b.second < r.second.size()) r.second.resize(std::max<uintb>((a - b.first) / b.second, 1), Address());
       }
     }
     // A short straight run that ends in one computed jump is a linker or import stub.
@@ -1233,7 +1295,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     if (stub) tails.push_back(indirects[0]);
     for (uintb t : tails) fd->getOverride().insertFlowOverride(Address(spc, t), "callreturn");
 
-    if (last == 0) s->cut.clear();
+    if (!retry) s->cut.clear();
     else {
       uintb end = s->code(last).getOffset();
       auto inside = [&](uintb a) { return a >= entry.getOffset() && a < end; };
@@ -1245,8 +1307,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         std::vector<Address> kept(t.second.begin(), t.second.begin() + n);
         fd->installJumpTable(Address(spc, t.first))->setOverride(kept, Address(), 0, 0);
       }
-      for (const auto &t : read) fd->installJumpTable(Address(spc, t.first))->setOverride(t.second, Address(), 0, 0);
     }
+    for (const auto &t : read) fd->installJumpTable(Address(spc, t.first))->setOverride(t.second, Address(), 0, 0);
 
     // Pass 2: the real decompiler.
     Action *act = arch->allacts.getCurrent();
@@ -1378,6 +1440,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
   guard(s, [&] {
     string keep = s->error;
     AddrSpace *spc = s->arch->getDefaultCodeSpace();
+    Address entry = s->code(addr);
     for (const Address &a : s->arch->lookups->asked)
       if (a.getSpace() == spc && s->bytes(a) != addr) emit(ctx, K_LOOKUP, s->bytes(a), "", 0);
     s->tables.clear();
@@ -1392,6 +1455,9 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       s->arch->clearAnalysis(fd);
       while (fd->numJumpTables() > 0) fd->removeJumpTable(fd->getJumpTable(0));
       s->global()->clearUnlocked();
+      // Clearing a function keeps some of what was found out about it, for a second pass. The next
+      // reading, of this function or of one that calls it, has to start from the declaration alone.
+      s->renew(entry);
     }
     s->error = keep;
   });

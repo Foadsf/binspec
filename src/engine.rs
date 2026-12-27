@@ -57,7 +57,7 @@ extern "C" {
         n: usize,
     ) -> c_int;
     fn bs_declare(s: *mut c_void, text: *const c_char) -> c_int;
-    fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, emit: EmitFn, ctx: *mut c_void) -> c_int;
+    fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, retry: c_int, emit: EmitFn, ctx: *mut c_void) -> c_int;
 }
 
 /// What the analysis knows about a function before it is decompiled.
@@ -412,12 +412,13 @@ impl Engine {
     }
 
     fn decompile(&self, addr: u64, max_insns: u32, stub: bool) -> Output {
-        let mut out = self.attempt(addr, max_insns, stub, 0);
+        let end = self.ends.get(&addr).copied();
+        let mut out = self.attempt(addr, max_insns, stub, end.unwrap_or(0), false);
         // Compilers leave out the bounds check when a switch covers all values of an enumeration.
         // The end of the table is then only known from where its entries lead.
         let lost = |o: &Output| o.error.is_some() as usize * 100 + o.warnings.iter().filter(|w| LOST.iter().any(|l| w.contains(l))).count();
-        if let Some(&end) = self.ends.get(&addr).filter(|_| lost(&out) > 0) {
-            let mut again = self.attempt(addr, max_insns, stub, end);
+        if let Some(end) = end.filter(|_| lost(&out) > 0) {
+            let mut again = self.attempt(addr, max_insns, stub, end, true);
             let both: std::collections::BTreeSet<u64> = out.lookups.iter().chain(&again.lookups).copied().collect();
             if lost(&again) < lost(&out) {
                 std::mem::swap(&mut out, &mut again);
@@ -430,9 +431,9 @@ impl Engine {
         out
     }
 
-    fn attempt(&self, addr: u64, max_insns: u32, stub: bool, last: u64) -> Output {
+    fn attempt(&self, addr: u64, max_insns: u32, stub: bool, last: u64, retry: bool) -> Output {
         let mut out = Output { addr, ..Default::default() };
-        let r = unsafe { bs_decompile(self.s, addr, max_insns, stub as c_int, last, collect, &mut out as *mut Output as *mut c_void) };
+        let r = unsafe { bs_decompile(self.s, addr, max_insns, stub as c_int, last, retry as c_int, collect, &mut out as *mut Output as *mut c_void) };
         if let Err(e) = self.check(r) {
             out = Output { addr, error: Some(e.to_string()), instructions: out.instructions, end: out.end, lookups: out.lookups, ..Default::default() };
         }
