@@ -474,6 +474,7 @@ struct Session {
   std::map<uintb, FormatSpec> formatFns; // word address -> format-string variadic spec
   std::map<uintb, std::vector<Address>> tables; // jump tables of the last function, by position of the jump
   std::set<uintb> cut; // those that were shortened
+  bool used = false;
   string error;
 
   Address code(uintb byteAddr) const
@@ -1088,6 +1089,10 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
 {
   s->error.clear();
   s->arch->lookups->asked.clear();
+  // Clearing after each function also takes away what loading left in the global scope, such as the
+  // names of import slots. The first function must not see more than all others do.
+  if (!s->used) s->global()->clearUnlocked();
+  s->used = true;
   Funcdata *fd = nullptr;
   int res = guard(s, [&] {
     Address entry = s->code(addr);

@@ -43,9 +43,11 @@ def signature(name):
 
 
 def main():
-    first = "--first" in sys.argv
-    if first:  # the program's first functions instead of a sample, read like a whole program
-        sys.argv.remove("--first")
+    model = None
+    if "--model" in sys.argv:  # score a finished analysis of the whole stripped program
+        i = sys.argv.index("--model")
+        model = json.load(open(sys.argv[i + 1]))
+        del sys.argv[i : i + 2]
     tool, program = sys.argv[1:3]
     count, seed = int((sys.argv + ["300"])[3]), int((sys.argv + ["", "1"])[4]) if len(sys.argv) > 4 else 1
     symbols = subprocess.check_output(["nm", "-S", "--defined-only", program], text=True).splitlines()
@@ -68,12 +70,9 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         subprocess.check_call(["strip", "-s", "-o", d + "/program", program])
         command = [tool, "-q", "-f", "json", d + "/program"]
-        if first:
-            command += ["--max-functions", str(count)]
-        else:
-            for a in chosen:
-                command += ["--function", hex(a)]
-        model = json.loads(subprocess.check_output(command))
+        for a in chosen:
+            command += ["--function", hex(a)]
+        model = model or json.loads(subprocess.check_output(command))
     n = collections.Counter()
     wrong = []
     for f in model["functions"]:
