@@ -206,8 +206,22 @@ public:
   }
 };
 
+/// The global scope, noting at which addresses the decompiler wants to know about a function.
+/// Many of these lookups leave no trace in the result: the code around them turns out to be dead.
+class RecordingScope : public ScopeInternal {
+public:
+  mutable std::set<Address> asked;
+  RecordingScope(uint8 id, const string &nm, Architecture *g) : ScopeInternal(id, nm, g) {}
+  Funcdata *findFunction(const Address &addr) const override
+  {
+    asked.insert(addr);
+    return ScopeInternal::findFunction(addr);
+  }
+};
+
 class MemoryArchitecture : public SleighArchitecture {
 public:
+  RecordingScope *lookups = nullptr;
   std::unique_ptr<MemoryImage> pending;
   MemoryImage *image;
   string pspec, cspec;
@@ -227,6 +241,14 @@ public:
     ostringstream s;
     s << "fn_" << hex << AddrSpace::addressToByte(addr.getOffset(), addr.getSpace()->getWordSize());
     name = s.str();
+  }
+
+  Scope *buildDatabase(DocumentStorage &) override
+  {
+    symboltab = new Database(this, true);
+    lookups = new RecordingScope(0, "", this);
+    symboltab->attachScope(lookups, nullptr);
+    return lookups;
   }
 
 protected:
@@ -796,7 +818,7 @@ bool parseFormatArgs(const string &fmt, const FormatSpec &fs, Architecture *arch
 }
 
 typedef void (*EmitFn)(void *ctx, int kind, uint64_t value, const char *text, size_t len);
-enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11 };
+enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11, K_LOOKUP = 12 };
 
 } // namespace
 
@@ -1065,6 +1087,7 @@ int bs_declare(Session *s, const char *text)
 int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uint64_t last, EmitFn emit, void *ctx)
 {
   s->error.clear();
+  s->arch->lookups->asked.clear();
   Funcdata *fd = nullptr;
   int res = guard(s, [&] {
     Address entry = s->code(addr);
@@ -1109,6 +1132,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           work.push_back(t);
         }
         for (uintb t : scan.branch) {
+          arch->lookups->asked.insert(Address(spc, t));
           auto f = s->functions.find(t);
           if (f != s->functions.end() && t != entry.getOffset()) {
             tails.push_back(pc);
@@ -1131,6 +1155,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           stops = true;
         }
         for (uintb t : scan.calls) {
+          arch->lookups->asked.insert(Address(spc, t));
           auto f = s->functions.find(t);
           if (f != s->functions.end() && f->second) stops = true;
         }
@@ -1347,6 +1372,9 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
   // Leave nothing behind, so results cannot depend on the order functions are processed in.
   guard(s, [&] {
     string keep = s->error;
+    AddrSpace *spc = s->arch->getDefaultCodeSpace();
+    for (const Address &a : s->arch->lookups->asked)
+      if (a.getSpace() == spc && s->bytes(a) != addr) emit(ctx, K_LOOKUP, s->bytes(a), "", 0);
     s->tables.clear();
     if (fd != nullptr) {
       for (int4 i = 0; i < fd->numJumpTables(); ++i) {

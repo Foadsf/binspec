@@ -33,6 +33,9 @@ def main():
     print(f"{sum(len(g) - 1 for g in groups)} repeat the algorithm of another one: {sum(map(waste, groups))} bytes, {sum(map(waste, groups)) / max(total, 1):.1%}")
     for g in groups[:15]:
         print(f"  {len(g):4} times {g[0]['size']:6} bytes: {g[0].get('demangled') or g[0]['name']}, {g[1].get('demangled') or g[1]['name']}"[:200])
+    print("recovery:", dict(collections.Counter(f["recovery"] for f in m["functions"])))
+    lost = collections.Counter(re.sub(r"\d", "#", w)[:110] for f in m["functions"] if f["recovery"] != "complete" for w in f.get("warnings", []))
+    print("\n".join(f"  {n:5} {w}" for w, n in lost.most_common(15)))
     print("largest functions")
     for f in sorted(m["functions"], key=lambda f: -f["size"])[:12]:
         print(f"  {f['size']:7} bytes {f['instructions']:6} instructions, complexity {f['cyclomatic_complexity']:4}, {f['recovery']}: {f.get('demangled') or f['name']}"[:170])

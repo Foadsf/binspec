@@ -543,18 +543,17 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                 }
                 facts += new_known.len();
                 let f = &d.done[&addr];
-                f.out.calls.iter().for_each(|c| _ = ends.readers.entry(c.0).or_default().insert(addr));
-                let code = f.out.jumps.iter().copied().chain(code_pointers(Some(f), p));
-                code.filter(|j| *j != addr).for_each(|j| _ = starts.readers.entry(j).or_default().insert(addr));
+                let named: Vec<u64> = f.out.lookups.iter().copied().chain(code_pointers(Some(f), p)).filter(|j| *j != addr).collect();
+                f.out.lookups.iter().for_each(|a| _ = ends.readers.entry(*a).or_default().insert(addr));
+                named.iter().for_each(|a| _ = starts.readers.entry(*a).or_default().insert(addr));
                 // Readings that were made without a fact that came up since, this one included.
-                let late = f.out.calls.iter().any(|c| ends.outdated(c.0, f.out.knew))
-                    || f.out.jumps.iter().any(|j| *j != addr && starts.outdated(*j, f.out.knew))
-                    || code_pointers(Some(f), p).iter().any(|j| *j != addr && starts.outdated(*j, f.out.knew));
+                let late = f.out.lookups.iter().any(|a| ends.outdated(*a, f.out.knew)) || named.iter().any(|a| starts.outdated(*a, f.out.knew));
                 let mut again: BTreeSet<u64> = late.then_some(addr).into_iter().collect();
                 let older = |a: &&u64| d.done.get(a).is_some_and(|f| f.out.knew < facts);
                 again.extend(now_noreturn.iter().filter_map(|a| ends.readers.get(a)).flatten().filter(older));
                 again.extend(fresh.keys().filter_map(|a| starts.readers.get(a)).flatten().filter(older));
-                more.extend(again.into_iter().filter(|a| queued.insert(*a)));                (more, new_known)
+                more.extend(again.into_iter().filter(|a| queued.insert(*a)));
+                (more, new_known)
             });
         };
 
@@ -569,7 +568,8 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
         if !initial_all.is_empty() {
             run_stream(&mut pool, d, initial_all, true, &mut completed_count, &mut ends, &mut starts);
-        }        // One pass for weak code pointers (callbacks, vtables) after direct reachability finishes.
+        }
+        // One pass for weak code pointers (callbacks, vtables) after direct reachability finishes.
         let mut covered: Vec<(u64, u64)> = Vec::new();
         for f in d.done.values() {
             let size = p.seeds.get(&f.out.addr).and_then(|s| s.size).unwrap_or(0);
@@ -665,7 +665,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         d.known.extend(fresh.keys());
         // Functions that were read with outdated knowledge are read again.
         for f in d.done.values() {
-            let again = f.out.calls.iter().any(|c| now_noreturn.contains(&c.0)) || f.out.jumps.iter().any(|j| fresh.contains_key(j));
+            let again = f.out.lookups.iter().any(|a| now_noreturn.contains(a) || fresh.contains_key(a));
             if again {
                 pending.insert(f.out.addr);
             }

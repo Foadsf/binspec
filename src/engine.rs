@@ -83,6 +83,9 @@ pub struct Output {
     pub calls: Vec<(u64, Option<bool>)>,
     /// Jump targets outside the function's contiguous code.
     pub jumps: Vec<u64>,
+    /// Where the decompiler asked about a function, in code it kept and in code it dropped.
+    #[serde(default)]
+    pub lookups: Vec<u64>,
     /// The functions this one ends in, when it has no other way to return.
     pub tails: Vec<u64>,
     pub indirect: u64,
@@ -143,6 +146,7 @@ extern "C" fn collect(ctx: *mut c_void, kind: c_int, value: u64, text: *const c_
         9 => out.jumps.push(value),
         10 => out.globals = text(),
         11 => out.tails.push(value),
+        12 => out.lookups.push(value),
         _ => {}
     }
 }
@@ -413,10 +417,12 @@ impl Engine {
         // The end of the table is then only known from where its entries lead.
         let lost = |o: &Output| o.error.is_some() as usize * 100 + o.warnings.iter().filter(|w| LOST.iter().any(|l| w.contains(l))).count();
         if let Some(&end) = self.ends.get(&addr).filter(|_| lost(&out) > 0) {
-            let again = self.attempt(addr, max_insns, stub, end);
+            let mut again = self.attempt(addr, max_insns, stub, end);
+            let both: std::collections::BTreeSet<u64> = out.lookups.iter().chain(&again.lookups).copied().collect();
             if lost(&again) < lost(&out) {
-                out = again;
+                std::mem::swap(&mut out, &mut again);
             }
+            out.lookups = both.into_iter().collect();
         }
         if !stub && out.error.is_none() && !out.code.is_empty() {
             out.lifted = crate::clift::lift_with_types(&out.code, &self.extra_types).ok();
@@ -428,7 +434,7 @@ impl Engine {
         let mut out = Output { addr, ..Default::default() };
         let r = unsafe { bs_decompile(self.s, addr, max_insns, stub as c_int, last, collect, &mut out as *mut Output as *mut c_void) };
         if let Err(e) = self.check(r) {
-            out = Output { addr, error: Some(e.to_string()), instructions: out.instructions, end: out.end, ..Default::default() };
+            out = Output { addr, error: Some(e.to_string()), instructions: out.instructions, end: out.end, lookups: out.lookups, ..Default::default() };
         }
         out.warnings.sort();
         out.warnings.dedup();

@@ -28,12 +28,22 @@ jobs:
   measure:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        what: [speed-linux, speed-windows, accuracy, everything]
-    name: ${{ matrix.what }}
+        include:
+          - { name: speed-linux, run: 'python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 300 old/binspec-linux-x86_64' }
+          - { name: speed-windows, run: 'python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 600 old/binspec-windows-x86_64.exe' }
+          - { name: same-gzip, run: 'python3 scripts/compare.py --workers old/binspec-linux-x86_64 b/binspec-new /usr/bin/gzip /usr/bin/ls' }
+          - { name: same-c, run: 'python3 scripts/compare.py --same - b/binspec-new /usr/bin/grep /usr/bin/sed /usr/bin/find' }
+          - { name: same-large, run: 'python3 scripts/compare.py --same - b/binspec-new /usr/bin/tar /usr/bin/ssh' }
+          - { name: same-c++, run: 'python3 scripts/compare.py --same - b/binspec-new /usr/bin/apt-get /usr/lib/x86_64-linux-gnu/libapt-private.so.0.0' }
+          - { name: accuracy, run: 'for seed in 1 2 3; do for t in old/binspec-linux-x86_64 b/binspec-new; do echo "$t $seed"; python3 scripts/accuracy.py $t b/binspec-symbols 200 $seed; done; done' }
+          - { name: accuracy-whole-old, run: 'python3 scripts/accuracy.py --first old/binspec-linux-x86_64 b/binspec-symbols 1500' }
+          - { name: accuracy-whole-new, run: 'python3 scripts/accuracy.py --first b/binspec-new b/binspec-symbols 1500' }
+          - { name: everything, run: 'b/binspec-new -q --stats -f json -o self.json b/binspec-new && python3 scripts/waste.py self.json' }
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -43,30 +53,7 @@ jobs:
         run: |
           gh release download v0.8.0 -p 'binspec-linux-x86_64' -p 'binspec-windows-x86_64.exe' -D old
           chmod +x b/* old/binspec-linux-x86_64
-      - if: matrix.what == 'speed-linux'
-        run: python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 300 old/binspec-linux-x86_64
-      - if: matrix.what == 'speed-windows'
-        run: |
-          python3 scripts/compare.py --workers old/binspec-linux-x86_64 b/binspec-new /usr/bin/gzip /usr/bin/ls
-          python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 600 old/binspec-windows-x86_64.exe
-      - if: matrix.what == 'accuracy'
-        run: |
-          for seed in 1 2 3; do
-            echo "old:"; python3 scripts/accuracy.py old/binspec-linux-x86_64 b/binspec-symbols 300 $seed
-            echo "new:"; python3 scripts/accuracy.py b/binspec-new b/binspec-symbols 300 $seed
-          done
-      - if: matrix.what == 'everything'
-        run: |
-          b/binspec-new -q --stats -f json -o self.json b/binspec-new
-          python3 - <<'E'
-          import json, collections
-          m = json.load(open("self.json")); f = m["functions"]
-          print(len(f), collections.Counter(x["recovery"] for x in f), m["diagnostics"])
-          w = collections.Counter("".join("#" if c.isdigit() else c for c in y)[:100] for x in f if x["recovery"] != "complete" for y in x.get("warnings", []))
-          print(*w.most_common(25), sep="\n")
-          for k in ("security", "protocols", "ui", "surfaces"): print(k, json.dumps(m.get(k))[:1500])
-          E
-          python3 scripts/waste.py self.json
-      - if: matrix.what == 'everything'
+      - run: ${{ matrix.run }}
+      - if: always() && matrix.name == 'everything'
         uses: actions/upload-artifact@v7
-        with: { name: self, path: self.json }
+        with: { name: self, path: self.json, if-no-files-found: ignore }

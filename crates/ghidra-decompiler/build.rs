@@ -1,4 +1,5 @@
-// Compiles the vendored, unmodified Ghidra decompiler and SLEIGH engine as a static library.
+// Compiles the vendored Ghidra decompiler and SLEIGH engine as a static library. The vendored files
+// are unmodified; the two changes to merge.cc are made below, on a copy.
 use std::path::{Path, PathBuf};
 
 const SOURCES: &[&str] = &[
@@ -42,8 +43,24 @@ fn main() {
     } else {
         b.flag("-include").flag(compat.to_str().unwrap());
     }
+    // Two places put variables in order by where they happen to lie in memory, which depends on what
+    // the process did before. The order they were made in is always the same.
+    let mut merge = std::fs::read_to_string(vendor.join("cpp/merge.cc")).unwrap().replace("\r\n", "\n");
+    for (old, new) in [
+        ("if (vn < vn2) continue;", "if (vn->getCreateIndex() < vn2->getCreateIndex()) continue;"),
+        (
+            "sort(correctable.begin(),correctable.end(),PcodeOpNode::compareByHigh);",
+            "stable_sort(correctable.begin(),correctable.end(),[](const PcodeOpNode &a,const PcodeOpNode &b) {\n    \
+             return a.op->getIn(a.slot)->getHigh()->getInstance(0)->getCreateIndex() < b.op->getIn(b.slot)->getHigh()->getInstance(0)->getCreateIndex(); });",
+        ),
+    ] {
+        assert_eq!(merge.matches(old).count(), 1, "merge.cc has changed: {old}");
+        merge = merge.replace(old, new);
+    }
+    let patched = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("merge.cc");
+    std::fs::write(&patched, merge).unwrap();
     for f in SOURCES {
-        b.file(vendor.join("cpp").join(format!("{f}.cc")));
+        b.file(if *f == "merge" { patched.clone() } else { vendor.join("cpp").join(format!("{f}.cc")) });
     }
     b.compile("ghidradecomp");
     zlib.compile("ghidrazlib");

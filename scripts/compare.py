@@ -63,13 +63,16 @@ def main():
     a.add_argument("new")
     a.add_argument("programs", nargs="+")
     a.add_argument("--functions", type=int)
+    a.add_argument("--same", action="store_true", help="skip the old one, only see whether the new one always answers the same")
     a.add_argument("--workers", action="store_true", help="also run the old one with one worker")
     o = a.parse_args()
     for program in o.programs:
         print(f"{os.path.basename(program)}, first {o.functions} functions" if o.functions else os.path.basename(program), flush=True)
         first = None
         runs = [("old, 1 worker", o.old, 1)] if o.workers else []
-        for name, tool, jobs in runs + [("old", o.old, 4), ("new", o.new, 4), ("new, 1 worker", o.new, 1), ("new, 7 workers", o.new, 7)]:
+        if not o.same:
+            runs.append(("old", o.old, 4))
+        for name, tool, jobs in runs + [("new", o.new, 4), ("new, 1 worker", o.new, 1), ("new, 7 workers", o.new, 7)]:
             r = run(tool, program, o.functions, jobs)
             print(f"  {name:<15} {r['wall']:7.1f} s elapsed {r['cpu']:7.1f} s processor  {r.get('hash', '-')}  {r.get('recovery') or r.get('error')}", flush=True)
             if tool == o.new and "model" in r:
