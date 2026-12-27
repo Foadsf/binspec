@@ -21,6 +21,7 @@ use std::time::Duration;
 
 #[allow(unused_imports)]
 use ghidra_decompiler as _;
+#[cfg(not(target_vendor = "apple"))]
 #[allow(unused_imports)]
 use mimalloc as _; // the bridge calls it
 

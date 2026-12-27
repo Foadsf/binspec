@@ -47,8 +47,8 @@ jobs:
         run: python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 300 old/binspec-linux-x86_64
       - if: matrix.what == 'speed-windows'
         run: |
+          python3 scripts/compare.py --workers old/binspec-linux-x86_64 b/binspec-new /usr/bin/gzip /usr/bin/ls
           python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 600 old/binspec-windows-x86_64.exe
-          python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new /usr/bin/ls /usr/bin/gzip
       - if: matrix.what == 'accuracy'
         run: |
           for seed in 1 2 3; do
@@ -66,3 +66,7 @@ jobs:
           print(*w.most_common(25), sep="\n")
           for k in ("security", "protocols", "ui", "surfaces"): print(k, json.dumps(m.get(k))[:1500])
           E
+          python3 scripts/waste.py self.json
+      - if: matrix.what == 'everything'
+        uses: actions/upload-artifact@v7
+        with: { name: self, path: self.json }

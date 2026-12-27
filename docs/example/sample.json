@@ -2824,7 +2824,8 @@
       {
         "algorithm": "CRC32-IEEE",
         "kind": "lookup_table_le",
-        "offset": "0x630"
+        "offset": "0x630",
+        "evidence": "complete table"
       }
     ]
   }

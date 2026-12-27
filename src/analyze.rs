@@ -743,13 +743,16 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     // Calls that were read again already; whatever they lack now cannot be found.
     let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // The same for calls that passed too much, with the number of parameters they were read against.
+    let mut trimmed: BTreeSet<(u64, u64, usize)> = BTreeSet::new();
     // Reading a very large function takes as long as reading hundreds of others. These wait until
     // nothing changes among the rest, and are then read once with everything that was learned.
     const LARGE: u64 = 2000;
     let mut postponed: BTreeSet<u64> = BTreeSet::new();
     // From the bottom of the call graph upwards, one level per round.
     for round in 0..16 {
-        let mut sites: BTreeMap<u64, Vec<(u64, u64, usize)>> = BTreeMap::new();
+        // By callee: caller, address called, arguments, and how many come before the leftover ones.
+        let mut sites: BTreeMap<u64, Vec<(u64, u64, usize, usize)>> = BTreeMap::new();
         let mut used: BTreeSet<u64> = BTreeSet::new();
         for (&caller, f) in &d.done {
             let Some(l) = &f.lifted else { continue };
@@ -757,6 +760,17 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 let Target::Function(n) = &c.target else { return None };
                 let at = function_address(n)?;
                 Some((at, d.thunks.get(&at).copied().unwrap_or(at)))
+            };
+            let mut changed = BTreeSet::new();
+            assigned(&l.body, &mut changed);
+            // The caller's own parameter in the same position, never touched: a register that nobody
+            // loaded for this call looks exactly like that.
+            let leftover = |i: usize, e: &Expr| {
+                let mut e = e;
+                while let Expr::Cast { value, .. } = e {
+                    e = value;
+                }
+                matches!(e, Expr::Var(n) if l.parameters.get(i).is_some_and(|p| p.name == *n) && !changed.contains(n.as_str()))
             };
             walk_ref(
                 &l.body,
@@ -767,7 +781,8 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 },
                 &mut |c| {
                     if let Some((at, callee)) = resolve(c) {
-                        sites.entry(callee).or_default().push((caller, at, c.arguments.len()));
+                        let own = c.arguments.iter().enumerate().rposition(|(i, a)| !leftover(i, a)).map_or(0, |i| i + 1);
+                        sites.entry(callee).or_default().push((caller, at, c.arguments.len(), own));
                     }
                 },
             );
@@ -777,12 +792,21 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             let calls = sites.get(&callee).into_iter().flatten();
             calls.filter(|c| c.2 < l.parameters.len() && c.0 != callee && !tried.contains(&(c.0, callee))).map(|c| c.0).collect()
         };
+        // Calls that pass on registers which the callee, whose code is completely known, never reads.
+        let long = |callee: u64| -> Vec<u64> {
+            let Some(f) = d.done.get(&callee).filter(|f| f.out.error.is_none() && !info.functions.contains_key(&callee) && !f.out.warnings.iter().any(|w| PARTIAL.iter().any(|p| w.contains(p)))) else {
+                return Vec::new();
+            };
+            let Some(n) = f.lifted.as_ref().map(|l| l.parameters.len()) else { return Vec::new() };
+            let calls = sites.get(&callee).into_iter().flatten();
+            calls.filter(|c| c.2 > n && c.3 <= n && c.0 != callee && !info.functions.contains_key(&c.0) && !trimmed.contains(&(c.0, callee, n))).map(|c| c.0).collect()
+        };
         // A function that is nothing but a jump may get there through a register.
         let ends = |f: &Found| -> Vec<u64> {
             if f.out.tails.is_empty() && f.out.thunk { f.out.calls.iter().map(|c| c.0).collect() } else { f.out.tails.clone() }
         };
         // The parameters of these are not final: arguments they only pass on are still missing.
-        let open: BTreeSet<u64> = d.done.keys().flat_map(|&a| short(a)).collect();
+        let open: BTreeSet<u64> = d.done.keys().flat_map(|&a| short(a).into_iter().chain(long(a))).collect();
         let result = |f: &Found| -> Option<String> {
             let types: BTreeSet<String> = ends(f)
                 .iter()
@@ -798,20 +822,20 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 .collect();
             (types.len() == 1).then(|| types.into_iter().next()).flatten().filter(|t| !t.is_empty())
         };
-        let mut asked = Vec::new();
+        let (mut asked, mut cut) = (Vec::new(), Vec::new());
         let mut declare = Vec::new();
         let mut again: BTreeSet<u64> = BTreeSet::new();
         for (callee, f) in d.done.iter().filter(|(a, _)| !info.functions.contains_key(a) && !open.contains(a)) {
-            let calls: &[(u64, u64, usize)] = sites.get(callee).map_or(&[], |v| v);
+            let calls: &[(u64, u64, usize, usize)] = sites.get(callee).map_or(&[], |v| v);
             let (Some(l), Some(header)) = (&f.lifted, header(&f.out.code, *callee)) else { continue };
             let returns = (l.returns == "void" && !f.out.noreturn)
                 .then(|| if ends(f).is_empty() { used.contains(callee).then(|| format!("xunknown{}", (p.bits / 8).max(1))) } else { result(f) })
                 .flatten();
-            let short = short(*callee);
-            if returns.is_none() && short.is_empty() {
+            let (short, long) = (short(*callee), long(*callee));
+            if returns.is_none() && short.is_empty() && long.is_empty() {
                 continue;
             }
-            let most = calls.iter().map(|c| c.2).max().unwrap_or(0);
+            let most = calls.iter().map(|c| c.2.min(c.3.max(l.parameters.len()))).max().unwrap_or(0);
             if l.parameters.is_empty() && most > 0 {
                 continue;
             }
@@ -826,6 +850,8 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             };
             asked.extend(short.iter().map(|c| (*c, *callee)));
             again.extend(short);
+            cut.extend(long.iter().map(|c| (*c, *callee, l.parameters.len())));
+            again.extend(long);
             let header = wide_parameters(&header, most > l.parameters.len());
             let own = format!("fn_{callee:x}(");
             for at in calls.iter().map(|c| c.1).chain([*callee]).collect::<BTreeSet<u64>>() {
@@ -842,6 +868,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             return;
         }
         tried.extend(asked);
+        trimmed.extend(cut);
         pool.tell(declare.into_iter());
         let again: Vec<u64> = again.into_iter().collect();
         for mut out in pool.run(&again, false, &|_| ()) {
@@ -850,6 +877,22 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
                 d.done.insert(out.addr, Found { out, lifted });
             }
+        }
+    }
+}
+
+/// Variables that some statement gives a new value, or whose address is taken.
+fn assigned<'a>(body: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
+    for s in body {
+        match s {
+            Stmt::Assign { target: Expr::Var(n), .. } => _ = out.insert(n),
+            Stmt::If { then, otherwise, .. } => {
+                assigned(then, out);
+                assigned(otherwise, out);
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => assigned(body, out),
+            Stmt::Switch { cases, .. } => cases.iter().for_each(|c| assigned(&c.body, out)),
+            _ => {}
         }
     }
 }

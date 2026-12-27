@@ -19,11 +19,14 @@
 #include <set>
 
 // The decompiler builds its graphs from millions of small nodes. The allocators of Windows and of
-// musl spend a large part of the run on them, so the C++ side uses mimalloc instead.
+// musl spend a large part of the run on them, so the C++ side uses mimalloc instead. macOS keeps
+// its own: mimalloc needs headers there that only Apple's SDK has.
+#ifndef __APPLE__
 extern "C" {
 void *mi_malloc(size_t size);
 void mi_free(void *p);
 }
+#endif
 #ifdef _WIN32
 extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread(void);
 extern "C" __declspec(dllimport) int __stdcall GetThreadTimes(void *, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
@@ -43,6 +46,7 @@ extern "C" uint64_t bs_cpu_time(void)
   return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
 #endif
 }
+#ifndef __APPLE__
 static void *obtain(size_t n)
 {
   void *p = mi_malloc(n);
@@ -59,6 +63,7 @@ void operator delete(void *p, size_t) noexcept { mi_free(p); }
 void operator delete[](void *p, size_t) noexcept { mi_free(p); }
 void operator delete(void *p, const std::nothrow_t &) noexcept { mi_free(p); }
 void operator delete[](void *p, const std::nothrow_t &) noexcept { mi_free(p); }
+#endif
 
 using namespace ghidra;
 
@@ -306,6 +311,130 @@ public:
   }
 };
 
+bool isReadonlyAddr(const MemoryImage *img, uintb off);
+
+/// Finds the table behind a computed jump whose index the program does not test, because the
+/// compiler knows that a switch covers all values of an enumeration. The decompiler gives up on
+/// these: without a test the index has no limit.
+class TableReader : public PcodeEmit {
+  /// What is known about a value: nothing, a constant, a constant plus something unknown, or an
+  /// entry of a table (`add + (entry << shift)`, the table starting at `base`).
+  struct Value {
+    enum Kind { unknown, constant, offset, entry } kind = unknown;
+    uintb base = 0, add = 0;
+    int4 size = 0, shift = 0;
+    bool extended = false, negative = false; // negative: entries are signed
+  };
+  typedef std::pair<AddrSpace *, uintb> Place;
+  std::map<Place, std::pair<int4, Value>> state;
+  const std::map<Place, std::set<uintb>> *elsewhere = nullptr;
+
+  Value read(const VarnodeData &v) const
+  {
+    Value r;
+    if (v.space->getType() == IPTR_CONSTANT) {
+      r.kind = Value::constant;
+      r.base = v.offset;
+      return r;
+    }
+    auto it = state.find(Place(v.space, v.offset));
+    if (it != state.end()) return it->second.first >= (int4)v.size ? it->second.second : r;
+    if (elsewhere != nullptr) {
+      // Set in another block, always to the same address.
+      auto e = elsewhere->find(Place(v.space, v.offset));
+      if (e != elsewhere->end() && e->second.size() == 1) {
+        r.kind = Value::constant;
+        r.base = *e->second.begin();
+      }
+    }
+    return r;
+  }
+  void write(const VarnodeData &v, const Value &x)
+  {
+    for (auto it = state.lower_bound(Place(v.space, v.offset >= 16 ? v.offset - 16 : 0)); it != state.end() && it->first.first == v.space && it->first.second < v.offset + v.size;) {
+      if (it->first.second + it->second.first > v.offset) it = state.erase(it);
+      else ++it;
+    }
+    state[Place(v.space, v.offset)] = {(int4)v.size, x};
+  }
+
+public:
+  std::map<Place, std::set<uintb>> constants; ///< addresses that single instructions put into registers
+  bool found = false;
+  Value target;
+
+  void begin(const std::map<Place, std::set<uintb>> *all)
+  {
+    state.clear();
+    elsewhere = all;
+    found = false;
+  }
+  void dump(const Address &, OpCode opc, VarnodeData *out, VarnodeData *in, int4 n) override
+  {
+    if (opc == CPUI_BRANCHIND) {
+      target = read(in[0]);
+      found = target.kind == Value::entry;
+    }
+    if (out == nullptr) return;
+    Value a, b, r;
+    if (opc != CPUI_LOAD && n > 0) a = read(in[0]);
+    if (n > 1) b = read(in[1]);
+    const bool ca = a.kind == Value::constant, cb = b.kind == Value::constant;
+    uintb mask = calc_mask(out->size);
+    switch (opc) {
+    case CPUI_COPY:
+      r = a;
+      break;
+    case CPUI_INT_ZEXT:
+    case CPUI_INT_SEXT:
+      r = a;
+      if (r.kind == Value::entry && !r.extended) {
+        r.extended = true;
+        r.negative = opc == CPUI_INT_SEXT;
+      } else if (ca && opc == CPUI_INT_SEXT)
+        r.base = sign_extend(a.base, in[0].size, out->size);
+      break;
+    case CPUI_INT_ADD:
+      if (cb && !ca) std::swap(a, b);
+      if (a.kind == Value::constant) {
+        r = b;
+        if (b.kind == Value::entry) r.add = (b.add + a.base) & mask;
+        else {
+          r.base = ((b.kind == Value::unknown ? 0 : b.base) + a.base) & mask;
+          if (b.kind == Value::unknown) r.kind = Value::offset;
+        }
+      } else if (a.kind == Value::offset && b.kind == Value::unknown) r = a;
+      else if (b.kind == Value::offset && a.kind == Value::unknown) r = b;
+      break;
+    case CPUI_INT_LEFT:
+    case CPUI_INT_MULT: {
+      if (!cb) break;
+      int4 shift = opc == CPUI_INT_LEFT ? (int4)std::min<uintb>(b.base, 63) : popcount(b.base - 1);
+      if (opc == CPUI_INT_MULT && (b.base & (b.base - 1)) != 0) break;
+      if (ca) {
+        r = a;
+        r.base = (a.base << shift) & mask;
+      } else if (a.kind == Value::entry && a.add == 0) {
+        r = a;
+        r.shift += shift;
+      }
+      break;
+    }
+    case CPUI_LOAD:
+      if (b.kind == Value::offset) {
+        r.kind = Value::entry;
+        r.base = b.base;
+        r.size = out->size;
+      }
+      break;
+    default:
+      break;
+    }
+    write(*out, r);
+    if (r.kind == Value::constant && out->space->getType() == IPTR_PROCESSOR && r.base >= 0x1000) constants[Place(out->space, out->offset)].insert(r.base);
+  }
+};
+
 struct FormatSpec {
   char ret;
   std::vector<char> fixed;
@@ -370,8 +499,6 @@ Datatype *specType(Architecture *arch, char c, int4 bits, bool windows)
   default: return ptrTo(tf->getTypeVoid());
   }
 }
-
-bool isReadonlyAddr(const MemoryImage *img, uintb off);
 
 bool resolveConstAddr(const Varnode *vn, AddrSpace *spc, MemoryImage *img, uintb &out, int depth = 0)
 {
@@ -959,6 +1086,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     bool plainReturn = false;
     uint64_t decisions = 0;
     bool anyBranch = false;
+    std::map<uintb, std::vector<Address>> read; // jump tables found here, by position of the jump
+    auto follow = [&] {
     while (!work.empty() && seen.size() < max_insns) {
       uintb pc = work.back();
       work.pop_back();
@@ -1009,6 +1138,66 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         pc += len / spc->getWordSize();
       }
     }
+    };
+    follow();
+    // Second attempt: read the tables the decompiler found no end for.
+    if (last != 0 && !is_stub && spc->getWordSize() == 1) {
+      uintb end = s->code(last).getOffset();
+      std::set<uintb> tried;
+      for (size_t next = 0; next < indirects.size(); ++next) {
+        uintb at = indirects[next];
+        auto known = s->tables.find(at);
+        if (!tried.insert(at).second || (known != s->tables.end() && !known->second.empty())) continue;
+        TableReader all, reader;
+        for (const auto &i : seen) {
+          all.begin(nullptr); // one instruction at a time
+          try {
+            trans->oneInstruction(all, Address(spc, i.first));
+          } catch (const LowlevelError &) {
+          }
+        }
+        // The instructions that lead straight to the jump.
+        std::vector<uintb> path{at};
+        for (auto i = seen.find(at); path.size() < 24 && i != seen.begin();) {
+          auto before = std::prev(i);
+          if (before->first + before->second != i->first) break;
+          path.push_back(before->first);
+          i = before;
+        }
+        reader.begin(&all.constants);
+        try {
+          for (auto p = path.rbegin(); p != path.rend(); ++p) trans->oneInstruction(reader, Address(spc, *p));
+        } catch (const LowlevelError &) {
+          continue;
+        }
+        if (!reader.found) continue;
+        const auto &t = reader.target;
+        std::set<uintb> starts; // other tables and texts end this one
+        for (const auto &c : all.constants) starts.insert(c.second.begin(), c.second.end());
+        std::vector<Address> list;
+        uintb mask = calc_mask(spc->getAddrSize());
+        for (uintb k = t.base; list.size() < 1024; k += t.size) {
+          if ((k != t.base && starts.count(k) != 0) || !isReadonlyAddr(arch->image, k) || !isReadonlyAddr(arch->image, k + t.size - 1)) break;
+          uint1 raw[8] = {0};
+          if (t.size > 8) break;
+          arch->image->loadFill(raw, t.size, Address(spc, k));
+          uintb v = 0;
+          for (int4 i = 0; i < t.size; ++i) v = (v << 8) | raw[spc->isBigEndian() ? i : t.size - 1 - i];
+          if (t.negative) v = sign_extend(v, t.size, 8);
+          v = (t.add + (v << t.shift)) & mask;
+          if (v < entry.getOffset() || v >= end) break;
+          auto i = seen.upper_bound(v);
+          if (i != seen.begin() && (--i)->first != v && v < i->first + i->second) break; // inside an instruction
+          list.push_back(Address(spc, v));
+        }
+        if (list.size() < 2) continue;
+        for (const Address &a : list) work.push_back(a.getOffset());
+        decisions += std::set<Address>(list.begin(), list.end()).size() - 1;
+        anyBranch = true;
+        read[at] = list;
+        follow();
+      }
+    }
     // A short straight run that ends in one computed jump is a linker or import stub.
     bool stub = !anyBranch && indirects.size() == 1 && seen.size() <= 8;
     if (stub) tails.push_back(indirects[0]);
@@ -1026,6 +1215,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         std::vector<Address> kept(t.second.begin(), t.second.begin() + n);
         fd->installJumpTable(Address(spc, t.first))->setOverride(kept, Address(), 0, 0);
       }
+      for (const auto &t : read) fd->installJumpTable(Address(spc, t.first))->setOverride(t.second, Address(), 0, 0);
     }
 
     // Pass 2: the real decompiler.
@@ -1099,7 +1289,11 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     for (size_t i = 0; i < text.size();) {
       size_t from = i;
       while (i < text.size() && (isalnum((unsigned char)text[i]) || text[i] == '_')) ++i;
-      if (i > from && !isdigit((unsigned char)text[from])) names.insert(text.substr(from, i - from));
+      if (i > from && !isdigit((unsigned char)text[from])) {
+        names.insert(text.substr(from, i - from));
+        // An underscore in front marks an access that is larger than the variable.
+        if (text[from] == '_') names.insert(text.substr(from + 1, i - from - 1));
+      }
       if (i == from) ++i;
     }
     for (const string &n : names) {

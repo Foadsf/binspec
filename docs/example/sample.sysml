@@ -483,6 +483,7 @@ package 'binspec 55ff20bcd396' {
         part crypto_1 {
             attribute algorithm : String = "CRC32-IEEE";
             attribute kind : String = "lookup_table_le";
+            attribute evidence : String = "complete table";
             attribute offset : Integer = 1584;
         }
     }
