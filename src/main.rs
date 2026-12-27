@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, diff, emit, engine, ir, mcp, parse_number, sha256, specs, system};
+use binspec::{analyze, cache, capture, diff, emit, engine, ir, mcp, parse_number, redact, sha256, specs, system};
 use clap::{Parser, ValueEnum};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -104,6 +104,26 @@ struct Cli {
     /// Scan executable segments for function prologues (useful for stripped raw firmware)
     #[arg(long)]
     scan_prologues: bool,
+
+    /// Inspect sibling files beside the binary (AppxManifest, Electron ASAR, toolkit DLLs, .ui/.qml, .desktop)
+    #[arg(long)]
+    bundle: bool,
+
+    /// Scrub JWTs, API keys, Bearer/Basic tokens, and credential URLs from emitted specifications
+    #[arg(long)]
+    redact_secrets: bool,
+
+    /// Fuse a live appsurface/surfacekit UI capture JSON snapshot into the extracted UI/UX model
+    #[arg(long, value_name = "FILE")]
+    ui_capture: Option<PathBuf>,
+
+    /// Fuse a HAR 1.2 network capture (API endpoints, JSON schemas, HTML landmarks) into the model
+    #[arg(long, value_name = "FILE")]
+    har: Option<PathBuf>,
+
+    /// Exit with code 1 when --diff detects breaking ABI, API, type, UI, or CLI/IPC changes
+    #[arg(long, requires = "diff")]
+    fail_on_breaking: bool,
 
     /// Run as a stdio Model Context Protocol (MCP) JSON-RPC server
     #[arg(long)]
@@ -259,6 +279,10 @@ fn run() -> Result<()> {
                 data_only: cli.data,
                 skip_runtime: cli.skip_runtime,
                 scan_prologues: cli.scan_prologues,
+                bundle: cli.bundle,
+                redact_secrets: cli.redact_secrets,
+                ui_capture_sha256: cli.ui_capture.as_deref().and_then(cache::file_sha256),
+                har_sha256: cli.har.as_deref().and_then(cache::file_sha256),
             }
             .digest()
         });
@@ -291,9 +315,26 @@ fn run() -> Result<()> {
             interface_only: cli.detail == Detail::Interface,
             data_only: cli.data,
             skip_runtime: cli.skip_runtime,
+            bundle: cli.bundle,
             quiet: cli.quiet,
         };
-        let model = analyze::analyze(&data, &options)?;
+        let mut model = analyze::analyze(&data, &options)?;
+        if let Some(cap_path) = cli.ui_capture.as_deref() {
+            let cap_txt = std::fs::read_to_string(cap_path)
+                .with_context(|| format!("cannot read --ui-capture '{}'", cap_path.display()))?;
+            capture::merge_ui_capture(&mut model, &cap_txt)?;
+        }
+        if let Some(har_path) = cli.har.as_deref() {
+            let har_txt = std::fs::read_to_string(har_path)
+                .with_context(|| format!("cannot read --har '{}'", har_path.display()))?;
+            capture::merge_har(&mut model, &har_txt)?;
+        }
+        if cli.redact_secrets {
+            let n = redact::redact_model(&mut model);
+            if n > 0 {
+                model.diagnostics.push(format!("redacted {n} secret occurrence(s) via --redact-secrets"));
+            }
+        }
         if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
             let _ = cache::put(dir, key, &model);
         }
@@ -339,18 +380,22 @@ fn run() -> Result<()> {
             write_file(&dir.join("diff.json"), &(serde_json::to_string_pretty(&report)? + "\n"))?;
             write_file(&dir.join("diff.sarif"), &emit::sarif::render_diff(&report))?;
             write_file(&dir.join("diff.html"), &emit::html::render_diff(&report))?;
-            return Ok(());
+        } else {
+            let out = match cli.format {
+                Format::Json => serde_json::to_string_pretty(&report)? + "\n",
+                Format::Sarif => emit::sarif::render_diff(&report),
+                Format::Html => emit::html::render_diff(&report),
+                _ => diff::render_markdown(&report),
+            };
+            match cli.output {
+                Some(p) => write_file(&p, &out)?,
+                None => print(&out)?,
+            }
         }
-        let out = match cli.format {
-            Format::Json => serde_json::to_string_pretty(&report)? + "\n",
-            Format::Sarif => emit::sarif::render_diff(&report),
-            Format::Html => emit::html::render_diff(&report),
-            _ => diff::render_markdown(&report),
-        };
-        return match cli.output {
-            Some(p) => write_file(&p, &out),
-            None => print(&out),
-        };
+        if cli.fail_on_breaking && report.breaking {
+            anyhow::bail!("breaking drift detected ({} breaking change(s))", report.breaking_changes.len());
+        }
+        return Ok(());
     }
     if let Some(dir) = cli.output_dir {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot create '{}'", dir.display()))?;

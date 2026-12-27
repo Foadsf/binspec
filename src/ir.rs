@@ -161,6 +161,9 @@ pub struct Model {
     /// Extracted TUI/GUI user interface and UX interaction model, when UI evidence is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<UiModel>,
+    /// Discovered programmatic, CLI, scripting, plugin, IPC, and network surfaces, plus UI observability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surfaces: Option<AppSurfaces>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<BlobProfile>,
 }
@@ -448,12 +451,29 @@ pub struct StringRef {
     pub value: String,
 }
 
+fn default_observability() -> String {
+    "observed".into()
+}
+
 /// Platform- and framework-independent UI/UX model recovered from binary resources,
-/// embedded markup, imperative GUI/TUI calls, and terminal control sequences.
+/// embedded markup, binary UI containers, bundle artifacts, imperative GUI/TUI calls,
+/// terminal control sequences, and optional live UI/HAR captures.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiModel {
-    /// "gui", "tui", or "hybrid"
+    /// "gui", "tui", "hybrid", or "cli"
     pub kind: String,
+    /// Three-valued observability: "observed", "partial", "opaque_runtime", or "none_confirmed"
+    #[serde(default = "default_observability", skip_serializing_if = "String::is_empty")]
+    pub observability: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observability_notes: Vec<String>,
+    /// Authoritative fabric: "gui", "tui", "cli", or "hybrid"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<String>,
+    /// Application UI model: "win32", "winui3", "uwp", "packaged-win32", "wpf", "winforms",
+    /// "electron", "chromium", "gtk", "qt", "apple", "android", etc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frameworks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -468,6 +488,85 @@ pub struct UiModel {
     pub transitions: Vec<UiTransition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub styles: Vec<UiStyle>,
+    /// Stable structural landmarks (CSS/DOM selectors or view anchors) recovered from HTML/WebView/HAR.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<String>,
+}
+
+/// Application-wide interface and automation surface inventory (inspired by appsurface/surfacekit/har2api).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppSurfaces {
+    /// Authoritative application fabric: "gui", "tui", "cli", "hybrid", "library", "firmware", "data", or "unknown"
+    pub fabric: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pe_subsystem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_model_evidence: Option<String>,
+    /// Three-valued UI observability: "observed", "partial", "opaque_runtime", or "none_confirmed"
+    pub ui_observability: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_observability_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CliSurface>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripting_engines: Vec<ScriptingEngine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_loaders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipc_protocols: Vec<IpcSurface>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_endpoints: Vec<NetworkEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundle_artifacts: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliSurface {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notable_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subcommands: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exit_codes: std::collections::BTreeMap<i32, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli_siblings: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ScriptingEngine {
+    pub language: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IpcSurface {
+    pub protocol: String,
+    pub evidence: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NetworkEndpoint {
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub path: String,
+    /// "static_strings" or "har_capture"
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_shape: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

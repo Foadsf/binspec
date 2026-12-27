@@ -646,6 +646,70 @@ fn scan_ansi_and_tui_strings(f: &Function, out: &mut ImperativeUiResult, seq: &m
                 }
             }
         }
+
+        // 4. Nano/pico caret & meta hint bars: `^X Exit   ^O Write Out   M-U Undo`
+        if plain.contains('^') || plain.contains("M-") {
+            let hits = parse_caret_meta_hints(&plain);
+            if hits.len() >= 2 {
+                found_tui_signal = true;
+                for (keys, action) in hits {
+                    out.shortcuts.push(UiShortcut {
+                        keys,
+                        command_id: None,
+                        action: Some(action),
+                        handler: None,
+                        view: Some(f.name.clone()),
+                    });
+                }
+            }
+        }
+
+        // 5. Modern word-key hint bars: `ctrl+c/ctrl+d clear/exit · tab agents · esc interrupt`
+        {
+            let hits = parse_word_key_hints(&plain);
+            if hits.len() >= 2 {
+                found_tui_signal = true;
+                for (keys, action) in hits {
+                    out.shortcuts.push(UiShortcut {
+                        keys,
+                        command_id: None,
+                        action: Some(action),
+                        handler: None,
+                        view: Some(f.name.clone()),
+                    });
+                }
+            }
+        }
+
+        // 6. Box-drawn dropdown menu rows: `│ Save    Ctrl+S │`
+        if plain.contains('│') || plain.contains('┃') {
+            let items = parse_box_dropdown_items(&plain);
+            if !items.is_empty() {
+                found_tui_signal = true;
+                *seq += 1;
+                out.menus.push(UiMenu {
+                    id: format!("tui_menu_{}_{}", f.name, *seq),
+                    name: format!("{} TUI Menu", f.name),
+                    source: "tui_ansi".into(),
+                    items,
+                });
+            }
+        }
+
+        // 7. SGR-4 underlined menu-bar accelerators: `\x1b[4mF\x1b[0mile  \x1b[4mE\x1b[0mdit`
+        if s.contains("\x1b[4m") {
+            let items = parse_underlined_menubar(s);
+            if items.len() >= 2 {
+                found_tui_signal = true;
+                *seq += 1;
+                out.menus.push(UiMenu {
+                    id: format!("tui_menubar_{}_{}", f.name, *seq),
+                    name: format!("{} MenuBar", f.name),
+                    source: "tui_ansi".into(),
+                    items,
+                });
+            }
+        }
     }
 
     if found_tui_signal {
@@ -653,6 +717,166 @@ fn scan_ansi_and_tui_strings(f: &Function, out: &mut ImperativeUiResult, seq: &m
         out.tui_detected = true;
     }
     widgets
+}
+
+/// Parse nano/pico hint bars (`^X Exit   ^O Write Out   M-U Undo`) into `(keys, action)`.
+fn parse_caret_meta_hints(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        let at_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        let token = if at_start && bytes[i] == b'^' && bytes[i + 1].is_ascii_uppercase() && bytes.get(i + 2) == Some(&b' ') {
+            let k = format!("Ctrl+{}", bytes[i + 1] as char);
+            i += 3;
+            Some(k)
+        } else if at_start && bytes[i] == b'M' && bytes[i + 1] == b'-' && bytes.get(i + 2).is_some_and(|b| b.is_ascii_alphanumeric()) && bytes.get(i + 3) == Some(&b' ') {
+            let k = format!("Alt+{}", (bytes[i + 2] as char).to_ascii_uppercase());
+            i += 4;
+            Some(k)
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(key) = token {
+            let start = i;
+            while i < bytes.len() {
+                if bytes[i] == b' ' && bytes.get(i + 1) == Some(&b' ') {
+                    break;
+                }
+                if bytes[i] == b' ' && (bytes.get(i + 1) == Some(&b'^') || (bytes.get(i + 1) == Some(&b'M') && bytes.get(i + 2) == Some(&b'-'))) {
+                    break;
+                }
+                i += 1;
+            }
+            let action = line[start..i].trim();
+            if !action.is_empty() && action.len() <= 32 {
+                out.push((key, action.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn is_word_key_token(k: &str) -> bool {
+    let low = k.to_ascii_lowercase();
+    if matches!(low.as_str(), "esc" | "escape" | "tab" | "enter" | "space" | "backspace" | "up" | "down" | "left" | "right") {
+        return true;
+    }
+    if let Some(rest) = low.strip_prefix('f') {
+        if rest.parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)) {
+            return true;
+        }
+    }
+    if let Some((mods, base)) = low.rsplit_once('+') {
+        let mods_ok = mods.split('+').all(|m| matches!(m, "ctrl" | "alt" | "shift" | "meta"));
+        let base_ok = base.len() == 1 && base.as_bytes()[0].is_ascii_alphanumeric()
+            || matches!(base, "tab" | "enter" | "esc" | "escape" | "space" | "backspace" | "up" | "down" | "left" | "right")
+            || base.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=12).contains(&n));
+        return mods_ok && base_ok;
+    }
+    false
+}
+
+fn normalize_word_key(k: &str) -> String {
+    let low = k.to_ascii_lowercase().replace("escape", "esc");
+    low.split('+')
+        .map(|p| {
+            let mut cs = p.chars();
+            match cs.next() {
+                Some(c) => format!("{}{}", c.to_ascii_uppercase(), cs.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Parse modern TUI word-key hint bars (`ctrl+c/ctrl+d clear/exit · tab agents · esc interrupt`).
+fn parse_word_key_hints(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    // Split on ` · `, ` • `, ` | `, or two+ spaces
+    let normalized = line.replace(" · ", "  ").replace(" • ", "  ").replace(" | ", "  ");
+    for raw_chunk in normalized.split("  ") {
+        let chunk = raw_chunk
+            .trim()
+            .trim_start_matches(|c: char| ('\u{2500}'..='\u{259f}').contains(&c) || c.is_whitespace());
+        if chunk.is_empty() {
+            continue;
+        }
+        let Some((key_part, label_part)) = chunk.split_once(' ') else { continue };
+        let keys: Vec<&str> = key_part.split('/').collect();
+        if keys.is_empty() || !keys.iter().all(|k| is_word_key_token(k)) {
+            continue;
+        }
+        let label_trimmed = label_part.trim();
+        if label_trimmed.is_empty() || label_trimmed.len() > 36 {
+            continue;
+        }
+        let labels: Vec<&str> = label_trimmed.split('/').collect();
+        if labels.len() == keys.len() {
+            for (k, l) in keys.into_iter().zip(labels) {
+                out.push((normalize_word_key(k), l.trim().to_string()));
+            }
+        } else if labels.len() == 1 {
+            out.push((normalize_word_key(keys[0]), labels[0].to_string()));
+        }
+    }
+    out
+}
+
+/// Parse box-drawn TUI dropdown menu items (`│ Save    Ctrl+S │`).
+fn parse_box_dropdown_items(text: &str) -> Vec<UiMenuItem> {
+    let mut items = Vec::new();
+    for line in text.lines() {
+        let Some(first) = line.find(['│', '┃']) else { continue };
+        let after = &line[first + line[first..].chars().next().unwrap().len_utf8()..];
+        let Some(second) = after.find(['│', '┃']) else { continue };
+        let inner = after[..second].trim();
+        if inner.is_empty() || inner.chars().all(|c| matches!(c, '─' | '━' | '-' | '=' | '·' | ' ')) {
+            continue;
+        }
+        // Require at least two spaces between label and shortcut, or a shortcut token at end
+        let parts: Vec<&str> = inner.split("  ").map(str::trim).filter(|p| !p.is_empty()).collect();
+        if parts.len() == 2 {
+            let sc = parts[1];
+            if is_word_key_token(sc) {
+                items.push(UiMenuItem {
+                    label: parts[0].to_string(),
+                    command_id: None,
+                    shortcut: Some(normalize_word_key(sc)),
+                    handler: None,
+                    separator: false,
+                    children: Vec::new(),
+                });
+            }
+        }
+    }
+    items
+}
+
+/// Parse SGR-4 underlined menu-bar accelerators (`\x1b[4mF\x1b[0mile  \x1b[4mE\x1b[0mdit`).
+fn parse_underlined_menubar(raw: &str) -> Vec<UiMenuItem> {
+    let mut items = Vec::new();
+    for token in raw.split_whitespace() {
+        if let Some(pos) = token.find("\x1b[4m") {
+            let after = &token[pos + 4..];
+            if let Some(ch) = after.chars().next().filter(|c| c.is_ascii_alphabetic()) {
+                let label = strip_ansi_escapes(token);
+                if label.len() >= 2 && label.len() <= 24 {
+                    items.push(UiMenuItem {
+                        label,
+                        command_id: None,
+                        shortcut: Some(format!("Alt+{}", ch.to_ascii_uppercase())),
+                        handler: None,
+                        separator: false,
+                        children: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    items
 }
 
 /// Extract imperative UI trees, events, `WM_COMMAND` handlers, and TUI keybindings from all functions.

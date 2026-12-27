@@ -113,6 +113,11 @@ pub fn render_model(m: &Model) -> String {
     } else {
         String::new()
     };
+    let surf_tab = if m.surfaces.is_some() {
+        "<button class=\"tab\" onclick=\"showTab('surfaces',this)\">Surfaces</button>"
+    } else {
+        ""
+    };
     let _ = writeln!(
         o,
         "<nav class=\"tabs\">\
@@ -120,7 +125,7 @@ pub fn render_model(m: &Model) -> String {
 <button class=\"tab\" onclick=\"showTab('sections',this)\">Sections ({})</button>\
 <button class=\"tab\" onclick=\"showTab('ifaces',this)\">Imports &amp; Exports</button>\
 <button class=\"tab\" onclick=\"showTab('types',this)\">Types, Vtables &amp; Globals</button>\
-{ui_tab}\
+{ui_tab}{surf_tab}\
 </nav>",
         m.functions.len(),
         m.sections.len()
@@ -363,6 +368,75 @@ pub fn render_model(m: &Model) -> String {
         let _ = writeln!(o, "</section>");
     }
 
+    if let Some(s) = &m.surfaces {
+        let _ = writeln!(o, "<section id=\"tab-surfaces\" class=\"panel\">");
+        let _ = writeln!(
+            o,
+            "<div class=\"card\" style=\"margin-bottom:14px;\"><strong>Fabric:</strong> <code>{}</code> | <strong>UI Observability:</strong> <code>{}</code> | <strong>App Model:</strong> <code>{}</code> | <strong>PE Subsystem:</strong> <code>{}</code></div>",
+            esc(&s.fabric),
+            esc(&s.ui_observability),
+            esc(s.app_model.as_deref().unwrap_or("none")),
+            esc(s.pe_subsystem.as_deref().unwrap_or("n/a"))
+        );
+        if !s.ui_observability_reasons.is_empty() {
+            let _ = writeln!(o, "<h3>UI Observability Notes</h3><ul>");
+            for r in &s.ui_observability_reasons {
+                let _ = writeln!(o, "<li>{}</li>", esc(r));
+            }
+            let _ = writeln!(o, "</ul>");
+        }
+        if let Some(cli) = &s.cli {
+            let _ = writeln!(o, "<h3>CLI Surface</h3><div class=\"card\" style=\"margin-bottom:14px;\">");
+            if !cli.notable_flags.is_empty() {
+                let _ = writeln!(o, "<div><strong>Notable Automation Flags:</strong> <code>{}</code></div>", esc(&cli.notable_flags.join(" ")));
+            }
+            if !cli.flags.is_empty() {
+                let _ = writeln!(o, "<div><strong>All Flags ({}):</strong> <code>{}</code></div>", cli.flags.len(), esc(&cli.flags.join(" ")));
+            }
+            if !cli.execution_aliases.is_empty() {
+                let _ = writeln!(o, "<div><strong>AppExecutionAliases:</strong> <code>{}</code></div>", esc(&cli.execution_aliases.join(", ")));
+            }
+            if !cli.cli_siblings.is_empty() {
+                let _ = writeln!(o, "<div><strong>CLI Siblings:</strong> <code>{}</code></div>", esc(&cli.cli_siblings.join(", ")));
+            }
+            let _ = writeln!(o, "</div>");
+        }
+        if !s.scripting_engines.is_empty() {
+            let _ = writeln!(o, "<h3>Embedded Scripting Engines ({})</h3><table><thead><tr><th>Language</th><th>Evidence</th></tr></thead><tbody>", s.scripting_engines.len());
+            for e in &s.scripting_engines {
+                let _ = writeln!(o, "<tr><td><code>{}</code></td><td><code>{}</code></td></tr>", esc(&e.language), esc(&e.evidence.join(", ")));
+            }
+            let _ = writeln!(o, "</tbody></table>");
+        }
+        if !s.plugin_loaders.is_empty() || !s.plugin_paths.is_empty() {
+            let _ = writeln!(o, "<h3>Plugin System</h3><div class=\"card\" style=\"margin-bottom:14px;\"><strong>Loaders:</strong> <code>{}</code> | <strong>Paths:</strong> <code>{}</code></div>", esc(&s.plugin_loaders.join(", ")), esc(&s.plugin_paths.join(", ")));
+        }
+        if !s.ipc_protocols.is_empty() {
+            let _ = writeln!(o, "<h3>IPC &amp; Automation Protocols ({})</h3><table><thead><tr><th>Protocol</th><th>Evidence</th></tr></thead><tbody>", s.ipc_protocols.len());
+            for ipc in &s.ipc_protocols {
+                let _ = writeln!(o, "<tr><td><code>{}</code></td><td>{}</td></tr>", esc(&ipc.protocol), esc(&ipc.evidence));
+            }
+            let _ = writeln!(o, "</tbody></table>");
+        }
+        if !s.network_endpoints.is_empty() {
+            let _ = writeln!(o, "<h3>Network Endpoints ({})</h3><table><thead><tr><th>Method</th><th>Host</th><th>Path</th><th>Auth</th><th>Response Schema</th><th>Source</th></tr></thead><tbody>", s.network_endpoints.len());
+            for ep in &s.network_endpoints {
+                let _ = writeln!(
+                    o,
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td></tr>",
+                    esc(&ep.method),
+                    esc(ep.host.as_deref().unwrap_or("")),
+                    esc(&ep.path),
+                    esc(&ep.auth_headers.join(", ")),
+                    esc(ep.response_shape.as_deref().unwrap_or("")),
+                    esc(&ep.source)
+                );
+            }
+            let _ = writeln!(o, "</tbody></table>");
+        }
+        let _ = writeln!(o, "</section>");
+    }
+
     let _ = writeln!(
         o,
         "<script>\
@@ -380,10 +454,11 @@ pub fn render_diff(d: &Diff) -> String {
     let _ = writeln!(o, "<title>binspec semantic diff</title>\n<style>{CSS}</style>\n</head>\n<body>");
     let _ = writeln!(
         o,
-        "<header><h1>binspec semantic diff</h1><div class=\"meta\">{} -> {} | {}</div></header>",
+        "<header><h1>binspec semantic diff</h1><div class=\"meta\">{} -> {} | {}{}</div></header>",
         esc(&d.before.sha256[..d.before.sha256.len().min(12)]),
         esc(&d.after.sha256[..d.after.sha256.len().min(12)]),
-        if d.identical { "IDENTICAL" } else { "CHANGED" }
+        if d.identical { "IDENTICAL" } else { "CHANGED" },
+        if d.breaking { " | BREAKING" } else { "" }
     );
     let _ = writeln!(o, "<section class=\"cards\">");
     for (k, v) in [

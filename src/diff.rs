@@ -17,6 +17,10 @@ pub struct Diff {
     pub schema: &'static str,
     pub generator: String,
     pub identical: bool,
+    /// True when the diff contains breaking ABI, API, type-layout, UI, or CLI/IPC removals/changes.
+    pub breaking: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breaking_changes: Vec<BreakingChange>,
     pub before: Summary,
     pub after: Summary,
     pub libraries: ListDiff<String>,
@@ -28,6 +32,31 @@ pub struct Diff {
     pub functions: FunctionDiff,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<UiDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surfaces: Option<SurfaceDiff>,
+}
+
+#[derive(Serialize)]
+pub struct BreakingChange {
+    pub category: &'static str,
+    pub target: String,
+    pub detail: String,
+}
+
+#[derive(Serialize, Default)]
+pub struct SurfaceDiff {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cli_flags_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cli_flags_removed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ipc_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ipc_removed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints_removed: Vec<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -687,6 +716,132 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         None
     };
 
+    let surface_diff = if a.surfaces.is_some() || b.surfaces.is_some() {
+        let fa: BTreeSet<String> = a
+            .surfaces
+            .iter()
+            .filter_map(|s| s.cli.as_ref())
+            .flat_map(|c| c.flags.iter().cloned())
+            .collect();
+        let fb: BTreeSet<String> = b
+            .surfaces
+            .iter()
+            .filter_map(|s| s.cli.as_ref())
+            .flat_map(|c| c.flags.iter().cloned())
+            .collect();
+        let (cli_flags_added, cli_flags_removed) = diff_sets(&fa, &fb);
+        let ia: BTreeSet<String> = a.surfaces.iter().flat_map(|s| s.ipc_protocols.iter().map(|i| i.protocol.clone())).collect();
+        let ib: BTreeSet<String> = b.surfaces.iter().flat_map(|s| s.ipc_protocols.iter().map(|i| i.protocol.clone())).collect();
+        let (ipc_added, ipc_removed) = diff_sets(&ia, &ib);
+        let ea: BTreeSet<String> = a
+            .surfaces
+            .iter()
+            .flat_map(|s| s.network_endpoints.iter().map(|e| format!("{} {}{}", e.method, e.host.as_deref().unwrap_or(""), e.path)))
+            .collect();
+        let eb: BTreeSet<String> = b
+            .surfaces
+            .iter()
+            .flat_map(|s| s.network_endpoints.iter().map(|e| format!("{} {}{}", e.method, e.host.as_deref().unwrap_or(""), e.path)))
+            .collect();
+        let (endpoints_added, endpoints_removed) = diff_sets(&ea, &eb);
+        if !cli_flags_added.is_empty()
+            || !cli_flags_removed.is_empty()
+            || !ipc_added.is_empty()
+            || !ipc_removed.is_empty()
+            || !endpoints_added.is_empty()
+            || !endpoints_removed.is_empty()
+        {
+            Some(SurfaceDiff {
+                cli_flags_added,
+                cli_flags_removed,
+                ipc_added,
+                ipc_removed,
+                endpoints_added,
+                endpoints_removed,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Classify breaking ABI, API, type-layout, UI, and CLI/IPC changes.
+    let mut breaking_changes = Vec::new();
+    for ex in &exports.removed {
+        breaking_changes.push(BreakingChange { category: "export_removed", target: ex.clone(), detail: "exported symbol removed".into() });
+    }
+    for ex in &exports.changed {
+        breaking_changes.push(BreakingChange {
+            category: "export_kind_changed",
+            target: ex.name.clone(),
+            detail: format!("kind changed {} -> {}", ex.kind_before, ex.kind_after),
+        });
+    }
+    let exported_before: BTreeSet<&str> = a.functions.iter().filter(|f| f.exported).map(|f| f.name.as_str()).collect();
+    for fc in &functions.changed {
+        if exported_before.contains(fc.name.as_str()) {
+            if let (Some(sb), Some(sa)) = (&fc.signature_before, &fc.signature_after) {
+                if sb != sa {
+                    breaking_changes.push(BreakingChange {
+                        category: "exported_signature_changed",
+                        target: fc.name.clone(),
+                        detail: format!("{sb} -> {sa}"),
+                    });
+                }
+            }
+        }
+    }
+    for t in &types.removed {
+        breaking_changes.push(BreakingChange { category: "type_removed", target: t.clone(), detail: "type definition removed".into() });
+    }
+    for tc in &types.changed {
+        if tc.size_before != tc.size_after {
+            breaking_changes.push(BreakingChange {
+                category: "type_size_changed",
+                target: tc.name.clone(),
+                detail: format!("size {}B -> {}B", tc.size_before, tc.size_after),
+            });
+        }
+        for f in &tc.fields_removed {
+            breaking_changes.push(BreakingChange {
+                category: "type_field_removed",
+                target: format!("{}.{f}", tc.name),
+                detail: "struct/union field removed".into(),
+            });
+        }
+        for v in &tc.values_removed {
+            breaking_changes.push(BreakingChange {
+                category: "enum_value_removed",
+                target: format!("{}.{v}", tc.name),
+                detail: "enum value removed".into(),
+            });
+        }
+    }
+    if let Some(u) = &ui_diff {
+        for v in &u.views_removed {
+            breaking_changes.push(BreakingChange { category: "ui_view_removed", target: v.clone(), detail: "UI view removed".into() });
+        }
+        for m in &u.menus_removed {
+            breaking_changes.push(BreakingChange { category: "ui_menu_removed", target: m.clone(), detail: "UI menu removed".into() });
+        }
+        for s in &u.shortcuts_removed {
+            breaking_changes.push(BreakingChange { category: "ui_shortcut_removed", target: s.clone(), detail: "UI keyboard shortcut removed".into() });
+        }
+    }
+    if let Some(sd) = &surface_diff {
+        for fl in &sd.cli_flags_removed {
+            breaking_changes.push(BreakingChange { category: "cli_flag_removed", target: fl.clone(), detail: "CLI flag removed".into() });
+        }
+        for ipc in &sd.ipc_removed {
+            breaking_changes.push(BreakingChange { category: "ipc_removed", target: ipc.clone(), detail: "IPC protocol removed".into() });
+        }
+        for ep in &sd.endpoints_removed {
+            breaking_changes.push(BreakingChange { category: "endpoint_removed", target: ep.clone(), detail: "network endpoint removed".into() });
+        }
+    }
+    let breaking = !breaking_changes.is_empty();
+
     let identical = libraries.added.is_empty()
         && libraries.removed.is_empty()
         && sections.added.is_empty()
@@ -707,12 +862,15 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         && functions.added.is_empty()
         && functions.removed.is_empty()
         && functions.changed.is_empty()
-        && ui_diff.is_none();
+        && ui_diff.is_none()
+        && surface_diff.is_none();
 
     Diff {
         schema: DIFF_SCHEMA,
         generator: format!("binspec {}", env!("CARGO_PKG_VERSION")),
         identical,
+        breaking,
+        breaking_changes,
         before: summary(a),
         after: summary(b),
         libraries,
@@ -723,6 +881,7 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         globals,
         functions,
         ui: ui_diff,
+        surfaces: surface_diff,
     }
 }
 
@@ -843,6 +1002,13 @@ pub fn render_markdown(d: &Diff) -> String {
     if d.identical {
         let _ = writeln!(o, "No semantic differences detected ({} functions unchanged).", d.functions.unchanged);
         return o;
+    }
+    if d.breaking {
+        let _ = writeln!(o, "## Breaking Changes ({})", d.breaking_changes.len());
+        for bc in &d.breaking_changes {
+            let _ = writeln!(o, "- **{}** `{}`: {}", bc.category, bc.target, bc.detail);
+        }
+        let _ = writeln!(o);
     }
     if !d.libraries.added.is_empty() || !d.libraries.removed.is_empty() {
         let _ = writeln!(o, "## Libraries");

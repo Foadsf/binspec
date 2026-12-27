@@ -1641,6 +1641,7 @@ mod tests {
             vtables: Vec::new(),
             members: Vec::new(),
             ui: None,
+            surfaces: None,
             data: None,
         };
         let opts = Options {
@@ -1667,6 +1668,7 @@ mod tests {
             interface_only: false,
             data_only: false,
             skip_runtime: false,
+            bundle: false,
             quiet: true,
         };
         lift_module(&wasm, &Program::default(), &opts, &mut m).unwrap();
@@ -1726,6 +1728,7 @@ mod tests {
             interface_only: false,
             data_only: false,
             skip_runtime: false,
+            bundle: false,
             quiet: true,
         };
         lift_module(&wasm, &Program::default(), &opts, &mut m).unwrap();
@@ -1787,6 +1790,7 @@ mod tests {
             interface_only: false,
             data_only: false,
             skip_runtime: false,
+            bundle: false,
             quiet: true,
         };
         lift_module(&wasm, &Program::default(), &opts, &mut m).unwrap();

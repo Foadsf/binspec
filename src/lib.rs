@@ -7,6 +7,7 @@
 pub mod analyze;
 pub mod blob;
 pub mod cache;
+pub mod capture;
 pub mod clift;
 pub mod debug;
 pub mod diff;
@@ -18,7 +19,9 @@ pub mod ir;
 pub mod libc;
 pub mod lower;
 pub mod mcp;
+pub mod redact;
 pub mod specs;
+pub mod surfaces;
 pub mod system;
 pub mod ui;
 pub mod wasm;
@@ -70,6 +73,7 @@ pub fn analyze_file(path: &Path) -> Result<ir::Model> {
         interface_only: false,
         data_only: false,
         skip_runtime: false,
+        bundle: false,
         quiet: true,
     };
     analyze::analyze(&data, &opts)

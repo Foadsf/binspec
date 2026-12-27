@@ -24,6 +24,8 @@ pub struct Options {
     pub data_only: bool,
     /// Omit standard C/C++/OS runtime boilerplate functions from the output.
     pub skip_runtime: bool,
+    /// Inspect sibling files beside the binary (AppxManifest, Electron ASAR, toolkit DLLs, `.ui`/`.qml`, `.desktop`).
+    pub bundle: bool,
     pub quiet: bool,
 }
 
@@ -56,6 +58,7 @@ pub fn empty_model() -> Model {
         vtables: Vec::new(),
         members: Vec::new(),
         ui: None,
+        surfaces: None,
         data: None,
     }
 }
@@ -64,11 +67,17 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
     let specs = Specs::open()?;
     let loaded = if o.data_only { Loaded::Data } else { image::load(data, &specs, &o.job.options())? };
     let mut m = Model { sha256: o.job.sha256.clone(), size: data.len() as u64, ..empty_model() };
+    let bundle = if o.bundle && !o.job.path.is_empty() {
+        Some(crate::ui::bundle::scan_bundle(std::path::Path::new(&o.job.path)))
+    } else {
+        None
+    };
     match loaded {
         Loaded::Data => {
             m.data = Some(blob::profile(data));
             if !o.data_only {
-                m.ui = crate::ui::extract(data, &m);
+                m.ui = crate::ui::extract_with_bundle(data, &m, bundle.as_ref());
+                m.surfaces = crate::surfaces::discover(data, &m, bundle.as_ref());
                 if let Some(fw) = crate::firmware::parse_container(data) {
                     m.diagnostics.push(format!(
                         "{} firmware image detected; pass --arch (for example --arch arm-cortex) to analyse",
@@ -85,7 +94,7 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
             m.members = members.into_iter().map(|(name, size)| Member { name, size: size as u64 }).collect();
             m.diagnostics.push("use --member NAME to analyse one member of this archive".into());
         }
-        Loaded::Program(p) => program(*p, data, o, &specs, &mut m)?,
+        Loaded::Program(p) => program(*p, data, o, &specs, &mut m, bundle.as_ref())?,
     }
     Ok(m)
 }
@@ -104,7 +113,14 @@ struct Discovery {
     known: BTreeSet<u64>,
 }
 
-fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Model) -> Result<()> {
+fn program(
+    mut p: Program,
+    data: &[u8],
+    o: &Options,
+    specs: &Specs,
+    m: &mut Model,
+    bundle: Option<&crate::ui::bundle::BundleScanResult>,
+) -> Result<()> {
     let mut info = debug::read(data, &mut p, &o.job.options(), o.job.pdb.as_deref(), o.job.dsym.as_deref(), Some(&o.job.path))?;
     if let Some(svd_path) = o.job.svd.as_deref() {
         let xml = std::fs::read_to_string(svd_path).map_err(|e| anyhow::anyhow!("cannot read SVD '{svd_path}': {e}"))?;
@@ -160,7 +176,8 @@ fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Mode
         if o.skip_runtime {
             filter_runtime_functions(m);
         }
-        m.ui = crate::ui::extract(data, m);
+        m.ui = crate::ui::extract_with_bundle(data, m, bundle);
+        m.surfaces = crate::surfaces::discover(data, m, bundle);
         return Ok(());
     }
     if let Some(l) = &p.language {
@@ -176,7 +193,8 @@ fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Mode
     if o.skip_runtime {
         filter_runtime_functions(m);
     }
-    m.ui = crate::ui::extract(data, m);
+    m.ui = crate::ui::extract_with_bundle(data, m, bundle);
+    m.surfaces = crate::surfaces::discover(data, m, bundle);
     Ok(())
 }
 

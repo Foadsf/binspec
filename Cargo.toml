@@ -1,6 +1,6 @@
 [package]
 name = "binspec"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -20,6 +20,7 @@ cpp_demangle = "0.6"
 ghidra-decompiler = { path = "crates/ghidra-decompiler" }
 gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
 lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 msvc-demangler = "0.11"
 object = { version = "0.41", default-features = false, features = ["read", "std", "wasm"] }
 pdb2 = "0.11"

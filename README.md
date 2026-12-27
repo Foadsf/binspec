@@ -94,7 +94,8 @@ The complete output also has:
 - **Behaviour**: each function is an `action def` with typed parameters. Code that only nests uses `if`, `while` and `loop`; code that jumps becomes a graph of `decide` and `merge` nodes. Pointer arithmetic is in bytes, memory accesses state their width, and unsigned wrap-around is written out.
 - **Data**: global variables with their initial values, read-only tables and text, structures and enumerations from DWARF or PDB.
 - **Call graph**, complexity per function, and a `recovery` mark: `complete`, `partial` or `failed`, always with the reason.
-- **UI / UX**: extracts GUI and TUI views, widget trees, bounds, menus, keyboard shortcuts, event handlers, styles, and navigation transitions across Win32 PE `.rsrc` (`RT_DIALOG`, `RT_MENU`, `RT_ACCELERATOR`, `RT_HTML`), embedded declarative UI payloads (GTK/Glade XML, Qt `.ui`, QML, WPF/Avalonia XAML, Interface Builder XIB, HTML5), imperative GUI frameworks (Win32, Dear ImGui, GTK, Qt, Nuklear, raygui, FLTK, wxWidgets, SDL/GLFW, egui/iced/Slint/Cocoa), and TUI frameworks (ncurses/PDCurses, ratatui, crossterm, Bubble Tea, ANSI/VT100 escapes, box-drawing panels, and keyboard switch dispatch). Emits canonical UI-XML (`-f ui-xml`), Slint (`-f slint`), Qt QML (`-f qml`), SysML v2 `UserInterface`/`UXFlow`, PlantUML, and an interactive HTML wireframe preview.
+- **UI / UX**: extracts GUI and TUI views, widget trees, bounds, menus, keyboard shortcuts, event handlers, styles, landmarks, and navigation transitions across Win32 PE `.rsrc` (`RT_DIALOG`, `RT_MENU`, `RT_ACCELERATOR`, `RT_HTML`), binary UI containers (Qt RCC `qres`/zlib, Apple `NIBArchive`, Android APK/binary AXML, WinUI XBF/.NET BAML), embedded declarative UI payloads (GTK/Glade XML, Qt `.ui`, QML, WPF/Avalonia XAML, Interface Builder XIB, HTML5), beside-the-binary bundles (`--bundle`: `AppxManifest.xml`, Electron `resources/app.asar`, `.desktop`, sibling `.ui`/`.qml`), imperative GUI frameworks (Win32, Dear ImGui, GTK, Qt, Nuklear, raygui, FLTK, wxWidgets, SDL/GLFW, egui/iced/Slint/Cocoa), and TUI frameworks (ncurses/PDCurses, ratatui, crossterm, Bubble Tea, ANSI/VT100 escapes, box-drawing panels/dropdowns, nano/pico caret/meta bars, word-key hint bars, SGR-4 menu bars, and keyboard dispatch). Emits canonical UI-XML (`-f ui-xml`), Slint (`-f slint`), Qt QML (`-f qml`), SysML v2 `UserInterface`/`UXFlow`, PlantUML, and an interactive HTML wireframe preview.
+- **Surfaces & Observability**: reports authoritative application fabric (`gui`/`tui`/`cli`/`library`/`firmware`), 3-valued UI observability (`observed`/`partial`/`opaque_runtime`/`none_confirmed` with explicit causes such as WebView2/Chromium hosts, compiled XBF/BAML, or high-entropy packing), CLI UX flags/aliases/siblings, embedded scripting engines (Python, Lua, Tcl, V8/QuickJS/Node, Ruby, Guile, JVM, .NET CLR), plugin loaders/paths, IPC/RPC protocols, and network endpoints (statically or fused from `--ui-capture` and `--har`). Supports `--redact-secrets` and `--diff --fail-on-breaking`.
 
 [docs/example](docs/example) has the complete output for [tests/programs/sample.c](tests/programs/sample.c).
 
@@ -117,9 +118,12 @@ The complete output also has:
 | `--svd FILE` | annotate memory-mapped peripheral registers from a CMSIS-SVD XML description |
 | `--link FILE` | link companion shared libraries/binaries to resolve cross-module imports and exports (repeatable) |
 | `--cache`, `--cache-dir DIR` | reuse cached analysis models on disk for fast repeat exports and diffs |
+| `--bundle` | inspect sibling files beside the binary (`AppxManifest.xml`, Electron `app.asar`, toolkit DLLs, `.ui`/`.qml`, `.desktop`, CLI siblings) |
+| `--ui-capture FILE`, `--har FILE` | fuse live UIA/AT-SPI/Win32/TUI snapshots or HAR 1.2 network captures into the model |
+| `--redact-secrets` | idempotently scrub JWTs, API keys, Bearer/Basic tokens, and credential URLs before emission |
 | `--mcp` | run as a stdio Model Context Protocol (MCP) JSON-RPC server for AI agents |
 | `--max-functions N`, `--timeout SECONDS`, `-j JOBS` | limits; default 120 seconds per function, one process per processor core, at most 16 |
-| `--diff OTHER` | semantic diff against a second binary (Markdown, `-f json`, `-f sarif`, or `-f html`) |
+| `--diff OTHER` | semantic diff against a second binary (Markdown, `-f json`, `-f sarif`, or `-f html`); add `--fail-on-breaking` for CI gating |
 
 `binspec --help` lists the rest. Exit code 0 means that a specification was written, 1 that it was not.
 

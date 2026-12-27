@@ -354,6 +354,27 @@ pub fn render(m: &Model) -> String {
             let _ = writeln!(o, "@enduml");
         }
     }
+    if let Some(s) = &m.surfaces {
+        if !s.scripting_engines.is_empty() || !s.ipc_protocols.is_empty() || !s.network_endpoints.is_empty() {
+            let _ = writeln!(o);
+            start(&mut o, "surfaces", &format!("Application Surfaces ({} / {})", s.fabric, s.ui_observability));
+            let _ = writeln!(o, "component \"Application\" as app");
+            for (i, eng) in s.scripting_engines.iter().enumerate() {
+                let _ = writeln!(o, "component \"Scripting: {}\" as scr{i}", text(&eng.language));
+                let _ = writeln!(o, "app --> scr{i} : embeds");
+            }
+            for (i, ipc) in s.ipc_protocols.iter().enumerate() {
+                let _ = writeln!(o, "interface \"{}\" as ipc{i}", text(&ipc.protocol));
+                let _ = writeln!(o, "app -- ipc{i}");
+            }
+            for (i, ep) in s.network_endpoints.iter().take(16).enumerate() {
+                let lbl = format!("{} {}{}", ep.method, ep.host.as_deref().unwrap_or(""), ep.path);
+                let _ = writeln!(o, "cloud \"{}\" as ep{i}", clip(&text(&lbl)));
+                let _ = writeln!(o, "app --> ep{i}");
+            }
+            let _ = writeln!(o, "@enduml");
+        }
+    }
     o
 }
 

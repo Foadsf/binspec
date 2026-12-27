@@ -14,7 +14,7 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub struct ServerState {
-    cache: HashMap<(String, Option<String>, Option<String>, Option<String>, bool), Model>,
+    cache: HashMap<(String, Option<String>, Option<String>, Option<String>, bool, bool, bool), Model>,
     disk_cache: Option<PathBuf>,
 }
 
@@ -23,8 +23,26 @@ impl ServerState {
         Self { cache: HashMap::new(), disk_cache: dir }
     }
 
-    fn load_model(&mut self, path: &str, pdb: Option<&str>, dsym: Option<&str>, svd: Option<&str>, skip_runtime: bool) -> Result<&Model> {
-        let key = (path.to_string(), pdb.map(String::from), dsym.map(String::from), svd.map(String::from), skip_runtime);
+    #[allow(clippy::too_many_arguments)]
+    fn load_model(
+        &mut self,
+        path: &str,
+        pdb: Option<&str>,
+        dsym: Option<&str>,
+        svd: Option<&str>,
+        skip_runtime: bool,
+        bundle: bool,
+        redact_secrets: bool,
+    ) -> Result<&Model> {
+        let key = (
+            path.to_string(),
+            pdb.map(String::from),
+            dsym.map(String::from),
+            svd.map(String::from),
+            skip_runtime,
+            bundle,
+            redact_secrets,
+        );
         if !self.cache.contains_key(&key) {
             let bin = Path::new(path);
             let data = std::fs::read(bin).with_context(|| format!("cannot read '{path}'"))?;
@@ -47,6 +65,10 @@ impl ServerState {
                     data_only: false,
                     skip_runtime,
                     scan_prologues: false,
+                    bundle,
+                    redact_secrets,
+                    ui_capture_sha256: None,
+                    har_sha256: None,
                 }
                 .digest()
             });
@@ -92,9 +114,13 @@ impl ServerState {
                 interface_only: false,
                 data_only: false,
                 skip_runtime,
+                bundle,
                 quiet: true,
             };
-            let m = analyze::analyze(&data, &opts)?;
+            let mut m = analyze::analyze(&data, &opts)?;
+            if redact_secrets {
+                let _ = crate::redact::redact_model(&mut m);
+            }
             if let (Some(dir), Some(dk)) = (&self.disk_cache, &disk_key) {
                 let _ = cache::put(dir, dk, &m);
             }
@@ -174,8 +200,23 @@ fn tool_list() -> Value {
                     "properties": {
                         "path": { "type": "string" },
                         "format": { "type": "string", "enum": ["json", "ui-xml", "slint", "qml"], "default": "json" },
+                        "bundle": { "type": "boolean", "description": "Inspect sibling bundle files (AppxManifest, Electron ASAR, .ui/.qml)" },
+                        "redact_secrets": { "type": "boolean" },
                         "pdb": { "type": "string" },
                         "dsym": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "inspect_surfaces",
+                "description": "Discover application fabric, 3-valued UI observability, CLI flags, embedded scripting engines, plugin loaders/paths, IPC protocols, and network endpoints.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "bundle": { "type": "boolean", "description": "Inspect sibling bundle files beside the binary" },
+                        "redact_secrets": { "type": "boolean" }
                     },
                     "required": ["path"]
                 }
@@ -205,7 +246,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
     match name {
         "analyze_binary" => {
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), bool_arg("skip_runtime"))?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), bool_arg("skip_runtime"), false, false)?;
             let complete = m.functions.iter().filter(|f| f.recovery == "complete").count();
             let partial = m.functions.iter().filter(|f| f.recovery == "partial").count();
             let failed = m.functions.iter().filter(|f| f.recovery == "failed").count();
@@ -232,7 +273,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
         }
         "list_functions" => {
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), bool_arg("skip_runtime"))?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), bool_arg("skip_runtime"), false, false)?;
             let filter = str_arg("filter").map(|s| s.to_ascii_lowercase());
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 500) as usize;
@@ -273,7 +314,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
             let query = str_arg("function").ok_or_else(|| anyhow!("missing 'function'"))?;
             let fmt = str_arg("format").unwrap_or("c");
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false)?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false, false, false)?;
             let addr_q = crate::parse_number(query.trim_start_matches("fn_")).ok();
             let func = m
                 .functions
@@ -310,7 +351,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
         }
         "inspect_types" => {
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false)?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false, false, false)?;
             Ok(serde_json::to_string_pretty(&json!({
                 "types": m.types,
                 "globals": m.globals,
@@ -320,7 +361,15 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
         "inspect_ui" => {
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
             let fmt = str_arg("format").unwrap_or("json");
-            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false)?;
+            let m = state.load_model(
+                path,
+                str_arg("pdb"),
+                str_arg("dsym"),
+                str_arg("svd"),
+                false,
+                bool_arg("bundle"),
+                bool_arg("redact_secrets"),
+            )?;
             match fmt {
                 "ui-xml" => Ok(emit::ui_xml::render(m)),
                 "slint" => Ok(emit::slint::render(m)),
@@ -329,12 +378,17 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
                 other => Err(anyhow!("unsupported UI format '{other}'")),
             }
         }
+        "inspect_surfaces" => {
+            let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
+            let m = state.load_model(path, None, None, None, false, bool_arg("bundle"), bool_arg("redact_secrets"))?;
+            Ok(serde_json::to_string_pretty(&m.surfaces)?)
+        }
         "diff_binaries" => {
             let before = str_arg("before").ok_or_else(|| anyhow!("missing 'before'"))?;
             let after = str_arg("after").ok_or_else(|| anyhow!("missing 'after'"))?;
             let fmt = str_arg("format").unwrap_or("markdown");
-            let a = state.load_model(before, str_arg("before_pdb"), None, None, false)?.clone();
-            let b = state.load_model(after, str_arg("after_pdb"), None, None, false)?;
+            let a = state.load_model(before, str_arg("before_pdb"), None, None, false, false, false)?.clone();
+            let b = state.load_model(after, str_arg("after_pdb"), None, None, false, false, false)?;
             let d = diff::compare(&a, b);
             match fmt {
                 "json" => Ok(serde_json::to_string_pretty(&d)?),
@@ -432,8 +486,9 @@ mod tests {
         let list = handle_message(&mut st, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let lv: Value = serde_json::from_str(&list).unwrap();
         let tools = lv["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         assert!(tools.iter().any(|t| t["name"] == "decompile_function"));
         assert!(tools.iter().any(|t| t["name"] == "inspect_ui"));
+        assert!(tools.iter().any(|t| t["name"] == "inspect_surfaces"));
     }
 }

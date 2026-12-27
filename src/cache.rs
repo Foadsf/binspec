@@ -38,6 +38,10 @@ pub struct CacheKey<'a> {
     pub data_only: bool,
     pub skip_runtime: bool,
     pub scan_prologues: bool,
+    pub bundle: bool,
+    pub redact_secrets: bool,
+    pub ui_capture_sha256: Option<String>,
+    pub har_sha256: Option<String>,
 }
 
 impl CacheKey<'_> {
@@ -83,6 +87,14 @@ impl CacheKey<'_> {
         feed(&mut h, "data_only", &self.data_only.to_string());
         feed(&mut h, "skip_runtime", &self.skip_runtime.to_string());
         feed(&mut h, "scan_prologues", &self.scan_prologues.to_string());
+        feed(&mut h, "bundle", &self.bundle.to_string());
+        feed(&mut h, "redact_secrets", &self.redact_secrets.to_string());
+        if let Some(u) = &self.ui_capture_sha256 {
+            feed(&mut h, "ui_capture", u);
+        }
+        if let Some(har) = &self.har_sha256 {
+            feed(&mut h, "har", har);
+        }
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 }
@@ -142,6 +154,10 @@ mod tests {
             data_only: false,
             skip_runtime: false,
             scan_prologues: false,
+            bundle: false,
+            redact_secrets: false,
+            ui_capture_sha256: None,
+            har_sha256: None,
         }
         .digest();
         let m = Model {
@@ -171,6 +187,7 @@ mod tests {
             vtables: Vec::new(),
             members: Vec::new(),
             ui: None,
+            surfaces: None,
             data: None,
         };
         put(&dir, &key, &m).unwrap();

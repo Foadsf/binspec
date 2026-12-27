@@ -1451,6 +1451,9 @@ pub fn render(m: &Model) -> String {
     if let Some(ui) = &m.ui {
         emit_sysml_ui(ui, &mut o);
     }
+    if let Some(surf) = &m.surfaces {
+        emit_sysml_surfaces(surf, &mut o);
+    }
     o + "}\n"
 }
 
@@ -1503,12 +1506,15 @@ fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
         )],
     );
     let _ = writeln!(o, "        attribute uiKind : String = {};", string(&ui.kind));
+    if !ui.observability.is_empty() {
+        let _ = writeln!(o, "        attribute observability : String = {};", string(&ui.observability));
+    }
     if !ui.frameworks.is_empty() {
         let _ = writeln!(o, "        attribute frameworks : String = {};", string(&ui.frameworks.join(", ")));
     }
     let mut top_names = Names::default();
     top_names.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
-    top_names.used.extend(["uiKind", "frameworks"].map(String::from));
+    top_names.used.extend(["uiKind", "observability", "frameworks"].map(String::from));
     for v in &ui.views {
         let vname = top_names.add(&format!("view_{}", v.id));
         let _ = writeln!(o, "        part {vname} {{");
@@ -1573,6 +1579,82 @@ fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
         }
         let _ = writeln!(o, "    }}");
     }
+}
+
+fn emit_sysml_surfaces(s: &AppSurfaces, o: &mut String) {
+    let _ = writeln!(o, "\n    part def ApplicationSurfaces {{");
+    let mut sdoc = vec![format!("Fabric: {}, UI observability: {}.", s.fabric, s.ui_observability)];
+    for r in &s.ui_observability_reasons {
+        sdoc.push(r.clone());
+    }
+    doc(o, "        ", &sdoc);
+    let _ = writeln!(o, "        attribute fabric : String = {};", string(&s.fabric));
+    let _ = writeln!(o, "        attribute uiObservability : String = {};", string(&s.ui_observability));
+    if let Some(sub) = &s.pe_subsystem {
+        let _ = writeln!(o, "        attribute peSubsystem : String = {};", string(sub));
+    }
+    if let Some(am) = &s.app_model {
+        let _ = writeln!(o, "        attribute appModel : String = {};", string(am));
+    }
+    let mut names = Names::default();
+    names.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+    names.used.extend(["fabric", "uiObservability", "peSubsystem", "appModel"].map(String::from));
+
+    if let Some(cli) = &s.cli {
+        let cname = names.add("cliSurface");
+        let _ = writeln!(o, "        part {cname} {{");
+        if !cli.notable_flags.is_empty() {
+            let _ = writeln!(o, "            attribute notableFlags : String = {};", string(&cli.notable_flags.join(", ")));
+        }
+        if !cli.flags.is_empty() {
+            let _ = writeln!(
+                o,
+                "            attribute flags : String = {};",
+                string(&cli.flags.iter().take(48).cloned().collect::<Vec<_>>().join(", "))
+            );
+        }
+        if !cli.execution_aliases.is_empty() {
+            let _ = writeln!(o, "            attribute executionAliases : String = {};", string(&cli.execution_aliases.join(", ")));
+        }
+        let _ = writeln!(o, "        }}");
+    }
+    for eng in &s.scripting_engines {
+        let ename = names.add(&format!("scripting_{}", eng.language));
+        let _ = writeln!(o, "        part {ename} {{");
+        let _ = writeln!(o, "            attribute language : String = {};", string(&eng.language));
+        if !eng.evidence.is_empty() {
+            let _ = writeln!(o, "            attribute evidence : String = {};", string(&eng.evidence.join(", ")));
+        }
+        let _ = writeln!(o, "        }}");
+    }
+    if !s.plugin_loaders.is_empty() {
+        let pname = names.add("pluginSystem");
+        let _ = writeln!(o, "        part {pname} {{");
+        let _ = writeln!(o, "            attribute loaders : String = {};", string(&s.plugin_loaders.join(", ")));
+        if !s.plugin_paths.is_empty() {
+            let _ = writeln!(o, "            attribute paths : String = {};", string(&s.plugin_paths.join(", ")));
+        }
+        let _ = writeln!(o, "        }}");
+    }
+    for (i, ipc) in s.ipc_protocols.iter().enumerate() {
+        let iname = names.add(&format!("ipc_{}_{}", ipc.protocol, i + 1));
+        let _ = writeln!(o, "        part {iname} {{");
+        let _ = writeln!(o, "            attribute protocol : String = {};", string(&ipc.protocol));
+        let _ = writeln!(o, "            attribute evidence : String = {};", string(&ipc.evidence));
+        let _ = writeln!(o, "        }}");
+    }
+    for (i, ep) in s.network_endpoints.iter().take(32).enumerate() {
+        let nname = names.add(&format!("endpoint_{}", i + 1));
+        let _ = writeln!(o, "        part {nname} {{");
+        let _ = writeln!(o, "            attribute method : String = {};", string(&ep.method));
+        if let Some(h) = &ep.host {
+            let _ = writeln!(o, "            attribute host : String = {};", string(h));
+        }
+        let _ = writeln!(o, "            attribute endpointPath : String = {};", string(&ep.path));
+        let _ = writeln!(o, "            attribute source : String = {};", string(&ep.source));
+        let _ = writeln!(o, "        }}");
+    }
+    let _ = writeln!(o, "    }}");
 }
 
 /// The number a variable starts with, from its bytes in the file.

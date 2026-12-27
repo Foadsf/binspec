@@ -357,7 +357,7 @@ fn cache_skip_runtime_formats_and_library_api() {
     let lines: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "binspec");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
     assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("x86_64"));
 }
 
@@ -461,4 +461,82 @@ fn ui_ux_extraction_and_markup_dsl_emitters() {
     let diff = json(&ui_file, &["--diff", ui_file_v2.to_str().unwrap()]);
     assert_eq!(diff["identical"], false);
     assert!(diff["ui"]["views_added"].as_array().unwrap().iter().any(|v| v == "Control Studio Pro"));
+    assert_eq!(diff["breaking"], true);
+}
+
+#[test]
+fn surfaces_bundle_redact_fusion_and_breaking_drift() {
+    // 1. --bundle discovers AppxManifest.xml, CLI sibling, and sibling QML beside the target file.
+    let bdir = std::env::temp_dir().join(format!("binspec_bundle_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bdir);
+    std::fs::create_dir_all(&bdir).unwrap();
+    let app_bin = bdir.join("studio.bin");
+    std::fs::write(&app_bin, b"Usage: studio --headless --json token=ghp_1234567890abcdefghij123456").unwrap();
+    std::fs::write(bdir.join("studio-cli.bin"), b"cli sibling").unwrap();
+    std::fs::write(
+        bdir.join("AppxManifest.xml"),
+        r#"<Package><Dependencies><PackageDependency Name="Microsoft.WindowsAppRuntime.1.5"/></Dependencies><Applications><Application EntryPoint="Windows.FullTrustApplication"><Extensions><uap5:AppExecutionAlias><desktop:ExecutionAlias Alias="studio.exe"/></uap5:AppExecutionAlias></Extensions></Application></Applications></Package>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bdir.join("main.qml"),
+        "import QtQuick 2.15\nApplicationWindow { title: \"Bundled QML\"; Button { text: \"Start\" } }",
+    )
+    .unwrap();
+
+    // 2. --ui-capture + --har + --redact-secrets fused cleanly into JSON, SysML, and HTML.
+    let cap_file = bdir.join("capture.json");
+    std::fs::write(
+        &cap_file,
+        r#"{"fabric":"gui","framework":"WinUI3","windows":[{"title":"Live Win","controls":[{"control_type":"Button","name":"Run"}]}],"hints":{"Quit":"ctrl+q"}}"#,
+    )
+    .unwrap();
+    let har_file = bdir.join("trace.har");
+    std::fs::write(
+        &har_file,
+        r#"{"log":{"entries":[{"request":{"method":"GET","url":"https://api.studio.local/v1/jobs/99","headers":[{"name":"Authorization","value":"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789"}]},"response":{"content":{"mimeType":"application/json","text":"{\"ok\":true,\"count\":5}"}}}]}}"#,
+    )
+    .unwrap();
+
+    let args = [
+        "--bundle",
+        "--redact-secrets",
+        "--ui-capture",
+        cap_file.to_str().unwrap(),
+        "--har",
+        har_file.to_str().unwrap(),
+    ];
+    let m = json(&app_bin, &args);
+    let m_str = m.to_string();
+    assert!(!m_str.contains("ghp_1234567890"), "secret leaked into JSON: {m_str}");
+    assert!(!m_str.contains("eyJhbGci"), "JWT leaked into JSON: {m_str}");
+    assert_eq!(m["surfaces"]["app_model"], "winui3");
+    assert_eq!(m["surfaces"]["ui_observability"], "observed");
+    assert!(m["surfaces"]["cli"]["execution_aliases"].as_array().unwrap().iter().any(|v| v == "studio.exe"));
+    assert!(m["surfaces"]["cli"]["cli_siblings"].as_array().unwrap().iter().any(|v| v == "studio-cli.bin"));
+    assert!(m["surfaces"]["cli"]["notable_flags"].as_array().unwrap().iter().any(|v| v == "--headless"));
+    assert!(m["surfaces"]["network_endpoints"].as_array().unwrap().iter().any(|e| e["path"] == "/v1/jobs/{id}"));
+    assert!(m["ui"]["views"].as_array().unwrap().iter().any(|v| v["title"] == "Bundled QML"));
+    assert!(m["ui"]["views"].as_array().unwrap().iter().any(|v| v["title"] == "Live Win"));
+
+    let sysml = text(&app_bin, &["--bundle", "--redact-secrets", "--har", har_file.to_str().unwrap(), "-f", "sysml"]);
+    assert!(sysml.contains("part def ApplicationSurfaces") && sysml.contains("part def UserInterface"), "{sysml}");
+    let html = text(&app_bin, &["--bundle", "--redact-secrets", "--har", har_file.to_str().unwrap(), "-f", "html"]);
+    assert!(html.contains("tab-surfaces") && html.contains("Surfaces"), "{html}");
+
+    // 3. --diff --fail-on-breaking exits 1 on breaking removal and 0 on identical inputs.
+    let v1 = temporary("drift_v1.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">OldView</property></object></interface>"#);
+    let v2 = temporary("drift_v2.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">NewView</property></object></interface>"#);
+    let fail_out = Command::new(env!("CARGO_BIN_EXE_binspec"))
+        .args([v1.to_str().unwrap(), "--diff", v2.to_str().unwrap(), "--fail-on-breaking", "-q"])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success(), "expected exit 1 on breaking view removal");
+    let ok_out = Command::new(env!("CARGO_BIN_EXE_binspec"))
+        .args([v1.to_str().unwrap(), "--diff", v1.to_str().unwrap(), "--fail-on-breaking", "-q"])
+        .output()
+        .unwrap();
+    assert!(ok_out.status.success(), "expected exit 0 on identical diff");
+
+    let _ = std::fs::remove_dir_all(&bdir);
 }
