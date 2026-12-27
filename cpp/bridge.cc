@@ -346,6 +346,8 @@ class TableReader : public PcodeEmit {
     uintb base = 0, add = 0;
     int4 size = 0, shift = 0;
     bool extended = false, negative = false; // negative: entries are signed
+    bool byte = false;    // came from an unknown value of one byte
+    bool limited = false; // came from a value that was limited by calculation
   };
   typedef std::pair<AddrSpace *, uintb> Place;
   std::map<Place, std::pair<int4, Value>> state;
@@ -383,8 +385,6 @@ class TableReader : public PcodeEmit {
 public:
   std::map<Place, std::set<uintb>> constants; ///< addresses that single instructions put into registers
   bool found = false;
-  bool byteIndex = false; ///< some unknown value of one byte was extended
-  bool masked = false;    ///< some value was limited by calculation
   Value target;
 
   void begin(const std::map<Place, std::set<uintb>> *all)
@@ -410,15 +410,16 @@ public:
       r = a;
       break;
     case CPUI_INT_AND:
-      if (cb && b.base != 0xff) masked = true;
+      r.byte = cb && b.base == 0xff;
+      r.limited = cb && !r.byte;
       break;
     case CPUI_INT_REM:
-      masked = true;
+      r.limited = true;
       break;
     case CPUI_INT_ZEXT:
     case CPUI_INT_SEXT:
-      if (a.kind == Value::unknown && in[0].size == 1) byteIndex = true;
       r = a;
+      if (a.kind == Value::unknown && in[0].size == 1) r.byte = true;
       if (r.kind == Value::entry && !r.extended) {
         r.extended = true;
         r.negative = opc == CPUI_INT_SEXT;
@@ -460,6 +461,10 @@ public:
       break;
     default:
       break;
+    }
+    if (opc == CPUI_LOAD || opc == CPUI_INT_ADD || opc == CPUI_INT_LEFT || opc == CPUI_INT_MULT) {
+      r.byte = a.byte || b.byte;
+      r.limited = a.limited || b.limited;
     }
     write(*out, r);
     if (r.kind == Value::constant && out->space->getType() == IPTR_PROCESSOR && r.base >= 0x1000) constants[Place(out->space, out->offset)].insert(r.base);
@@ -1253,8 +1258,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           continue;
         }
         if (!reader.found) continue;
-        bool checked = reader.masked || std::any_of(path.begin(), path.end(), [&](uintb p) { return checks.count(p) != 0; });
-        if (!retry && (checked || !reader.byteIndex)) continue;
+        bool checked = reader.target.limited || std::any_of(path.begin(), path.end(), [&](uintb p) { return checks.count(p) != 0; });
+        if (!retry && (checked || !reader.target.byte)) continue;
         const auto &t = reader.target;
         std::set<uintb> starts; // other tables and texts end this one
         for (const auto &c : all.constants) starts.insert(c.second.begin(), c.second.end());
@@ -1314,6 +1319,28 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     Action *act = arch->allacts.getCurrent();
     act->reset(*fd);
     act->perform(*fd);
+
+    // The code behind the jump tables that the decompiler found belongs to the function as well.
+    std::set<uintb> tabled;
+    for (const auto &r : read) tabled.insert(r.first);
+    size_t direct_tails = tails.size();
+    for (int4 i = 0; i < fd->numJumpTables(); ++i) {
+      const JumpTable *jt = fd->getJumpTable(i);
+      std::set<uintb> targets;
+      for (int4 k = 0; k < jt->numEntries(); ++k) targets.insert(jt->getAddressByIndex(k).getOffset());
+      if (targets.empty() || !tabled.insert(jt->getOpAddress().getOffset()).second) continue;
+      work.insert(work.end(), targets.begin(), targets.end());
+      decisions += targets.size() - 1;
+      anyBranch = true;
+    }
+    follow();
+    if (tails.size() > direct_tails) {
+      // Cases that end in a jump to another function: that is a call, not more of this function.
+      for (size_t i = direct_tails; i < tails.size(); ++i) fd->getOverride().insertFlowOverride(Address(spc, tails[i]), "callreturn");
+      arch->clearAnalysis(fd);
+      act->reset(*fd);
+      act->perform(*fd);
+    }
 
     // Refine call-site prototypes for printf/scanf-family calls with constant format strings.
     // This recovers floating-point variadic arguments on all targets and stack-passed variadic
@@ -1426,6 +1453,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       if (t < entry.getOffset() || t >= end) emit(ctx, K_JUMP, s->bytes(Address(spc, t)), "", 0);
     // Where every way out is a jump to another function, the result is that function's result.
     std::set<uintb> computed(indirects.begin(), indirects.end());
+    for (uintb t : tabled) computed.erase(t);
     for (int4 i = 0; i < fd->numCalls(); ++i) {
       const FuncCallSpecs *c = fd->getCallSpecs(i);
       if (!c->getEntryAddress().isInvalid() && computed.erase(c->getOp()->getAddr().getOffset()) != 0) forwards.insert(c->getEntryAddress().getOffset());
