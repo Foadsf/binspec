@@ -1448,7 +1448,131 @@ pub fn render(m: &Model) -> String {
         }
         let _ = writeln!(o, "    }}");
     }
+    if let Some(ui) = &m.ui {
+        emit_sysml_ui(ui, &mut o);
+    }
     o + "}\n"
+}
+
+fn emit_sysml_widget(w: &UiWidget, names: &mut Names, pad: &str, o: &mut String, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let wname = names.add(&format!("w_{}", w.id));
+    let _ = writeln!(o, "{pad}part {wname} {{");
+    let inner = format!("{pad}    ");
+    if let Some(b) = &w.bounds {
+        doc(o, &inner, &[format!("Bounds: ({}, {}) {}x{} {}.", b.x, b.y, b.width, b.height, b.units)]);
+    }
+    let _ = writeln!(o, "{inner}attribute role : String = {};", string(&w.role));
+    if let Some(lbl) = &w.label {
+        let _ = writeln!(o, "{inner}attribute label : String = {};", string(lbl));
+    }
+    if let Some(rid) = &w.resource_id {
+        let _ = writeln!(o, "{inner}attribute resourceId : String = {};", string(rid));
+    }
+    for ev in &w.events {
+        if let Some(h) = &ev.handler {
+            doc(o, &inner, &[format!("Event {} -> {}.", ev.trigger, h)]);
+        }
+    }
+    if !w.children.is_empty() {
+        let mut child_names = Names::default();
+        child_names.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        child_names.used.extend(["role", "label", "resourceId"].map(String::from));
+        for ch in &w.children {
+            emit_sysml_widget(ch, &mut child_names, &inner, o, depth + 1);
+        }
+    }
+    let _ = writeln!(o, "{pad}}}");
+}
+
+fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
+    let _ = writeln!(o, "\n    part def UserInterface {{");
+    doc(
+        o,
+        "        ",
+        &[format!(
+            "Extracted {} UI/UX model ({}). Views: {}, menus: {}, shortcuts: {}, events: {}.",
+            ui.kind,
+            ui.frameworks.join(", "),
+            ui.views.len(),
+            ui.menus.len(),
+            ui.shortcuts.len(),
+            ui.events.len()
+        )],
+    );
+    let _ = writeln!(o, "        attribute uiKind : String = {};", string(&ui.kind));
+    if !ui.frameworks.is_empty() {
+        let _ = writeln!(o, "        attribute frameworks : String = {};", string(&ui.frameworks.join(", ")));
+    }
+    let mut top_names = Names::default();
+    top_names.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+    top_names.used.extend(["uiKind", "frameworks"].map(String::from));
+    for v in &ui.views {
+        let vname = top_names.add(&format!("view_{}", v.id));
+        let _ = writeln!(o, "        part {vname} {{");
+        let mut vdoc = vec![format!("{} '{}' (source: {}).", v.kind, v.name, v.source)];
+        if let Some(bf) = &v.builder_function {
+            vdoc.push(format!("Builder function: {bf}."));
+        }
+        doc(o, "            ", &vdoc);
+        let _ = writeln!(o, "            attribute viewKind : String = {};", string(&v.kind));
+        if let Some(t) = &v.title {
+            let _ = writeln!(o, "            attribute title : String = {};", string(t));
+        }
+        let mut wnames = Names::default();
+        wnames.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        wnames.used.extend(["viewKind", "title"].map(String::from));
+        for w in &v.widgets {
+            emit_sysml_widget(w, &mut wnames, "            ", o, 0);
+        }
+        let _ = writeln!(o, "        }}");
+    }
+    for menu in &ui.menus {
+        let mname = top_names.add(&format!("menu_{}", menu.id));
+        let labels: Vec<String> = menu.items.iter().filter(|i| !i.separator).map(|i| i.label.clone()).collect();
+        let _ = writeln!(o, "        part {mname} {{");
+        doc(o, "            ", &[format!("Menu '{}' ({}): {}.", menu.name, menu.source, labels.join(", "))]);
+        let _ = writeln!(o, "        }}");
+    }
+    if !ui.shortcuts.is_empty() {
+        let sc_part = top_names.add("shortcuts");
+        let lines: Vec<String> = ui
+            .shortcuts
+            .iter()
+            .take(32)
+            .map(|s| format!("{} -> {}", s.keys, s.handler.as_deref().or(s.action.as_deref()).unwrap_or("command")))
+            .collect();
+        let _ = writeln!(o, "        part {sc_part} {{");
+        doc(o, "            ", &[format!("Keyboard shortcuts: {}.", lines.join("; "))]);
+        let _ = writeln!(o, "        }}");
+    }
+    let _ = writeln!(o, "    }}");
+
+    if !ui.transitions.is_empty() {
+        let mut snames = Names::default();
+        snames.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        let mut state_ids: BTreeMap<String, String> = BTreeMap::new();
+        for tr in &ui.transitions {
+            for end in [&tr.from_view, &tr.to_view] {
+                if !state_ids.contains_key(end) {
+                    state_ids.insert(end.clone(), snames.add(&format!("s_{end}")));
+                }
+            }
+        }
+        let _ = writeln!(o, "\n    state def UXFlow {{");
+        for sid in state_ids.values() {
+            let _ = writeln!(o, "        state {sid};");
+        }
+        for (i, tr) in ui.transitions.iter().enumerate() {
+            let from = &state_ids[&tr.from_view];
+            let to = &state_ids[&tr.to_view];
+            let tname = snames.add(&format!("t_{}", i + 1));
+            let _ = writeln!(o, "        transition {tname} first {from} then {to};");
+        }
+        let _ = writeln!(o, "    }}");
+    }
 }
 
 /// The number a variable starts with, from its bytes in the file.

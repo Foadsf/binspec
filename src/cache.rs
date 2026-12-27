@@ -170,6 +170,7 @@ mod tests {
             functions: Vec::new(),
             vtables: Vec::new(),
             members: Vec::new(),
+            ui: None,
             data: None,
         };
         put(&dir, &key, &m).unwrap();

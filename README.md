@@ -1,6 +1,6 @@
 # binspec
 
-Point it at any binary and get a specification of what is inside: its architecture, its interfaces and the algorithm of every function, in SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, interactive HTML, SysML v2 JSON-API, JSON or C-like pseudocode.
+Point it at any binary and get a specification of what is inside: its architecture, its interfaces, its TUI/GUI user interface and UX flows, and the algorithm of every function, in SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, interactive HTML, SysML v2 JSON-API, UI-XML, Slint, QML, JSON or C-like pseudocode.
 
 ```console
 $ binspec firmware.elf -o firmware.sysml
@@ -94,6 +94,7 @@ The complete output also has:
 - **Behaviour**: each function is an `action def` with typed parameters. Code that only nests uses `if`, `while` and `loop`; code that jumps becomes a graph of `decide` and `merge` nodes. Pointer arithmetic is in bytes, memory accesses state their width, and unsigned wrap-around is written out.
 - **Data**: global variables with their initial values, read-only tables and text, structures and enumerations from DWARF or PDB.
 - **Call graph**, complexity per function, and a `recovery` mark: `complete`, `partial` or `failed`, always with the reason.
+- **UI / UX**: extracts GUI and TUI views, widget trees, bounds, menus, keyboard shortcuts, event handlers, styles, and navigation transitions across Win32 PE `.rsrc` (`RT_DIALOG`, `RT_MENU`, `RT_ACCELERATOR`, `RT_HTML`), embedded declarative UI payloads (GTK/Glade XML, Qt `.ui`, QML, WPF/Avalonia XAML, Interface Builder XIB, HTML5), imperative GUI frameworks (Win32, Dear ImGui, GTK, Qt, Nuklear, raygui, FLTK, wxWidgets, SDL/GLFW, egui/iced/Slint/Cocoa), and TUI frameworks (ncurses/PDCurses, ratatui, crossterm, Bubble Tea, ANSI/VT100 escapes, box-drawing panels, and keyboard switch dispatch). Emits canonical UI-XML (`-f ui-xml`), Slint (`-f slint`), Qt QML (`-f qml`), SysML v2 `UserInterface`/`UXFlow`, PlantUML, and an interactive HTML wireframe preview.
 
 [docs/example](docs/example) has the complete output for [tests/programs/sample.c](tests/programs/sample.c).
 
@@ -107,7 +108,7 @@ The complete output also has:
 
 | Option | Meaning |
 |---|---|
-| `-f sysml\|plantuml\|mermaid\|dot\|sarif\|html\|sysml-json\|json\|c` | output format; default `sysml` |
+| `-f sysml\|plantuml\|mermaid\|dot\|sarif\|html\|sysml-json\|ui-xml\|slint\|qml\|json\|c` | output format; default `sysml` |
 | `-o FILE`, `--output-dir DIR` | write one format to a file, or all formats to a directory |
 | `--detail interface` | leave out the function bodies |
 | `--function NAME` | only this function, by name or address; Mermaid then shows its control flow |

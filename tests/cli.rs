@@ -357,7 +357,7 @@ fn cache_skip_runtime_formats_and_library_api() {
     let lines: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "binspec");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
     assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("x86_64"));
 }
 
@@ -422,4 +422,43 @@ fn firmware_ihex_svd_dwarf_source_and_system_linking() {
     assert!(sys_dot.contains("digraph binspec_system"), "{sys_dot}");
     let sys_html = text(&sample, &["--link", unopt.to_str().unwrap(), "-f", "html"]);
     assert!(sys_html.contains("binspec multi-binary system"), "{sys_html}");
+}
+
+#[test]
+fn ui_ux_extraction_and_markup_dsl_emitters() {
+    // 1. Plain CLI binary must NOT trigger false-positive UI extraction.
+    let sample = fixture("sample.x86_64-linux-gnu");
+    let sm = json(&sample, &[]);
+    assert!(sm.get("ui").is_none(), "CLI sample should not have ui field");
+
+    // 2. Embedded declarative UI payload (GTK Builder + HTML) extracted into JSON, UI-XML, Slint, QML, SysML, HTML, PlantUML.
+    let gtk_xml = br#"<interface><object class="GtkWindow" id="main_win"><property name="title">Control Studio</property><child><object class="GtkButton" id="btn_apply"><property name="label">Apply</property><signal name="clicked" handler="on_apply"/></object></child></object></interface>"#;
+    let ui_file = temporary("embedded_gtk.ui", gtk_xml);
+    let um = json(&ui_file, &[]);
+    assert_eq!(um["ui"]["kind"], "gui");
+    assert_eq!(um["ui"]["views"][0]["title"], "Control Studio");
+    assert_eq!(um["ui"]["views"][0]["widgets"][0]["role"], "button");
+    assert_eq!(um["ui"]["views"][0]["widgets"][0]["events"][0]["handler"], "on_apply");
+
+    let ui_xml = text(&ui_file, &["-f", "ui-xml"]);
+    assert!(ui_xml.starts_with("<?xml version=\"1.0\"") && ui_xml.contains("<ui-spec") && ui_xml.contains("handler=\"on_apply\""), "{ui_xml}");
+
+    let slint = text(&ui_file, &["-f", "slint"]);
+    assert!(slint.contains("export component ControlStudio inherits Window") && slint.contains("callback on-apply();") && slint.contains("root.on-apply()"), "{slint}");
+
+    let qml = text(&ui_file, &["-f", "qml"]);
+    assert!(qml.contains("import QtQuick 2.15") && qml.contains("ApplicationWindow") && qml.contains("signal on_apply()") && qml.contains("onClicked: root.on_apply()"), "{qml}");
+
+    let sysml = text(&ui_file, &["-f", "sysml"]);
+    assert!(sysml.contains("part def UserInterface") && sysml.contains("attribute uiKind : String = \"gui\";"), "{sysml}");
+
+    let html = text(&ui_file, &["-f", "html"]);
+    assert!(html.contains("UI / UX (1 views)") && html.contains("Control Studio"), "{html}");
+
+    // 3. Semantic diff detects UI view changes.
+    let gtk_xml_v2 = br#"<interface><object class="GtkWindow" id="main_win"><property name="title">Control Studio Pro</property><child><object class="GtkButton" id="btn_apply"><property name="label">Apply</property><signal name="clicked" handler="on_apply"/></object></child></object></interface>"#;
+    let ui_file_v2 = temporary("embedded_gtk_v2.ui", gtk_xml_v2);
+    let diff = json(&ui_file, &["--diff", ui_file_v2.to_str().unwrap()]);
+    assert_eq!(diff["identical"], false);
+    assert!(diff["ui"]["views_added"].as_array().unwrap().iter().any(|v| v == "Control Studio Pro"));
 }

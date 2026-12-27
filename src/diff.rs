@@ -26,6 +26,28 @@ pub struct Diff {
     pub types: ChangeSet<String, TypeChange>,
     pub globals: ChangeSet<String, GlobalChange>,
     pub functions: FunctionDiff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<UiDiff>,
+}
+
+#[derive(Serialize, Default)]
+pub struct UiDiff {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind_after: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub views_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub views_removed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shortcuts_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shortcuts_removed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub menus_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub menus_removed: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -628,6 +650,43 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
     functions.added.sort_by(|x, y| (&x.name, &x.address).cmp(&(&y.name, &y.address)));
     functions.removed.sort_by(|x, y| (&x.name, &x.address).cmp(&(&y.name, &y.address)));
 
+    let ui_diff = if a.ui.is_some() || b.ui.is_some() {
+        let va: BTreeSet<String> = a.ui.iter().flat_map(|u| u.views.iter().map(|v| v.name.clone())).collect();
+        let vb: BTreeSet<String> = b.ui.iter().flat_map(|u| u.views.iter().map(|v| v.name.clone())).collect();
+        let (views_added, views_removed) = diff_sets(&va, &vb);
+        let sa: BTreeSet<String> = a.ui.iter().flat_map(|u| u.shortcuts.iter().map(|s| s.keys.clone())).collect();
+        let sb: BTreeSet<String> = b.ui.iter().flat_map(|u| u.shortcuts.iter().map(|s| s.keys.clone())).collect();
+        let (shortcuts_added, shortcuts_removed) = diff_sets(&sa, &sb);
+        let ma: BTreeSet<String> = a.ui.iter().flat_map(|u| u.menus.iter().map(|m| m.name.clone())).collect();
+        let mb: BTreeSet<String> = b.ui.iter().flat_map(|u| u.menus.iter().map(|m| m.name.clone())).collect();
+        let (menus_added, menus_removed) = diff_sets(&ma, &mb);
+        let kb = a.ui.as_ref().map(|u| u.kind.clone());
+        let ka = b.ui.as_ref().map(|u| u.kind.clone());
+        if kb != ka
+            || !views_added.is_empty()
+            || !views_removed.is_empty()
+            || !shortcuts_added.is_empty()
+            || !shortcuts_removed.is_empty()
+            || !menus_added.is_empty()
+            || !menus_removed.is_empty()
+        {
+            Some(UiDiff {
+                kind_before: kb,
+                kind_after: ka,
+                views_added,
+                views_removed,
+                shortcuts_added,
+                shortcuts_removed,
+                menus_added,
+                menus_removed,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let identical = libraries.added.is_empty()
         && libraries.removed.is_empty()
         && sections.added.is_empty()
@@ -647,7 +706,8 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         && globals.changed.is_empty()
         && functions.added.is_empty()
         && functions.removed.is_empty()
-        && functions.changed.is_empty();
+        && functions.changed.is_empty()
+        && ui_diff.is_none();
 
     Diff {
         schema: DIFF_SCHEMA,
@@ -662,6 +722,7 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         types,
         globals,
         functions,
+        ui: ui_diff,
     }
 }
 
@@ -842,6 +903,30 @@ pub fn render_markdown(d: &Diff) -> String {
         }
         for c in &d.globals.changed {
             let _ = writeln!(o, "- ~ `{}`: `{}` -> `{}`", c.name, c.type_before, c.type_after);
+        }
+        let _ = writeln!(o);
+    }
+    if let Some(ui) = &d.ui {
+        let _ = writeln!(o, "## UI / UX");
+        if ui.kind_before != ui.kind_after {
+            let _ = writeln!(
+                o,
+                "- ~ Kind: `{}` -> `{}`",
+                ui.kind_before.as_deref().unwrap_or("none"),
+                ui.kind_after.as_deref().unwrap_or("none")
+            );
+        }
+        for v in &ui.views_added {
+            let _ = writeln!(o, "- + View `{v}`");
+        }
+        for v in &ui.views_removed {
+            let _ = writeln!(o, "- - View `{v}`");
+        }
+        for s in &ui.shortcuts_added {
+            let _ = writeln!(o, "- + Shortcut `{s}`");
+        }
+        for s in &ui.shortcuts_removed {
+            let _ = writeln!(o, "- - Shortcut `{s}`");
         }
         let _ = writeln!(o);
     }

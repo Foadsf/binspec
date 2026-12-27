@@ -167,6 +167,20 @@ fn tool_list() -> Value {
                 }
             },
             {
+                "name": "inspect_ui",
+                "description": "Extract TUI/GUI views, widgets, menus, keyboard shortcuts, events, and UX transitions from a binary in JSON, UI-XML, Slint, or QML.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "format": { "type": "string", "enum": ["json", "ui-xml", "slint", "qml"], "default": "json" },
+                        "pdb": { "type": "string" },
+                        "dsym": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
                 "name": "diff_binaries",
                 "description": "Compare two binaries semantically and return Markdown, JSON, or SARIF v2.1.0 diff.",
                 "inputSchema": {
@@ -303,6 +317,18 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
                 "vtables": m.vtables,
             }))?)
         }
+        "inspect_ui" => {
+            let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
+            let fmt = str_arg("format").unwrap_or("json");
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false)?;
+            match fmt {
+                "ui-xml" => Ok(emit::ui_xml::render(m)),
+                "slint" => Ok(emit::slint::render(m)),
+                "qml" => Ok(emit::qml::render(m)),
+                "json" => Ok(serde_json::to_string_pretty(&m.ui)?),
+                other => Err(anyhow!("unsupported UI format '{other}'")),
+            }
+        }
         "diff_binaries" => {
             let before = str_arg("before").ok_or_else(|| anyhow!("missing 'before'"))?;
             let after = str_arg("after").ok_or_else(|| anyhow!("missing 'after'"))?;
@@ -406,7 +432,8 @@ mod tests {
         let list = handle_message(&mut st, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let lv: Value = serde_json::from_str(&list).unwrap();
         let tools = lv["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
         assert!(tools.iter().any(|t| t["name"] == "decompile_function"));
+        assert!(tools.iter().any(|t| t["name"] == "inspect_ui"));
     }
 }

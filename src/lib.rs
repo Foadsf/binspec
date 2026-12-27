@@ -20,6 +20,7 @@ pub mod lower;
 pub mod mcp;
 pub mod specs;
 pub mod system;
+pub mod ui;
 pub mod wasm;
 
 use anyhow::{Context, Result};

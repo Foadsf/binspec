@@ -55,6 +55,7 @@ pub fn empty_model() -> Model {
         functions: Vec::new(),
         vtables: Vec::new(),
         members: Vec::new(),
+        ui: None,
         data: None,
     }
 }
@@ -67,12 +68,13 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
         Loaded::Data => {
             m.data = Some(blob::profile(data));
             if !o.data_only {
+                m.ui = crate::ui::extract(data, &m);
                 if let Some(fw) = crate::firmware::parse_container(data) {
                     m.diagnostics.push(format!(
                         "{} firmware image detected; pass --arch (for example --arch arm-cortex) to analyse",
                         fw.format
                     ));
-                } else {
+                } else if m.ui.is_none() {
                     m.diagnostics.push("not a recognised program; use --arch (and --base) if this is raw machine code".into());
                 }
             }
@@ -158,6 +160,7 @@ fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Mode
         if o.skip_runtime {
             filter_runtime_functions(m);
         }
+        m.ui = crate::ui::extract(data, m);
         return Ok(());
     }
     if let Some(l) = &p.language {
@@ -173,6 +176,7 @@ fn program(mut p: Program, data: &[u8], o: &Options, specs: &Specs, m: &mut Mode
     if o.skip_runtime {
         filter_runtime_functions(m);
     }
+    m.ui = crate::ui::extract(data, m);
     Ok(())
 }
 

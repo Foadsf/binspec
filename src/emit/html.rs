@@ -58,6 +58,17 @@ code { font-family:ui-monospace,Consolas,monospace; font-size:0.85em; }
 .diff-add { color:#7ee787; }
 .diff-del { color:#ff7b72; }
 .diff-ctx { color:#9fb1c4; }
+.ui-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; margin-bottom:18px; }
+.ui-window { background:#fff; border:1px solid #b8c7d9; border-radius:8px; overflow:hidden; box-shadow:0 2px 6px rgba(18,58,99,0.08); }
+.ui-window.tui { background:#0d1117; color:#e6edf3; border-color:#30363d; font-family:ui-monospace,Consolas,monospace; }
+.ui-titlebar { background:var(--navy); color:#fff; padding:8px 12px; font-weight:600; font-size:0.86rem; display:flex; justify-content:space-between; }
+.ui-window.tui .ui-titlebar { background:#161b22; color:#58a6ff; border-bottom:1px solid #30363d; }
+.ui-body { padding:12px; display:flex; flex-direction:column; gap:8px; }
+.ui-widget { font-size:0.84rem; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 8px; border-radius:5px; border:1px solid var(--border); background:#f8fafc; }
+.ui-window.tui .ui-widget { background:#161b22; border-color:#30363d; color:#e6edf3; }
+.ui-widget.btn { background:#e6f0fa; border-color:#8cb3d9; font-weight:600; color:var(--navy); }
+.ui-window.tui .ui-widget.btn { background:#1f6feb; color:#fff; border-color:#388bfd; }
+.ui-meta { font-size:0.74rem; color:var(--slate); font-family:ui-monospace,Consolas,monospace; }
 "#;
 
 pub fn render_model(m: &Model) -> String {
@@ -97,6 +108,11 @@ pub fn render_model(m: &Model) -> String {
         let _ = writeln!(o, "</ul></div></div>");
     }
 
+    let ui_tab = if let Some(ui) = &m.ui {
+        format!("<button class=\"tab\" onclick=\"showTab('ui',this)\">UI / UX ({} views)</button>", ui.views.len())
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         o,
         "<nav class=\"tabs\">\
@@ -104,6 +120,7 @@ pub fn render_model(m: &Model) -> String {
 <button class=\"tab\" onclick=\"showTab('sections',this)\">Sections ({})</button>\
 <button class=\"tab\" onclick=\"showTab('ifaces',this)\">Imports &amp; Exports</button>\
 <button class=\"tab\" onclick=\"showTab('types',this)\">Types, Vtables &amp; Globals</button>\
+{ui_tab}\
 </nav>",
         m.functions.len(),
         m.sections.len()
@@ -261,6 +278,90 @@ pub fn render_model(m: &Model) -> String {
         );
     }
     let _ = writeln!(o, "</tbody></table></section>");
+
+    if let Some(ui) = &m.ui {
+        let _ = writeln!(o, "<section id=\"tab-ui\" class=\"panel\">");
+        let _ = writeln!(
+            o,
+            "<div class=\"card\" style=\"margin-bottom:14px;\"><strong>UI Kind:</strong> <code>{}</code> | <strong>Frameworks:</strong> <code>{}</code> | <strong>Views:</strong> {} | <strong>Menus:</strong> {} | <strong>Shortcuts:</strong> {} | <strong>Events:</strong> {}</div>",
+            esc(&ui.kind),
+            esc(&ui.frameworks.join(", ")),
+            ui.views.len(),
+            ui.menus.len(),
+            ui.shortcuts.len(),
+            ui.events.len()
+        );
+        if !ui.views.is_empty() {
+            let _ = writeln!(o, "<div class=\"ui-grid\">");
+            fn render_ui_widgets(ws: &[crate::ir::UiWidget], o: &mut String) {
+                for w in ws {
+                    let cls = if matches!(w.role.as_str(), "button" | "link") { " btn" } else { "" };
+                    let lbl = w.label.as_deref().unwrap_or(&w.id);
+                    let ev = w
+                        .events
+                        .first()
+                        .and_then(|e| e.handler.as_deref())
+                        .map(|h| format!(" -&gt; {h}()"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        o,
+                        "<div class=\"ui-widget{cls}\"><span>{}</span><span class=\"ui-meta\">{}{ev}</span></div>",
+                        esc(lbl),
+                        esc(&w.role)
+                    );
+                    if !w.children.is_empty() {
+                        let _ = writeln!(o, "<div style=\"padding-left:14px;display:flex;flex-direction:column;gap:6px;\">");
+                        render_ui_widgets(&w.children, o);
+                        let _ = writeln!(o, "</div>");
+                    }
+                }
+            }
+            for v in &ui.views {
+                let tui_cls = if ui.kind == "tui" || v.source.starts_with("tui_") { " tui" } else { "" };
+                let _ = writeln!(o, "<div class=\"ui-window{tui_cls}\">");
+                let _ = writeln!(
+                    o,
+                    "<div class=\"ui-titlebar\"><span>{}</span><span style=\"font-weight:400;opacity:0.8;\">{} / {}</span></div><div class=\"ui-body\">",
+                    esc(v.title.as_deref().unwrap_or(&v.name)),
+                    esc(&v.kind),
+                    esc(&v.source)
+                );
+                render_ui_widgets(&v.widgets, &mut o);
+                let _ = writeln!(o, "</div></div>");
+            }
+            let _ = writeln!(o, "</div>");
+        }
+        if !ui.shortcuts.is_empty() {
+            let _ = writeln!(o, "<h3>Keyboard Shortcuts ({})</h3><table><thead><tr><th>Keys</th><th>Action</th><th>Command ID</th><th>Handler</th><th>View</th></tr></thead><tbody>", ui.shortcuts.len());
+            for sc in &ui.shortcuts {
+                let _ = writeln!(
+                    o,
+                    "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td></tr>",
+                    esc(&sc.keys),
+                    esc(sc.action.as_deref().unwrap_or("")),
+                    esc(sc.command_id.as_deref().unwrap_or("")),
+                    esc(sc.handler.as_deref().unwrap_or("")),
+                    esc(sc.view.as_deref().unwrap_or(""))
+                );
+            }
+            let _ = writeln!(o, "</tbody></table>");
+        }
+        if !ui.transitions.is_empty() {
+            let _ = writeln!(o, "<h3>UX Navigation Transitions ({})</h3><table><thead><tr><th>From</th><th>To</th><th>Trigger</th><th>Via Function</th></tr></thead><tbody>", ui.transitions.len());
+            for tr in &ui.transitions {
+                let _ = writeln!(
+                    o,
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td><code>{}</code></td></tr>",
+                    esc(&tr.from_view),
+                    esc(&tr.to_view),
+                    esc(&tr.trigger),
+                    esc(tr.via_function.as_deref().unwrap_or(""))
+                );
+            }
+            let _ = writeln!(o, "</tbody></table>");
+        }
+        let _ = writeln!(o, "</section>");
+    }
 
     let _ = writeln!(
         o,

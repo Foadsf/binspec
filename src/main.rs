@@ -157,6 +157,13 @@ enum Format {
     /// SysML v2 Systems Modeling API JSON payload
     #[value(name = "sysml-json")]
     SysmlJson,
+    /// Canonical declarative UI/UX XML 1.0 markup
+    #[value(name = "ui-xml")]
+    UiXml,
+    /// Slint (.slint) declarative UI programming language
+    Slint,
+    /// Qt QML (.qml) declarative UI language
+    Qml,
     /// The complete model, for other tools
     Json,
     /// C-like pseudocode
@@ -180,6 +187,9 @@ fn render(m: &ir::Model, f: Format) -> Result<String> {
         Format::Sarif => emit::sarif::render_model(m),
         Format::Html => emit::html::render_model(m),
         Format::SysmlJson => emit::sysml_json::render(m),
+        Format::UiXml => emit::ui_xml::render(m),
+        Format::Slint => emit::slint::render(m),
+        Format::Qml => emit::qml::render(m),
         Format::Json => serde_json::to_string_pretty(m)? + "\n",
         Format::C => emit::c::render(m),
     })
@@ -356,6 +366,11 @@ fn run() -> Result<()> {
             (Format::C, "c"),
         ] {
             write_file(&dir.join(format!("{stem}.{ext}")), &render(&model, f)?)?;
+        }
+        if model.ui.is_some() {
+            write_file(&dir.join(format!("{stem}.ui.xml")), &render(&model, Format::UiXml)?)?;
+            write_file(&dir.join(format!("{stem}.slint")), &render(&model, Format::Slint)?)?;
+            write_file(&dir.join(format!("{stem}.qml")), &render(&model, Format::Qml)?)?;
         }
         return Ok(());
     }

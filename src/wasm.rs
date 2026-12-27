@@ -1640,6 +1640,7 @@ mod tests {
             functions: Vec::new(),
             vtables: Vec::new(),
             members: Vec::new(),
+            ui: None,
             data: None,
         };
         let opts = Options {

@@ -158,6 +158,9 @@ pub struct Model {
     pub vtables: Vec<Vtable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Member>,
+    /// Extracted TUI/GUI user interface and UX interaction model, when UI evidence is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<UiModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<BlobProfile>,
 }
@@ -443,6 +446,149 @@ pub struct StringRef {
     #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
     pub address: u64,
     pub value: String,
+}
+
+/// Platform- and framework-independent UI/UX model recovered from binary resources,
+/// embedded markup, imperative GUI/TUI calls, and terminal control sequences.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiModel {
+    /// "gui", "tui", or "hybrid"
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frameworks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<UiView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub menus: Vec<UiMenu>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shortcuts: Vec<UiShortcut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<UiEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<UiTransition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<UiStyle>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// "px", "dlu", "cells", or "pt"
+    pub units: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiView {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// "window", "dialog", "screen", "panel", "page", "popup", or "overlay"
+    pub kind: String,
+    /// Extraction provenance: "pe_resource", "embedded_xml", "embedded_qml", "embedded_html", "imperative_ir", "tui_ncurses", "tui_ansi"
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_function: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<UiRect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widgets: Vec<UiWidget>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiWidget {
+    pub id: String,
+    /// Semantic role: "window", "dialog", "panel", "group", "box", "grid", "button", "checkbox",
+    /// "radio", "text_input", "textarea", "label", "list", "table", "tree", "combo", "slider",
+    /// "progress", "tab", "menu", "menu_item", "separator", "toolbar", "status_bar", "canvas",
+    /// "image", "link", "scrollbar", "custom"
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<UiRect>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub properties: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<UiEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<UiWidget>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiMenu {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<UiMenuItem>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiMenuItem {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub separator: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<UiMenuItem>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiShortcut {
+    pub keys: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_id: Option<String>,
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_function: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiTransition {
+    pub from_view: String,
+    pub to_view: String,
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_function: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UiStyle {
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attributes: std::collections::BTreeMap<String, String>,
 }
 
 impl Model {

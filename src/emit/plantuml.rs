@@ -314,6 +314,46 @@ pub fn render(m: &Model) -> String {
         }
         let _ = writeln!(o, "@enduml");
     }
+    if let Some(ui) = &m.ui {
+        if !ui.views.is_empty() {
+            let _ = writeln!(o);
+            start(&mut o, "ui_architecture", &format!("UI / UX ({}: {})", ui.kind, ui.frameworks.join(", ")));
+            for (i, v) in ui.views.iter().enumerate() {
+                let _ = writeln!(o, "class \"{}\" as uv{i} <<{}>> {{", text(v.title.as_deref().unwrap_or(&v.name)), text(&v.kind));
+                for w in &v.widgets {
+                    let lbl = w.label.as_deref().unwrap_or(&w.id);
+                    let _ = writeln!(o, "  {{field}} [{}] {}", member(&w.role), member(lbl));
+                    for ev in &w.events {
+                        if let Some(h) = &ev.handler {
+                            let _ = writeln!(o, "  {{method}} on_{} -> {}()", member(&ev.trigger), member(h));
+                        }
+                    }
+                }
+                let _ = writeln!(o, "}}");
+            }
+            let _ = writeln!(o, "@enduml");
+        }
+        if !ui.transitions.is_empty() {
+            let _ = writeln!(o);
+            start(&mut o, "ux_flow", "UX Navigation Flow");
+            let mut sids: BTreeMap<&str, usize> = BTreeMap::new();
+            for tr in &ui.transitions {
+                for end in [tr.from_view.as_str(), tr.to_view.as_str()] {
+                    if !sids.contains_key(end) {
+                        let id = sids.len();
+                        sids.insert(end, id);
+                        let _ = writeln!(o, "state \"{}\" as ux{id}", text(end));
+                    }
+                }
+            }
+            for tr in &ui.transitions {
+                let a = sids[tr.from_view.as_str()];
+                let b = sids[tr.to_view.as_str()];
+                let _ = writeln!(o, "ux{a} --> ux{b} : {}", text(&tr.trigger));
+            }
+            let _ = writeln!(o, "@enduml");
+        }
+    }
     o
 }
 
