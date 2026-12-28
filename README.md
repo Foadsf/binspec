@@ -114,6 +114,8 @@ The complete output also has:
 | `-o FILE`, `--output-dir DIR` | write one format to a file, or all formats to a directory |
 | `--detail interface` | leave out the function bodies |
 | `--function NAME` | only this function, by name or address; Mermaid then shows its control flow |
+| `--where ADDRESS` | tell what is at an address, or with `-` in a stack trace on standard input ([more](#what-is-at-this-address)); `-f json` for other tools |
+| `--loaded-at ADDRESS` | where the program started in memory, for `--where` with addresses of a running process |
 | `--skip-runtime` | omit standard C/C++/OS runtime boilerplate functions |
 | `--scan-prologues` | scan executable segments for function prologues (useful for stripped raw firmware) |
 | `--svd FILE` | annotate memory-mapped peripheral registers from a CMSIS-SVD XML description |
@@ -128,6 +130,24 @@ The complete output also has:
 | `--diff OTHER` | semantic diff against a second binary (Markdown, `-f json`, `-f sarif`, or `-f html`); add `--fail-on-breaking` for CI gating |
 
 `binspec --help` lists the rest. Exit code 0 means that a specification was written, 1 that it was not.
+
+## What is at this address?
+
+A crash report names addresses. `--where` says which function each of them is in, who calls that function, the source line if there is DWARF or PDB information, and the statement of the pseudocode that the instruction belongs to, which also works for stripped programs:
+
+```console
+$ binspec app.exe --where 0x140026cf3
+$ binspec app.exe --pdb app.pdb --where app.exe+0x26cf3 --where main+0x1a
+$ binspec app --where - < stack-trace.txt
+```
+
+The trace can come from WinDbg, Visual Studio, gdb, lldb, glibc's `backtrace`, AddressSanitizer, systemd, macOS or Android. Lines about other files are named as such.
+
+- Most systems load programs at a random address. `app.exe+0x26cf3`, `./app(+0x1139)` and `main+0x1a` are independent of it. For a bare address, say where the program started: `--loaded-at 0x7ff61c3a0000`. gdb starts position-independent programs on x86-64 Linux at `0x555555554000`.
+- In a trace, all addresses but the innermost one are where a call *returns to*. binspec then describes the call. An address given by hand is taken as it is.
+- If the file was renamed, the names in the trace do not match; give the distance alone, as in `--where +0x26cf3`.
+- The statement is the one with the nearest instruction at or before the address. Compilers move and merge code, so take it as a hint, especially in optimised programs.
+- The whole program is analysed first, to find the callers. `--cache` keeps the result for the next question.
 
 ## How far to trust it
 

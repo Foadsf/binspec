@@ -35,6 +35,7 @@ extern "C" {
     fn bs_add_truncation(s: *mut c_void, xml: *const c_char);
     fn bs_add_segment(s: *mut c_void, addr: u64, size: u64, data: *const u8, n: usize, readonly: c_int);
     fn bs_add_constant(s: *mut c_void, addr: u64, size: u64);
+    fn bs_locate(s: *mut c_void);
     fn bs_init(s: *mut c_void) -> c_int;
     fn bs_address_ok(s: *mut c_void, addr: u64) -> c_int;
     fn bs_add_function(s: *mut c_void, addr: u64, noreturn: c_int, fixup: *const c_char) -> c_int;
@@ -95,6 +96,12 @@ pub struct Output {
     pub end: u64,
     pub decisions: u64,
     pub error: Option<String>,
+    /// The pieces of the program this function consists of, as (start, end); only with `Job::locate`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<(u64, u64)>,
+    /// Lines of `code` with the addresses of the instructions they come from; only with `Job::locate`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<(u32, Vec<u64>)>,
     /// Pre-lifted C AST produced inside the worker process so the coordinator avoids serial C parsing.
     #[serde(default)]
     pub lifted: Option<crate::clift::Lifted>,
@@ -147,6 +154,10 @@ extern "C" fn collect(ctx: *mut c_void, kind: c_int, value: u64, text: *const c_
         10 => out.globals = text(),
         11 => out.tails.push(value),
         12 => out.lookups.push(value),
+        13 => out.ranges.push((value, value)),
+        14 => out.ranges.last_mut().unwrap().1 = value,
+        15 => out.lines.push((value as u32, Vec::new())),
+        16 => out.lines.last_mut().unwrap().1.push(value),
         _ => {}
     }
 }
@@ -170,7 +181,7 @@ impl Engine {
         Ok(())
     }
 
-    fn new(p: &Program, debug: &DebugInfo, specs: &Specs) -> Result<Engine> {
+    fn new(p: &Program, debug: &DebugInfo, specs: &Specs, locate: bool) -> Result<Engine> {
         let lang = p.language.as_deref().context("no processor specification")?;
         let l = specs.load(lang, &p.compiler)?;
         let id = CString::new(format!("{lang}:{}", p.compiler))?;
@@ -202,6 +213,9 @@ impl Engine {
         }
         for &(a, n) in &p.constant {
             unsafe { bs_add_constant(s, a, n) };
+        }
+        if locate {
+            unsafe { bs_locate(s) };
         }
         e.check(unsafe { bs_init(s) }).context("decompiler start-up")?;
 
@@ -426,7 +440,7 @@ impl Engine {
             out.lookups = both.into_iter().collect();
         }
         if !stub && out.error.is_none() && !out.code.is_empty() {
-            out.lifted = crate::clift::lift_with_types(&out.code, &self.extra_types).ok();
+            out.lifted = crate::clift::lift_with_lines(&out.code, &self.extra_types, &out.lines).ok();
         }
         out
     }
@@ -480,6 +494,9 @@ pub struct Job {
     /// Report the time spent with every answer.
     #[serde(default)]
     pub measure: bool,
+    /// Report which instructions the functions and their statements come from.
+    #[serde(default)]
+    pub locate: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -672,7 +689,7 @@ fn worker_loop() -> Result<()> {
         }
         (p, debug)
     };
-    let engine = Engine::new(&p, &debug, &specs);
+    let engine = Engine::new(&p, &debug, &specs, job.locate);
     match &engine {
         Ok(_) => write_frame(&mut out, b"ready")?,
         Err(e) => {
@@ -811,7 +828,7 @@ impl Worker {
                         )?;
                         (p, debug)
                     };
-                    Engine::new(&p, &debug, &specs)
+                    Engine::new(&p, &debug, &specs, job_clone.locate)
                 })();
                 let engine = match init {
                     Ok(e) => {
@@ -935,7 +952,7 @@ fn check(job: &Job, facts: &[Known], read: &[u64], out: &Output, limit: Duration
         }
         w.ask(out.addr, false, delta, limit).ok()
     };
-    let same = |o: &Option<Output>| o.as_ref().is_none_or(|o| o.code == out.code && o.globals == out.globals && o.warnings == out.warnings);
+    let same = |o: &Option<Output>| o.as_ref().is_none_or(|o| (&o.code, &o.globals, &o.warnings, &o.ranges, &o.lines) == (&out.code, &out.globals, &out.warnings, &out.ranges, &out.lines));
     let fresh = again(&[]);
     if same(&fresh) {
         return;

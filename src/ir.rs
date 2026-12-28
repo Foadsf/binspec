@@ -174,6 +174,20 @@ pub struct Model {
     pub protocols: Option<ProtocolArtifacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<BlobProfile>,
+    /// Which instructions the functions and their statements come from. Only for `--where`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_map: Vec<CodeMap>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CodeMap {
+    /// Address of the function.
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
+    pub function: u64,
+    /// Its instructions, as (start, end) of every piece.
+    pub ranges: Vec<(u64, u64)>,
+    /// Address of an instruction, and the statement it belongs to: its position in the body, see [`statement`].
+    pub statements: Vec<(u64, u32)>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -798,6 +812,33 @@ impl Model {
     pub fn title(&self) -> String {
         format!("{} {} ({})", self.format, self.kind.replace('_', " "), self.architecture)
     }
+}
+
+/// The lists of statements directly inside of a statement, in the order of the text.
+fn blocks(s: &Stmt) -> Vec<&[Stmt]> {
+    match s {
+        Stmt::If { then, otherwise, .. } => vec![then, otherwise],
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => vec![body],
+        Stmt::Switch { cases, .. } => cases.iter().map(|c| c.body.as_slice()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Statement number `n`, counting from zero in the order of the text, those inside of others included.
+pub fn statement(body: &[Stmt], n: u32) -> Option<&Stmt> {
+    fn find<'a>(body: &'a [Stmt], left: &mut u32) -> Option<&'a Stmt> {
+        for s in body {
+            if *left == 0 {
+                return Some(s);
+            }
+            *left -= 1;
+            if let Some(found) = blocks(s).into_iter().find_map(|b| find(b, left)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    find(body, &mut { n })
 }
 
 /// Visit every statement and expression, outermost first.

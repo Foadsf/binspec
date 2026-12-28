@@ -64,6 +64,7 @@ pub fn empty_model() -> Model {
         security: None,
         protocols: None,
         data: None,
+        code_map: Vec::new(),
     }
 }
 
@@ -1684,6 +1685,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         globals: BTreeMap<String, BTreeMap<String, usize>>,
         tables: BTreeSet<u64>,
         addresses: BTreeMap<String, u64>,
+        map: Option<CodeMap>,
     }
     let build_one = |a: u64, f: Found| -> AssembledFn {
         let mut out = f.out;
@@ -1710,6 +1712,14 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             }
         }
         strip_register_inits(&mut body, &p.registers);
+        let map = o.job.locate.then(|| {
+            let line = clift::take_lines(&mut body);
+            let mut statements: Vec<(u64, u32)> =
+                out.lines.iter().filter_map(|(l, at)| Some((*line.get(l)?, at))).flat_map(|(n, at)| at.iter().map(move |a| (*a, n))).collect();
+            statements.sort_unstable();
+            statements.dedup();
+            CodeMap { function: a, ranges: std::mem::take(&mut out.ranges), statements }
+        });
         let vars: BTreeSet<&str> = parameters.iter().chain(&locals).map(|v: &Variable| v.name.as_str()).collect();
         let (mut calls, mut uses, mut strings) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut touched = BTreeSet::new();
@@ -1817,7 +1827,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             body: if o.interface_only { Vec::new() } else { body },
         };
         func.recognized = classify_static_pattern(&func).map(String::from);
-        AssembledFn { func, arity: local_arity, globals: local_globals, tables: local_tables, addresses: local_addresses }
+        AssembledFn { func, arity: local_arity, globals: local_globals, tables: local_tables, addresses: local_addresses, map }
     };
 
     let items: Vec<(u64, Found)> = addrs.into_iter().map(|a| (a, d.done.remove(&a).unwrap())).collect();
@@ -1845,6 +1855,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     };
     for part in assembled {
         m.functions.push(part.func);
+        m.code_map.extend(part.map);
         for (k, v) in part.arity {
             let e = arity.entry(k).or_default();
             *e = (*e).max(v);

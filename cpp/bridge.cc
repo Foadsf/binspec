@@ -483,6 +483,78 @@ struct FormatSpec {
 /// The C parser keeps its state in global variables.
 std::mutex parseCMutex;
 
+/// The usual printer output, noting which instructions each line of text was made from.
+class LineRecorder : public EmitPrettyPrint {
+  std::vector<std::set<Address>> lines;
+  bool on = false;
+  void note(const PcodeOp *op)
+  {
+    if (on && op != nullptr) lines.back().insert(op->getAddr());
+  }
+  void next(void)
+  {
+    if (on) lines.emplace_back();
+  }
+
+public:
+  void begin(void)
+  {
+    lines.assign(1, {});
+    on = true;
+  }
+  /// The lines since `begin`, by position in the text.
+  const std::vector<std::set<Address>> &end(void)
+  {
+    on = false;
+    return lines;
+  }
+  void tagLine(void) override
+  {
+    EmitPrettyPrint::tagLine();
+    next();
+  }
+  void tagLine(int4 indent) override
+  {
+    EmitPrettyPrint::tagLine(indent);
+    next();
+  }
+  int4 beginStatement(const PcodeOp *op) override
+  {
+    note(op);
+    return EmitPrettyPrint::beginStatement(op);
+  }
+  void tagVariable(const string &name, syntax_highlight hl, const Varnode *vn, const PcodeOp *op) override
+  {
+    EmitPrettyPrint::tagVariable(name, hl, vn, op);
+    note(op);
+  }
+  void tagOp(const string &name, syntax_highlight hl, const PcodeOp *op) override
+  {
+    EmitPrettyPrint::tagOp(name, hl, op);
+    note(op);
+  }
+  void tagFuncName(const string &name, syntax_highlight hl, const Funcdata *fd, const PcodeOp *op) override
+  {
+    EmitPrettyPrint::tagFuncName(name, hl, fd, op);
+    note(op);
+  }
+  void tagField(const string &name, syntax_highlight hl, const Datatype *ct, int4 off, const PcodeOp *op) override
+  {
+    EmitPrettyPrint::tagField(name, hl, ct, off, op);
+    note(op);
+  }
+  void tagBitField(const string &name, syntax_highlight hl, const Datatype *ct, int4 id, const PcodeOp *op) override
+  {
+    EmitPrettyPrint::tagBitField(name, hl, ct, id, op);
+    note(op);
+  }
+};
+
+/// Gives access to the emitter of a printer, which only its subclasses may replace.
+struct PrinterEmitter : public PrintLanguage {
+  static Emit *&of(PrintLanguage *p) { return p->*(&PrinterEmitter::emit); }
+};
+
 struct Session {
   ostringstream log;
   DocumentStorage store;
@@ -492,6 +564,8 @@ struct Session {
   std::map<uintb, std::vector<Address>> tables; // jump tables of the last function, by position of the jump
   std::set<uintb> cut; // those that were shortened
   bool used = false;
+  bool locate = false;              // report where in the program every line of the result comes from
+  LineRecorder *recorder = nullptr; // belongs to the printer
   string error;
 
   Address code(uintb byteAddr) const
@@ -860,7 +934,7 @@ bool parseFormatArgs(const string &fmt, const FormatSpec &fs, Architecture *arch
 }
 
 typedef void (*EmitFn)(void *ctx, int kind, uint64_t value, const char *text, size_t len);
-enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11, K_LOOKUP = 12 };
+enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11, K_LOOKUP = 12, K_RANGE = 13, K_RANGE_END = 14, K_LINE = 15, K_AT = 16 };
 
 } // namespace
 
@@ -900,6 +974,9 @@ void bs_add_segment(Session *s, uint64_t addr, uint64_t size, const uint8_t *dat
 
 void bs_add_constant(Session *s, uint64_t addr, uint64_t size) { s->arch->image->constant.push_back({addr, size}); }
 
+/// To be called before `bs_init`.
+void bs_locate(Session *s) { s->locate = true; }
+
 int bs_init(Session *s)
 {
   if (!s->error.empty()) return -1;
@@ -909,6 +986,13 @@ int bs_init(Session *s)
     s->arch->init(s->store);
     s->arch->readonlypropagate = true;
     PrintLanguage *p = s->arch->print;
+    if (s->locate) {
+      Emit *&emitter = PrinterEmitter::of(p);
+      s->recorder = new LineRecorder();
+      delete emitter;
+      emitter = s->recorder;
+      p->setCommentStyle("c"); // the emitter knows how to continue a comment
+    }
     p->setMaxLineSize(10000);
     p->setIndentIncrement(1);
     p->setNamespaceStrategy(PrintLanguage::NO_NAMESPACES);
@@ -1396,9 +1480,22 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
 
     ostringstream out;
     arch->print->setOutputStream(&out);
+    if (s->recorder != nullptr) s->recorder->begin();
     arch->print->docFunction(fd);
     string text = out.str();
     emit(ctx, K_CODE, 0, text.data(), text.size());
+    if (s->recorder != nullptr) {
+      const auto &lines = s->recorder->end();
+      // The printer breaks a line that is too long by itself. The numbers would be wrong after it.
+      if ((size_t)std::count(text.begin(), text.end(), '\n') + 1 == lines.size())
+        for (size_t i = 0; i < lines.size(); ++i) {
+          std::set<uintb> at;
+          for (const Address &a : lines[i])
+            if (a.getSpace() == spc) at.insert(s->bytes(a));
+          if (!at.empty()) emit(ctx, K_LINE, i, "", 0);
+          for (uintb a : at) emit(ctx, K_AT, a, "", 0);
+        }
+    }
     // Declarations of the globals this code names. Printing all of them costs more than the function
     // itself in programs with debug information.
     ostringstream globals;
@@ -1451,6 +1548,25 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       end = std::max<uintb>(end, it->first + it->second / spc->getWordSize());
     for (uintb t : jumps)
       if (t < entry.getOffset() || t >= end) emit(ctx, K_JUMP, s->bytes(Address(spc, t)), "", 0);
+    if (s->locate) {
+      // All its instructions, as few pieces. Instructions that overlap belong to one piece.
+      uintb from = 0, to = 0;
+      auto piece = [&] {
+        if (to <= from) return;
+        emit(ctx, K_RANGE, s->bytes(Address(spc, from)), "", 0);
+        emit(ctx, K_RANGE_END, s->bytes(Address(spc, to)), "", 0);
+      };
+      for (const auto &i : seen) {
+        uintb stop = i.first + i.second / spc->getWordSize();
+        if (i.first > to || to == 0) {
+          piece();
+          from = i.first;
+          to = stop;
+        }
+        to = std::max(to, stop);
+      }
+      piece();
+    }
     // Where every way out is a jump to another function, the result is that function's result.
     std::set<uintb> computed(indirects.begin(), indirects.end());
     for (uintb t : tabled) computed.erase(t);

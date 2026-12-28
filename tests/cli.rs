@@ -96,6 +96,9 @@ fn nothing_survives_in_a_worker() {
         let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture(name)).args(["-q", "-f", "json", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success() && !said.contains("not the same"), "{name}: {said}");
+        let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture(name)).args(["-q", "--where", "main", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(!said.contains("not the same"), "{name}, with places: {said}");
     }
 }
 
@@ -657,4 +660,188 @@ fn jvm_security_protocols_and_incremental_cache() {
     assert!(psysml.contains("part def ProtocolArtifacts"), "{psysml}");
     let phtml = text(&pfile, &["-f", "html"]);
     assert!(phtml.contains("tab-sec") && phtml.contains("AES"), "{phtml}");
+}
+
+/// What `--where` says about addresses, or about a stack trace on standard input.
+fn places(file: &Path, args: &[&str], trace: &str) -> Vec<Value> {
+    let o = with_input(file, &[args, &["-q", "-f", "json"]].concat(), trace);
+    assert!(o.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+fn with_input(file: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_binspec"));
+    let mut c = c.arg(file).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // It may stop before it has read everything.
+    let _ = c.stdin.take().unwrap().write_all(input.as_bytes());
+    c.wait_with_output().unwrap()
+}
+
+// The addresses, lines and calls that these tests expect are those of objdump and llvm-pdbutil.
+#[test]
+fn where_finds_functions_and_lines_with_dwarf() {
+    let f = fixture("unoptimised.x86_64-linux-gnu");
+    // The call of malloc, the same one as a distance from the file and from the function, one of
+    // strncpy, and the middle of a condition.
+    let asked = ["0x1001964", "unoptimised.x86_64-linux-gnu+0x1964", "insert+0x14", "+0x19b5", "0x1001a27"];
+    let args: Vec<&str> = asked.iter().flat_map(|a| ["--where", a]).collect();
+    let found = places(&f, &args, "");
+    assert_eq!(found.len(), asked.len());
+    for (p, (address, name, offset, line)) in found.iter().zip([
+        ("0x1001964", "insert", 0x14, 30),
+        ("0x1001964", "insert", 0x14, 30),
+        ("0x1001964", "insert", 0x14, 30),
+        ("0x10019b5", "insert", 0x65, 36),
+        ("0x1001a27", "find", 0x27, 47),
+    ]) {
+        assert_eq!((p["address"].as_str(), p["function"]["name"].as_str(), p["function"]["offset"].as_u64()), (Some(address), Some(name), Some(offset)), "{p}");
+        assert!(p["source"].as_str().unwrap().ends_with(&format!("sample.c:{line}")), "{p}");
+        assert_eq!(p["function"]["callers"], serde_json::json!(["main"]), "{p}");
+        assert_eq!(p["after_call"], false);
+    }
+    assert!(found[0]["statement"]["text"].as_str().unwrap().contains("malloc("), "{}", found[0]);
+    assert!(found[3]["statement"]["text"].as_str().unwrap().contains("strncpy("), "{}", found[3]);
+    // A callback has no caller, but someone passes it on.
+    let callback = places(&f, &["--where", "by_value"], "");
+    assert_eq!(callback[0]["function"]["address_used_by"], serde_json::json!(["main"]), "{}", callback[0]);
+    assert!(callback[0]["source"].is_null() && callback[0]["note"].is_string());
+
+    let shown = text(&f, &["--where", "0x1001964"]);
+    assert!(shown.starts_with("0x1001964 insert + 0x14\n") && shown.contains("sample.c:30\n") && shown.contains("called by:  main\n"), "{shown}");
+}
+
+#[test]
+fn where_reads_a_windows_stack_trace_with_pdb() {
+    let pdb = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdb/pdb_sample.pdb");
+    let f = temporary("My-App.exe", &std::fs::read(fixture("pdb_sample.x86_64-windows-msvc")).unwrap());
+    // As WinDbg prints it: the program is not where the file says, and the name has other characters.
+    let trace = " # Child-SP          RetAddr               Call Site\n\
+        00 000000e1`2d8ff6c0 00007ff6`1c3a1061     My_App!compute+0x1b [C:\\src\\pdb_sample.c @ 25] \n\
+        01 000000e1`2d8ff6e0 00007ffb`0a2b7614     My_App+0x1061\n\
+        02 000000e1`2d8ff720 00007ffb`0b5226b1     KERNEL32!BaseThreadInitThunk+0x14\n";
+    let found = places(&f, &["--pdb", pdb.to_str().unwrap(), "--where", "-"], trace);
+    assert_eq!(found.len(), 3);
+    assert_eq!((found[0]["address"].as_str(), found[0]["after_call"].as_bool()), (Some("0x14000101b"), Some(false)));
+    assert!(found[0]["source"].as_str().unwrap().ends_with("pdb_sample.c:25"), "{}", found[0]);
+    // The call is on line 32, and it returns to what still belongs to it.
+    assert_eq!((found[1]["address"].as_str(), found[1]["after_call"].as_bool()), (Some("0x140001061"), Some(true)));
+    assert_eq!((found[1]["function"]["name"].as_str(), found[1]["function"]["offset"].as_u64()), (Some("mainCRTStartup"), Some(0x31)));
+    assert!(found[1]["source"].as_str().unwrap().ends_with("pdb_sample.c:32"), "{}", found[1]);
+    assert!(found[1]["statement"]["text"].as_str().unwrap().contains("compute("), "{}", found[1]);
+    assert_eq!(found[2]["note"], "in another file, 'KERNEL32'");
+    assert!(found[2]["address"].is_null());
+
+    // Addresses of the running process need the place where it was loaded.
+    let at = ["--where", "0x7ff61c3a1061"];
+    let o = run(&f, &at);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--loaded-at"));
+    let moved = places(&f, &[&at[..], &["--loaded-at", "0x7ff61c3a0000"]].concat(), "");
+    assert_eq!((moved[0]["address"].as_str(), moved[0]["function"]["offset"].as_u64()), (Some("0x140001061"), Some(0x31)));
+}
+
+#[test]
+fn where_finds_the_call_in_stripped_programs() {
+    // Where a call returns to, the function around it, and the call itself.
+    for (name, returns_to, function, call) in [
+        ("x86_64-linux-gnu", 0x1001f2c_u64, "main", "fn_1001cf0("),
+        // These never return: what follows is not part of the function, on ARM64 it is another one.
+        ("x86_64-linux-gnu", 0x1001d7e, "fn_1001cf0", "exit(3)"),
+        ("aarch64-linux-gnu", 0x1010d30, "fn_1010c98", "exit(3)"),
+        ("aarch64-linux-gnu", 0x1010e9c, "main", "fn_1010c98("),
+        ("arm-linux-gnueabihf", 0x20b34, "main", "fn_2093c("),
+        ("riscv64-linux-gnu", 0x1001ee8, "main", "strlen("),
+        // The instruction behind the jump still runs before the call.
+        ("mips-linux-gnueabi", 0x20f28, "main", "fn_20bd8("),
+        ("x86_64-windows-gnu", 0x1400012fb, "", "fn_1400010a0("),
+        ("aarch64-macos", 0x100001928, "", "insert("),
+    ] {
+        let f = fixture(&format!("sample.{name}"));
+        let trace = format!("#0  0x{:016x} in ?? ()\n#1  0x{returns_to:016x} in ?? ()\n", returns_to - 4);
+        let found = places(&f, &["--where", "-"], &trace);
+        let p = &found[1];
+        assert_eq!((p["address"].as_str().unwrap(), p["after_call"].as_bool()), (format!("{returns_to:#x}").as_str(), Some(true)), "{name}");
+        assert!(function.is_empty() || p["function"]["name"] == function, "{name}: {p}");
+        assert!(p["statement"]["text"].as_str().is_some_and(|t| t.contains(call)), "{name}: {p}");
+        assert!(p["source"].is_null(), "{name}: {p}");
+    }
+}
+
+#[test]
+fn where_understands_linux_traces_and_refuses_the_rest() {
+    let f = temporary("prog", &std::fs::read(fixture("sample.x86_64-linux-gnu")).unwrap());
+    let trace = "Backtrace:\n./prog(+0x1d0a) [0x55d0c0001d0a]\n./prog(+0x1f2c) [0x55d0c0001f2c]\n/lib/libc.so.6(__libc_start_main+0xf3) [0x7f7a00000083]\n";
+    let one = with_input(&f, &["--where", "-", "-j", "1"], trace);
+    let shown = String::from_utf8_lossy(&one.stdout).into_owned();
+    assert!(shown.contains("0x1001d0a fn_1001cf0 + 0x1a\n") && shown.contains("0x1001f2c main + 0x8c\n") && shown.contains("in another file, '/lib/libc.so.6'"), "{shown}");
+    assert_eq!(one.stdout, with_input(&f, &["--where", "-", "-j", "7"], trace).stdout);
+
+    let refused = |args: &[&str], input: &str, why: &str| {
+        let o = with_input(&f, args, input);
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && o.stdout.is_empty() && said.contains(why), "{args:?}: {said}");
+    };
+    refused(&["--where", "1234"], "", "is not an address");
+    refused(&["--where", "-"], "Segmentation fault\n", "no line with an address");
+    refused(&["--where", "other.so+0x1d0a"], "", "only in 'other.so'");
+    refused(&["--where", "+0x99999999"], "", "the file ends before");
+    refused(&["--where", "nobody"], "", "no function called 'nobody'");
+    refused(&["--loaded-at", "0x1000"], "", "--where");
+    // Data is not in a function, but it is somewhere.
+    let o = text(&f, &["--where", "0x1000800"]);
+    assert!(o.contains("in section .") && o.contains("no function was found"), "{o}");
+}
+
+/// Noting where statements come from must not change what they say, for any reading.
+#[test]
+fn locating_statements_does_not_change_them() {
+    use binspec::{analyze, engine, ir};
+    let model = |file: &Path, locate: bool| {
+        let data = std::fs::read(file).unwrap();
+        let job = engine::Job {
+            path: file.to_str().unwrap().into(),
+            pdb: None,
+            dsym: None,
+            svd: None,
+            snapshot: None,
+            in_process: true,
+            sha256: binspec::sha256(&data),
+            arch: None,
+            base: 0,
+            entries: Vec::new(),
+            slice: None,
+            member: None,
+            scan_prologues: false,
+            max_insns: 100_000,
+            measure: false,
+            locate,
+        };
+        let options = analyze::Options {
+            job,
+            jobs: 1,
+            timeout: std::time::Duration::from_secs(120),
+            max_functions: usize::MAX,
+            only: Vec::new(),
+            interface_only: false,
+            data_only: false,
+            skip_runtime: false,
+            bundle: false,
+            fn_cache_dir: None,
+            quiet: true,
+        };
+        analyze::analyze(&data, &options).unwrap()
+    };
+    for name in ["unoptimised.x86_64-linux-gnu", "sample.x86_64-windows-gnu", "sample.mips-linux-gnueabi", "forward.riscv64-linux-gnu"] {
+        let f = fixture(name);
+        let mut located = model(&f, true);
+        let map = std::mem::take(&mut located.code_map);
+        assert_eq!(serde_json::to_string(&located).unwrap(), serde_json::to_string(&model(&f, false)).unwrap(), "{name}");
+        assert_eq!(map.len(), located.functions.len(), "{name}");
+        for (c, g) in map.iter().zip(&located.functions) {
+            assert_eq!(c.function, g.address);
+            assert!(c.statements.iter().all(|s| ir::statement(&g.body, s.1).is_some()), "{name} {}", g.name);
+            assert!(g.recovery != "complete" || !c.statements.is_empty(), "{name} {}: nothing located", g.name);
+        }
+    }
 }

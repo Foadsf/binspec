@@ -42,6 +42,7 @@ pub struct CacheKey<'a> {
     pub redact_secrets: bool,
     pub ui_capture_sha256: Option<String>,
     pub har_sha256: Option<String>,
+    pub locate: bool,
 }
 
 impl CacheKey<'_> {
@@ -94,6 +95,9 @@ impl CacheKey<'_> {
         }
         if let Some(har) = &self.har_sha256 {
             feed(&mut h, "har", har);
+        }
+        if self.locate {
+            feed(&mut h, "locate", "true");
         }
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -181,6 +185,7 @@ mod tests {
             redact_secrets: false,
             ui_capture_sha256: None,
             har_sha256: None,
+            locate: false,
         }
         .digest();
         let m = Model {
@@ -214,6 +219,7 @@ mod tests {
             security: None,
             protocols: None,
             data: None,
+            code_map: Vec::new(),
         };
         put(&dir, &key, &m).unwrap();
         let loaded = get(&dir, &key).expect("cache hit");

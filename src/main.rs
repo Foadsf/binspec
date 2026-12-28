@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, capture, diff, emit, engine, ir, mcp, parse_number, redact, sha256, specs, stats, system};
+use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, redact, sha256, specs, stats, system, whereis};
 use clap::{Parser, ValueEnum};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -116,6 +116,15 @@ struct Cli {
     /// Scrub JWTs, API keys, Bearer/Basic tokens, and credential URLs from emitted specifications
     #[arg(long)]
     redact_secrets: bool,
+
+    /// Tell what is at an address: 0x140026cf3, program.exe+0x26cf3, +0x26cf3 or main+0x1a.
+    /// With "-", read a stack trace from standard input; can be repeated
+    #[arg(long = "where", value_name = "ADDRESS", conflicts_with_all = ["output_dir", "diff", "links"])]
+    places: Vec<String>,
+
+    /// Where the program started in memory when --where is about addresses of a running process
+    #[arg(long, value_name = "ADDRESS", value_parser = parse_number, requires = "places")]
+    loaded_at: Option<u64>,
 
     /// Fuse a live appsurface/surfacekit UI capture JSON snapshot into the extracted UI/UX model
     #[arg(long, value_name = "FILE")]
@@ -269,6 +278,20 @@ fn run() -> Result<()> {
         }
         r
     };
+    let mut frames = Vec::new();
+    for place in &cli.places {
+        if place == "-" {
+            let mut trace = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut trace).context("cannot read the stack trace from standard input")?;
+            frames.extend(whereis::read_trace(&String::from_utf8_lossy(&trace)));
+        } else {
+            frames.push(whereis::read_place(place).map_err(|e| anyhow::anyhow!("--where: {e}"))?);
+        }
+    }
+    if frames.is_empty() && !cli.places.is_empty() {
+        anyhow::bail!("standard input has no line with an address of a stack frame");
+    }
+    let locate = !cli.places.is_empty();
     let path = cli.binary.unwrap();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     let jobs = cli.jobs.unwrap_or(cores).max(1);
@@ -301,6 +324,7 @@ fn run() -> Result<()> {
                 redact_secrets: cli.redact_secrets,
                 ui_capture_sha256: cli.ui_capture.as_deref().and_then(cache::file_sha256),
                 har_sha256: cli.har.as_deref().and_then(cache::file_sha256),
+                locate,
             }
             .digest()
         });
@@ -326,6 +350,7 @@ fn run() -> Result<()> {
                 scan_prologues: cli.scan_prologues,
                 max_insns: cli.max_instructions,
                 measure: cli.stats,
+                locate,
             },
             jobs,
             timeout,
@@ -361,6 +386,33 @@ fn run() -> Result<()> {
         Ok(model)
     };
     let model = build_model(&path, cli.pdb.as_deref(), cli.dsym.as_deref())?;
+    if locate {
+        let data = std::fs::read(&path).with_context(|| format!("cannot read '{}'", path.display()))?;
+        let file = whereis::File {
+            data: &data,
+            path: &text(&path)?,
+            options: image::LoadOptions {
+                arch: cli.arch.as_deref(),
+                base: cli.base,
+                entries: &cli.entries,
+                slice: cli.slice.as_deref(),
+                member: cli.member.as_deref(),
+                scan_prologues: cli.scan_prologues,
+            },
+            pdb: cli.pdb.as_deref().and_then(Path::to_str),
+            dsym: cli.dsym.as_deref().and_then(Path::to_str),
+            loaded_at: cli.loaded_at,
+        };
+        let places = whereis::find(&model, &file, &frames)?;
+        let out = match cli.format {
+            Format::Json => serde_json::to_string_pretty(&places)? + "\n",
+            _ => whereis::render(&places),
+        };
+        return done(match cli.output {
+            Some(p) => write_file(&p, &out),
+            None => print(&out),
+        });
+    }
     if !cli.links.is_empty() {
         let mut owned_models: Vec<(String, ir::Model)> = Vec::with_capacity(1 + cli.links.len());
         let primary_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("primary").to_string();

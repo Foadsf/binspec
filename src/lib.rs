@@ -30,6 +30,7 @@ pub mod surfaces;
 pub mod system;
 pub mod ui;
 pub mod wasm;
+pub mod whereis;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -71,6 +72,7 @@ pub fn analyze_file(path: &Path) -> Result<ir::Model> {
             scan_prologues: false,
             max_insns: 100_000,
             measure: false,
+            locate: false,
         },
         jobs: 1,
         timeout: Duration::from_secs(120),
