@@ -1,5 +1,16 @@
 Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user interface and UX flows, and algorithms as SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, interactive HTML, SysML v2 JSON-API, UI-XML, Slint, Qt QML, JSON or C-like pseudocode, link multi-binary systems with `--link`, compare two binaries semantically with `--diff`, or connect AI agents over stdio MCP (`--mcp`). Each file below is the complete program: download the one for your computer and run it.
 
+### Highlights in v0.9.0
+
+binspec now also helps to find out why a program crashes, is slow, or calculates imprecisely, even without its source or symbols.
+
+- **`--where`: what is at this address?** It takes addresses or a whole stack trace from WinDbg, Visual Studio, gdb, lldb, glibc, AddressSanitizer, systemd, macOS or Android, and names the function, its callers, the source line if there is debug information, and the recovered statement.
+- **`--bottlenecks`: slow and imprecise code.** 15 rules look for patterns such as measuring the same text in every round of a loop, transferring single bytes, adding up in 32 bits, steps of 0.1, or integer divisions that drop a fraction. Each finding says why and what is better. Findings are hints; the rules were adjusted on ten common Linux programs to rather miss something than report what is fine.
+- **`--profile`: where did the time go?** It puts the samples of `perf script`, folded stacks, or lists of addresses with counts onto functions and statements, also for programs without symbols, and ranks the findings by measured time.
+- All three write text or `-f json`, the last two also `-f sarif`. The specifications themselves do not change.
+
+A profiler cannot measure precision, so findings about it only say where digits can get lost. The [README](https://github.com/Foadsf/binspec#where-does-the-time-go) has the details and limits.
+
 ### Fixes and speed in v0.8.1
 
 This version was made by running binspec on its own executables. It is a recommended update for everybody who uses v0.8.0.

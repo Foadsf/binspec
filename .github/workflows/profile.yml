@@ -1,12 +1,15 @@
-# --profile with what perf really records. A branch 'profile/real' also lists the findings in common
-# programs, to be read by a person; 'profile/self' profiles binspec itself, which takes long because the
-# whole program has to be analysed for that.
+# --profile with what perf really records. Started by hand, it can also list the findings in common
+# programs, to be read by a person, or profile binspec itself, which takes long because the whole
+# program has to be analysed for that:  gh workflow run profile.yml --ref BRANCH -f what=real
 name: profile
 
 on:
   workflow_dispatch:
-  push:
-    branches: ['profile/**']
+    inputs:
+      what:
+        type: choice
+        options: [real, self]
+        default: real
   pull_request:
     paths: [src/profile.rs, src/bottlenecks.rs, src/whereis.rs, tests/programs/hot.c, .github/workflows/profile.yml]
 
@@ -61,7 +64,7 @@ jobs:
           done
 
   real:
-    if: github.ref_name == 'profile/real'
+    if: inputs.what == 'real'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -76,7 +79,7 @@ jobs:
       - run: target/fast/binspec -q "$(readlink -f "$(which ${{ matrix.program }})")" --bottlenecks
 
   self:
-    if: github.ref_name == 'profile/self'
+    if: inputs.what == 'self'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
