@@ -792,8 +792,12 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             let mut changed = BTreeSet::new();
             assigned(&l.body, &mut changed);
             // The caller's own parameter in the same position, never touched: a register that nobody
-            // loaded for this call looks exactly like that.
+            // loaded for this call looks exactly like that. Not so in Delphi, whose functions keep
+            // their parameters in other registers and load them again for every call.
             let leftover = |i: usize, e: &Expr| {
+                if p.compiler == crate::delphi::COMPILER {
+                    return false;
+                }
                 let mut e = e;
                 while let Expr::Cast { value, .. } = e {
                     e = value;

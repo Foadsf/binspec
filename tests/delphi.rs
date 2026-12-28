@@ -230,8 +230,18 @@ fn code() -> Code {
     c.start("entry").put(&[0xb2, 1, 0xa1]).at("reference").go(0xe8, "create").put(&[0xc3]);
     c.start("reference").at("TMain.vmt");
     // Only a call from here says that this is a function.
-    c.start("island").go(0xe8, "alone").go(0xe8, "switch").go(0xe8, "variable").put(&[0xc3]);
+    c.start("island").go(0xe8, "alone").go(0xe8, "switch").go(0xe8, "variable").go(0xe8, "message").go(0xe8, "handing").put(&[0xc3]);
     c.start("alone").put(&[0x8d, 0x04, 0x50, 0xc3]);
+    // Keeps Self and Message while it calls something else, then hands both to a function that only
+    // looks at Self, as message methods do with `inherited`.
+    c.start("message").put(&[0x53, 0x56, 0x8b, 0xf2, 0x8b, 0xd8]).go(0xe8, "first").put(&[0x8b, 0xd6, 0x8b, 0xc3]);
+    c.go(0xe8, "inherited").put(&[0x5e, 0x5b, 0xc3]);
+    c.start("inherited").put(&[0xc7, 0x40, 0x04, 5, 0, 0, 0, 0xc3]);
+    // The same with five arguments, two of them on the stack: push [ebp+12]; push [ebp+8]; ...
+    c.start("handing").put(&[0x55, 0x8b, 0xec, 0x53, 0x56, 0x57, 0x8b, 0xf9, 0x8b, 0xf2, 0x8b, 0xd8]).go(0xe8, "first");
+    c.put(&[0xff, 0x75, 0x0c, 0xff, 0x75, 0x08, 0x8b, 0xcf, 0x8b, 0xd6, 0x8b, 0xc3]).go(0xe8, "ignoring");
+    c.put(&[0x5f, 0x5e, 0x5b, 0x5d, 0xc2, 8, 0]);
+    c.start("ignoring").put(&[0xc7, 0x40, 0x04, 6, 0, 0, 0, 0xc2, 8, 0]);
     c
 }
 
@@ -466,6 +476,30 @@ fn functions_have_their_register_parameters() {
         assert!(c.contains(&format!("fn_{:x}();", at[l])), "{c}");
     }
     assert_eq!(calls, 3, "{c}");
+}
+
+#[test]
+fn arguments_that_are_only_handed_on_stay_in_delphi_programs() {
+    let (exe, at) = program(&form());
+    let m = json("handed_on.exe", &exe);
+    let count = |m: &Value, a: u32| {
+        let f = m["functions"].as_array().unwrap().iter().find(|f| f["address"] == format!("{a:#x}")).unwrap_or_else(|| panic!("no {a:#x}"));
+        f["parameters"].as_array().unwrap().len()
+    };
+    assert_eq!((count(&m, at["inherited"]), count(&m, at["ignoring"])), (1, 1));
+    assert_eq!((count(&m, at["message"]), count(&m, at["handing"])), (2, 5));
+
+    // The same in a program that is not Delphi, where these count as leftover registers:
+    // push rbx; push rbp; mov rbp, rsi; mov rbx, rdi; call first; mov rsi, rbp; mov rdi, rbx; call inherited; ...
+    let mut code = vec![0x53, 0x55, 0x48, 0x89, 0xf5, 0x48, 0x89, 0xfb, 0xe8, 19, 0, 0, 0];
+    code.extend([0x48, 0x89, 0xee, 0x48, 0x89, 0xdf, 0xe8, 16, 0, 0, 0, 0x5d, 0x5b, 0xc3]);
+    code.resize(32, 0xcc);
+    code.extend([0xc6, 0x04, 0x25, 0, 0, 0x60, 0, 1, 0xc3]); // first: mov byte [0x600000], 1; ret
+    code.resize(40, 0xcc);
+    code.extend([0xc7, 0x47, 0x04, 5, 0, 0, 0, 0xc3]); // inherited: mov dword [rdi+4], 5; ret
+    let text = run("handed_on.bin", &code, &["--arch", "x86_64", "--base", "0x401000", "--entry", "0x401000", "-f", "json"]);
+    let m: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((count(&m, 0x401028), count(&m, 0x401000)), (1, 1), "{text}");
 }
 
 #[test]
