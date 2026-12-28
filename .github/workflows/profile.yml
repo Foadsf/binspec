@@ -1,5 +1,6 @@
-# --profile with what perf really records. Pushing to a branch 'profile/...' also profiles binspec
-# itself, which takes long because the whole program has to be analysed for that.
+# --profile with what perf really records. A branch 'profile/real' also lists the findings in common
+# programs, to be read by a person; 'profile/self' profiles binspec itself, which takes long because the
+# whole program has to be analysed for that.
 name: profile
 
 on:
@@ -59,8 +60,23 @@ jobs:
             done
           done
 
+  real:
+    if: github.ref_name == 'profile/real'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [gzip, sed, grep, find, tar, sort, mawk, bash, ssh, apt-get]
+    name: real-${{ matrix.program }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --profile fast --locked
+      - run: target/fast/binspec -q "$(readlink -f "$(which ${{ matrix.program }})")" --bottlenecks
+
   self:
-    if: github.event_name != 'pull_request'
+    if: github.ref_name == 'profile/self'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
