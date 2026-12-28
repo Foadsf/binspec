@@ -6,8 +6,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use object::read::macho::{MachHeader, MachOFile};
 use object::read::pe::{ImageNtHeaders, PeFile};
 use object::{
-    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable,
-    RelocationFlags, RelocationKind, RelocationTarget, SectionKind, SymbolKind, SymbolSection,
+    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationKind,
+    RelocationTarget, SectionKind, SymbolKind, SymbolSection,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -143,9 +143,7 @@ impl Program {
     pub fn is_table(&self, a: u64) -> bool {
         a >= 0x1000
             && self.kind != "raw_code"
-            && self
-                .sections_at(a)
-                .any(|s| matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const"))
+            && self.sections_at(a).any(|s| matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const"))
             && !self.is_writable(a)
     }
 
@@ -413,11 +411,9 @@ fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<P
     let l = &specs.languages[&id];
     let (format, segments, fw_entries) = match crate::firmware::parse_container(data) {
         Some(fw) => (fw.format.to_string(), fw.segments, fw.entries),
-        None => (
-            "raw".to_string(),
-            vec![Segment { addr: o.base, size: data.len() as u64, data: data.to_vec(), write: false, exec: true }],
-            Vec::new(),
-        ),
+        None => {
+            ("raw".to_string(), vec![Segment { addr: o.base, size: data.len() as u64, data: data.to_vec(), write: false, exec: true }], Vec::new())
+        }
     };
     let primary_base = segments.first().map_or(o.base, |s| s.addr);
     let mut p = Program {
@@ -744,7 +740,11 @@ fn conventions(p: &mut Program) {
             for g in p.segments.iter_mut().filter(|g| g.exec) {
                 let word = |b: &[u8]| {
                     let b: [u8; 4] = b.try_into().unwrap();
-                    if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+                    if big {
+                        u32::from_be_bytes(b)
+                    } else {
+                        u32::from_le_bytes(b)
+                    }
                 };
                 for o in (4..g.data.len() & !3).step_by(4) {
                     let (call, load) = (word(&g.data[o - 4..o]), word(&g.data[o..o + 4]));
@@ -881,7 +881,11 @@ fn os_name(f: &object::File, data: &[u8]) -> String {
                 object::File::Pe64(x) => pe_subsystem(x.nt_headers()),
                 _ => 0,
             };
-            if (10..=13).contains(&sub) { "uefi" } else { "windows" }
+            if (10..=13).contains(&sub) {
+                "uefi"
+            } else {
+                "windows"
+            }
         }
         BinaryFormat::Coff => "windows",
         BinaryFormat::MachO => "darwin",
@@ -914,10 +918,7 @@ fn pe_subsystem<P: ImageNtHeaders>(h: &P) -> u16 {
 
 fn section_perms(s: &object::Section) -> (bool, bool) {
     let exec = s.kind() == SectionKind::Text;
-    let write = matches!(
-        s.kind(),
-        SectionKind::Data | SectionKind::UninitializedData | SectionKind::Tls | SectionKind::UninitializedTls
-    );
+    let write = matches!(s.kind(), SectionKind::Data | SectionKind::UninitializedData | SectionKind::Tls | SectionKind::UninitializedTls);
     (write, exec)
 }
 
@@ -940,10 +941,7 @@ fn layout_sections(f: &object::File, p: &mut Program) -> BTreeMap<usize, u64> {
     let mut next = if p.bits <= 16 { 0x100 } else { 0x10_0000u64 };
     for s in f.sections() {
         use SectionKind::*;
-        let loaded = matches!(
-            s.kind(),
-            Text | Data | ReadOnlyData | ReadOnlyDataWithRel | ReadOnlyString | UninitializedData
-        );
+        let loaded = matches!(s.kind(), Text | Data | ReadOnlyData | ReadOnlyDataWithRel | ReadOnlyString | UninitializedData);
         if !loaded || s.size() == 0 {
             continue;
         }
@@ -974,12 +972,7 @@ fn import(p: &mut Program, library: Option<String>, name: String) -> usize {
     idx
 }
 
-fn relocate_object(
-    f: &object::File,
-    p: &mut Program,
-    bases: &BTreeMap<usize, u64>,
-    clean: &dyn Fn(&str) -> String,
-) {
+fn relocate_object(f: &object::File, p: &mut Program, bases: &BTreeMap<usize, u64>, clean: &dyn Fn(&str) -> String) {
     // Slots for undefined symbols and GOT entries, in one synthetic segment.
     let undefined: BTreeMap<object::SymbolIndex, (String, bool)> = f
         .symbols()
@@ -1073,9 +1066,7 @@ fn relocate_object(
 
 fn elf_type(r: &object::Relocation) -> u32 {
     match r.flags() {
-        RelocationFlags::Elf { r_type, .. } => {
-            r_type.0
-        }
+        RelocationFlags::Elf { r_type, .. } => r_type.0,
         _ => u32::MAX,
     }
 }
@@ -1250,8 +1241,7 @@ fn eh_frame(f: &object::File, p: &mut Program) {
         }
     }
     // The linker describes the whole PLT with one entry; its stubs are found through calls.
-    let plt: Vec<(u64, u64)> =
-        p.sections.iter().filter(|s| s.name.starts_with(".plt") || s.name == ".iplt").map(|s| (s.addr, s.size)).collect();
+    let plt: Vec<(u64, u64)> = p.sections.iter().filter(|s| s.name.starts_with(".plt") || s.name == ".iplt").map(|s| (s.addr, s.size)).collect();
     for (a, n) in found {
         if a != 0 && !plt.iter().any(|&(b, m)| a >= b && a - b < m) {
             p.seed(a, None, Some(n), "unwind_table");
@@ -1317,11 +1307,7 @@ fn pdata(f: &object::File, p: &mut Program) {
             let word2 = p.read(at + 4, 4).unwrap_or(0);
             let unit = if p.arch == "aarch64" { 4u64 } else { 2u64 };
             let flag = word2 & 3;
-            let len = if flag != 0 {
-                ((word2 >> 2) & 0x7ff) * unit
-            } else {
-                p.read(base + word2, 4).map_or(0, |hdr| (hdr & 0x3ffff) * unit)
-            };
+            let len = if flag != 0 { ((word2 >> 2) & 0x7ff) * unit } else { p.read(base + word2, 4).map_or(0, |hdr| (hdr & 0x3ffff) * unit) };
             if len > 0 {
                 size = Some(len);
             }
@@ -1504,7 +1490,13 @@ pub(crate) fn parse_gopclntab(buf: &[u8], big: bool, text_fallback: u64) -> Vec<
     if ptr_size != 4 && ptr_size != 8 {
         return Vec::new();
     }
-    let ptr_at = |o: usize| -> Option<u64> { if ptr_size == 8 { u64_at(o) } else { u32_at(o).map(u64::from) } };
+    let ptr_at = |o: usize| -> Option<u64> {
+        if ptr_size == 8 {
+            u64_at(o)
+        } else {
+            u32_at(o).map(u64::from)
+        }
+    };
     let cstr_at = |o: usize| -> Option<String> {
         let tail = buf.get(o..)?;
         let n = tail.iter().take(512).position(|&c| c == 0)?;
@@ -1793,7 +1785,7 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes()); // personality_cnt
         buf.extend_from_slice(&28u32.to_le_bytes()); // index_section_offset
         buf.extend_from_slice(&3u32.to_le_bytes()); // index_count
-        // First-level index entries:
+                                                    // First-level index entries:
         buf.extend_from_slice(&0x1000u32.to_le_bytes());
         buf.extend_from_slice(&64u32.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());

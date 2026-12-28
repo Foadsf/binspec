@@ -178,7 +178,10 @@ fn detect_frameworks(m: &Model, out: &mut ImperativeUiResult) {
 
     // Pre-scan strings for ANSI/VT100 TUI sequences so `tui_detected` is known
     // before walking functions (independent of alphabetical function order).
-    let has_ansi_tui = m.strings.iter().map(|s| s.value.as_str())
+    let has_ansi_tui = m
+        .strings
+        .iter()
+        .map(|s| s.value.as_str())
         .chain(m.functions.iter().flat_map(|f| f.strings.iter().map(|s| s.as_str())))
         .any(string_has_tui_signal);
     if has_ansi_tui {
@@ -241,8 +244,7 @@ fn string_has_tui_signal(s: &str) -> bool {
         let cmd = after.as_bytes()[cmd_pos] as char;
         if matches!(cmd, 'H' | 'f')
             || (cmd == 'J' && (params == "2" || params == "3"))
-            || (matches!(cmd, 'h' | 'l')
-                && (params.contains("1049") || params.contains("47") || params.contains("1000") || params.contains("25")))
+            || (matches!(cmd, 'h' | 'l') && (params.contains("1049") || params.contains("47") || params.contains("1000") || params.contains("25")))
         {
             return true;
         }
@@ -339,11 +341,7 @@ fn win32_class_role(cls: &str, style: i64) -> Option<&'static str> {
 fn classify_widget_call<'a>(raw_name: &'a str, demangled: Option<&'a str>) -> Option<(&'static str, &'static str, usize)> {
     let probe = demangled.unwrap_or(raw_name);
     // Dear ImGui (C++ demangled or C wrapper `ImGui_*` / cimgui `ig*`)
-    if let Some(rest) = probe
-        .strip_prefix("ImGui::")
-        .or_else(|| raw_name.strip_prefix("ImGui_"))
-        .or_else(|| raw_name.strip_prefix("ig"))
-    {
+    if let Some(rest) = probe.strip_prefix("ImGui::").or_else(|| raw_name.strip_prefix("ImGui_")).or_else(|| raw_name.strip_prefix("ig")) {
         let method = rest.split('(').next().unwrap_or(rest);
         return match method {
             "Button" | "SmallButton" | "InvisibleButton" | "ArrowButton" => Some(("button", "Dear ImGui", 0)),
@@ -457,11 +455,7 @@ fn classify_widget_call<'a>(raw_name: &'a str, demangled: Option<&'a str>) -> Op
 
 fn is_begin_window_call(raw: &str, demangled: Option<&str>) -> Option<(&'static str, &'static str, usize)> {
     let probe = demangled.unwrap_or(raw);
-    if let Some(rest) = probe
-        .strip_prefix("ImGui::")
-        .or_else(|| raw.strip_prefix("ImGui_"))
-        .or_else(|| raw.strip_prefix("ig"))
-    {
+    if let Some(rest) = probe.strip_prefix("ImGui::").or_else(|| raw.strip_prefix("ImGui_")).or_else(|| raw.strip_prefix("ig")) {
         let method = rest.split('(').next().unwrap_or(rest);
         return match method {
             "Begin" => Some(("window", "Dear ImGui", 0)),
@@ -636,13 +630,7 @@ fn scan_ansi_and_tui_strings(f: &Function, out: &mut ImperativeUiResult, seq: &m
             }
             if parsed_pairs.len() >= 2 {
                 for (keys, action) in parsed_pairs {
-                    out.shortcuts.push(UiShortcut {
-                        keys,
-                        command_id: None,
-                        action: Some(action),
-                        handler: None,
-                        view: Some(f.name.clone()),
-                    });
+                    out.shortcuts.push(UiShortcut { keys, command_id: None, action: Some(action), handler: None, view: Some(f.name.clone()) });
                 }
             }
         }
@@ -653,13 +641,7 @@ fn scan_ansi_and_tui_strings(f: &Function, out: &mut ImperativeUiResult, seq: &m
             if hits.len() >= 2 {
                 found_tui_signal = true;
                 for (keys, action) in hits {
-                    out.shortcuts.push(UiShortcut {
-                        keys,
-                        command_id: None,
-                        action: Some(action),
-                        handler: None,
-                        view: Some(f.name.clone()),
-                    });
+                    out.shortcuts.push(UiShortcut { keys, command_id: None, action: Some(action), handler: None, view: Some(f.name.clone()) });
                 }
             }
         }
@@ -670,13 +652,7 @@ fn scan_ansi_and_tui_strings(f: &Function, out: &mut ImperativeUiResult, seq: &m
             if hits.len() >= 2 {
                 found_tui_signal = true;
                 for (keys, action) in hits {
-                    out.shortcuts.push(UiShortcut {
-                        keys,
-                        command_id: None,
-                        action: Some(action),
-                        handler: None,
-                        view: Some(f.name.clone()),
-                    });
+                    out.shortcuts.push(UiShortcut { keys, command_id: None, action: Some(action), handler: None, view: Some(f.name.clone()) });
                 }
             }
         }
@@ -732,7 +708,12 @@ fn parse_caret_meta_hints(line: &str) -> Vec<(String, String)> {
             let k = format!("Ctrl+{}", bytes[i + 1] as char);
             i += 3;
             Some(k)
-        } else if at_start && bytes[i] == b'M' && bytes[i + 1] == b'-' && bytes.get(i + 2).is_some_and(|b| b.is_ascii_alphanumeric()) && bytes.get(i + 3) == Some(&b' ') {
+        } else if at_start
+            && bytes[i] == b'M'
+            && bytes[i + 1] == b'-'
+            && bytes.get(i + 2).is_some_and(|b| b.is_ascii_alphanumeric())
+            && bytes.get(i + 3) == Some(&b' ')
+        {
             let k = format!("Alt+{}", (bytes[i + 2] as char).to_ascii_uppercase());
             i += 4;
             Some(k)
@@ -800,9 +781,7 @@ fn parse_word_key_hints(line: &str) -> Vec<(String, String)> {
     // Split on ` · `, ` • `, ` | `, or two+ spaces
     let normalized = line.replace(" · ", "  ").replace(" • ", "  ").replace(" | ", "  ");
     for raw_chunk in normalized.split("  ") {
-        let chunk = raw_chunk
-            .trim()
-            .trim_start_matches(|c: char| ('\u{2500}'..='\u{259f}').contains(&c) || c.is_whitespace());
+        let chunk = raw_chunk.trim().trim_start_matches(|c: char| ('\u{2500}'..='\u{259f}').contains(&c) || c.is_whitespace());
         if chunk.is_empty() {
             continue;
         }
@@ -913,12 +892,11 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
         let mut menu_items: Vec<UiMenuItem> = Vec::new();
         let mut var_widgets: BTreeMap<String, String> = BTreeMap::new();
 
-        let is_tui_input_fn = f.uses.iter().chain(&f.calls).any(|c| {
-            matches!(
-                norm_sym(c).as_str(),
-                "getch" | "wgetch" | "mvgetch" | "getchar" | "fgetc" | "read" | "poll" | "select"
-            )
-        });
+        let is_tui_input_fn = f
+            .uses
+            .iter()
+            .chain(&f.calls)
+            .any(|c| matches!(norm_sym(c).as_str(), "getch" | "wgetch" | "mvgetch" | "getchar" | "fgetc" | "read" | "poll" | "select"));
 
         #[allow(clippy::too_many_arguments)]
         fn walk_stmts(
@@ -941,13 +919,19 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                     }
                     Stmt::Assign { target, value } => {
                         let mut last_wid = None;
-                        walk_expr_ref(value, &mut |e| {
-                            if let Expr::Call(c) = e {
-                                if let Some(wid) = handle_call(c, None, f, demangled_by_name, out, active_views, finished_views, orphan_widgets, menu_items, seq) {
-                                    last_wid = Some(wid);
+                        walk_expr_ref(
+                            value,
+                            &mut |e| {
+                                if let Expr::Call(c) = e {
+                                    if let Some(wid) =
+                                        handle_call(c, None, f, demangled_by_name, out, active_views, finished_views, orphan_widgets, menu_items, seq)
+                                    {
+                                        last_wid = Some(wid);
+                                    }
                                 }
-                            }
-                        }, &mut |_| {});
+                            },
+                            &mut |_| {},
+                        );
                         if let (Expr::Var(vname), Some(wid)) = (target, last_wid) {
                             var_widgets.insert(vname.clone(), wid);
                         }
@@ -955,29 +939,33 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                     Stmt::If { condition, then, otherwise } => {
                         // Immediate-mode GUI pattern: `if (ImGui_Button("Save")) { save_file(); }`
                         let mut matched_imm = false;
-                        walk_expr_ref(condition, &mut |e| {
-                            if let Expr::Call(c) = e {
-                                if let Some(cn) = call_name(c) {
-                                    let dm = demangled_by_name.get(cn).copied();
-                                    if classify_widget_call(cn, dm).is_some() || is_begin_window_call(cn, dm).is_some() {
-                                        let handlers = all_action_calls(then);
-                                        let _ = handle_call(
-                                            c,
-                                            Some(&handlers),
-                                            f,
-                                            demangled_by_name,
-                                            out,
-                                            active_views,
-                                            finished_views,
-                                            orphan_widgets,
-                                            menu_items,
-                                            seq,
-                                        );
-                                        matched_imm = true;
+                        walk_expr_ref(
+                            condition,
+                            &mut |e| {
+                                if let Expr::Call(c) = e {
+                                    if let Some(cn) = call_name(c) {
+                                        let dm = demangled_by_name.get(cn).copied();
+                                        if classify_widget_call(cn, dm).is_some() || is_begin_window_call(cn, dm).is_some() {
+                                            let handlers = all_action_calls(then);
+                                            let _ = handle_call(
+                                                c,
+                                                Some(&handlers),
+                                                f,
+                                                demangled_by_name,
+                                                out,
+                                                active_views,
+                                                finished_views,
+                                                orphan_widgets,
+                                                menu_items,
+                                                seq,
+                                            );
+                                            matched_imm = true;
+                                        }
                                     }
                                 }
-                            }
-                        }, &mut |_| {});
+                            },
+                            &mut |_| {},
+                        );
 
                         // Decompiler-split immediate-mode GUI: `iVar1 = ImGui_Button("Save"); if (iVar1 != 0) { save_file(); }`
                         if !matched_imm {
@@ -1061,9 +1049,33 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                             }
                         }
 
-                        walk_stmts(then, f, demangled_by_name, out, active_views, finished_views, orphan_widgets, menu_items, var_widgets, is_tui_input_fn, seq);
+                        walk_stmts(
+                            then,
+                            f,
+                            demangled_by_name,
+                            out,
+                            active_views,
+                            finished_views,
+                            orphan_widgets,
+                            menu_items,
+                            var_widgets,
+                            is_tui_input_fn,
+                            seq,
+                        );
                         if !matched_imm || !otherwise.is_empty() {
-                            walk_stmts(otherwise, f, demangled_by_name, out, active_views, finished_views, orphan_widgets, menu_items, var_widgets, is_tui_input_fn, seq);
+                            walk_stmts(
+                                otherwise,
+                                f,
+                                demangled_by_name,
+                                out,
+                                active_views,
+                                finished_views,
+                                orphan_widgets,
+                                menu_items,
+                                var_widgets,
+                                is_tui_input_fn,
+                                seq,
+                            );
                         }
                     }
                     Stmt::Switch { cases, .. } => {
@@ -1084,11 +1096,35 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                             extract_key_cases(cases, f, out);
                         }
                         for c in cases {
-                            walk_stmts(&c.body, f, demangled_by_name, out, active_views, finished_views, orphan_widgets, menu_items, var_widgets, is_tui_input_fn, seq);
+                            walk_stmts(
+                                &c.body,
+                                f,
+                                demangled_by_name,
+                                out,
+                                active_views,
+                                finished_views,
+                                orphan_widgets,
+                                menu_items,
+                                var_widgets,
+                                is_tui_input_fn,
+                                seq,
+                            );
                         }
                     }
                     Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                        walk_stmts(body, f, demangled_by_name, out, active_views, finished_views, orphan_widgets, menu_items, var_widgets, is_tui_input_fn, seq);
+                        walk_stmts(
+                            body,
+                            f,
+                            demangled_by_name,
+                            out,
+                            active_views,
+                            finished_views,
+                            orphan_widgets,
+                            menu_items,
+                            var_widgets,
+                            is_tui_input_fn,
+                            seq,
+                        );
                     }
                     _ => {}
                 }
@@ -1128,9 +1164,7 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                 first_view.widgets.extend(orphan_widgets);
             } else {
                 seq += 1;
-                let is_tui = orphan_widgets
-                    .iter()
-                    .all(|w| matches!(w.framework_class.as_deref(), Some("ANSI" | "TuiBox" | "ncurses")));
+                let is_tui = orphan_widgets.iter().all(|w| matches!(w.framework_class.as_deref(), Some("ANSI" | "TuiBox" | "ncurses")));
                 out.views.push(UiView {
                     id: format!("view_{}_{}", f.name, seq),
                     name: f.name.clone(),
@@ -1153,12 +1187,7 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
     out
 }
 
-fn attach_event_to_widget(
-    views: &mut [UiView],
-    orphans: &mut [UiWidget],
-    wid: &str,
-    ev: UiEvent,
-) {
+fn attach_event_to_widget(views: &mut [UiView], orphans: &mut [UiWidget], wid: &str, ev: UiEvent) {
     fn walk_w(ws: &mut [UiWidget], wid: &str, ev: &UiEvent) -> bool {
         for w in ws {
             if w.id == wid {
@@ -1374,9 +1403,8 @@ fn handle_call(
             }
             return Some(wid);
         } else {
-            let name = title.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                if cls.is_empty() { format!("Window_{}", *seq) } else { cls.clone() }
-            });
+            let name =
+                title.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| if cls.is_empty() { format!("Window_{}", *seq) } else { cls.clone() });
             active_views.push(UiView {
                 id: format!("win_{}_{}", f.name, *seq),
                 name,
@@ -1465,11 +1493,8 @@ fn handle_call(
     if matches!(raw, "DialogBoxParamA" | "DialogBoxParamW" | "CreateDialogParamA" | "CreateDialogParamW") {
         out.frameworks.insert("Win32".into());
         out.gui_detected = true;
-        let target = c
-            .arguments
-            .get(1)
-            .and_then(|a| eval_text(a).or_else(|| eval_int(a).map(|id| format!("dialog_{id}"))))
-            .unwrap_or_else(|| "dialog".into());
+        let target =
+            c.arguments.get(1).and_then(|a| eval_text(a).or_else(|| eval_int(a).map(|id| format!("dialog_{id}")))).unwrap_or_else(|| "dialog".into());
         out.transitions.push(UiTransition {
             from_view: f.name.clone(),
             to_view: target,
@@ -1542,7 +1567,9 @@ fn handle_call(
                 c.arguments.get(2).and_then(eval_int),
                 c.arguments.get(3).and_then(eval_int),
             ) {
-                (Some(h), Some(w), Some(y), Some(x)) => Some(UiRect { x: x as i32, y: y as i32, width: w as i32, height: h as i32, units: "cells".into() }),
+                (Some(h), Some(w), Some(y), Some(x)) => {
+                    Some(UiRect { x: x as i32, y: y as i32, width: w as i32, height: h as i32, units: "cells".into() })
+                }
                 _ => None,
             };
             *seq += 1;
@@ -1616,19 +1643,13 @@ fn handle_call(
         "init_pair" => {
             out.frameworks.insert("ncurses".into());
             out.tui_detected = true;
-            if let (Some(id), Some(fg), Some(bg)) = (
-                c.arguments.first().and_then(eval_int),
-                c.arguments.get(1).and_then(eval_int),
-                c.arguments.get(2).and_then(eval_int),
-            ) {
+            if let (Some(id), Some(fg), Some(bg)) =
+                (c.arguments.first().and_then(eval_int), c.arguments.get(1).and_then(eval_int), c.arguments.get(2).and_then(eval_int))
+            {
                 let mut attrs = BTreeMap::new();
                 attrs.insert("fg".into(), fg.to_string());
                 attrs.insert("bg".into(), bg.to_string());
-                out.styles.push(UiStyle {
-                    name: format!("curses_pair_{id}"),
-                    kind: "tui_color_pair".into(),
-                    attributes: attrs,
-                });
+                out.styles.push(UiStyle { name: format!("curses_pair_{id}"), kind: "tui_color_pair".into(), attributes: attrs });
             }
             return None;
         }

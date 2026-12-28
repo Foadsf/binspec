@@ -126,10 +126,14 @@ fn role(c: &Component, classes: &Classes) -> &'static str {
     if let Some(r) = line.iter().find_map(|n| role_of_name(n)) {
         return r;
     }
-    let visible = classes.is_a(&c.class, "tcontrol").unwrap_or_else(|| {
-        ["Width", "Height", "Size.Width", "Position.X", "Align"].iter().any(|n| c.get(n).is_some())
-    });
-    if visible { "custom" } else { "component" }
+    let visible = classes
+        .is_a(&c.class, "tcontrol")
+        .unwrap_or_else(|| ["Width", "Height", "Size.Width", "Position.X", "Align"].iter().any(|n| c.get(n).is_some()));
+    if visible {
+        "custom"
+    } else {
+        "component"
+    }
 }
 
 fn colour_value(name: &str) -> Option<u32> {
@@ -167,7 +171,11 @@ fn colour(v: &Value) -> Option<(String, Option<String>)> {
         Value::Int(n) => {
             let n = *n as u32;
             // Colours with a high byte come from the system's settings or a palette.
-            if n >> 24 == 0 { Some((rgb(n), Some(rgb(n)))) } else { Some((format!("${n:08x}"), None)) }
+            if n >> 24 == 0 {
+                Some((rgb(n), Some(rgb(n))))
+            } else {
+                Some((format!("${n:08x}"), None))
+            }
         }
         _ => None,
     }
@@ -203,7 +211,11 @@ fn describe_binary(b: &[u8]) -> String {
 }
 
 fn number(r: f64) -> String {
-    if r == r.trunc() && r.abs() < 1e15 { format!("{r:.0}") } else { format!("{r}") }
+    if r == r.trunc() && r.abs() < 1e15 {
+        format!("{r:.0}")
+    } else {
+        format!("{r}")
+    }
 }
 
 fn list(items: &[String]) -> String {
@@ -445,8 +457,19 @@ impl Builder<'_> {
             let low = name.to_ascii_lowercase();
             let placed = matches!(
                 low.as_str(),
-                "caption" | "left" | "top" | "width" | "height" | "clientwidth" | "clientheight" | "shortcut" | "color"
-                    | "position.x" | "position.y" | "size.width" | "size.height"
+                "caption"
+                    | "left"
+                    | "top"
+                    | "width"
+                    | "height"
+                    | "clientwidth"
+                    | "clientheight"
+                    | "shortcut"
+                    | "color"
+                    | "position.x"
+                    | "position.y"
+                    | "size.width"
+                    | "size.height"
             );
             if placed || is_event(name, value) || low.starts_with("font.") {
                 continue;
@@ -497,7 +520,8 @@ impl Builder<'_> {
     }
 
     fn bounds(c: &Component) -> Option<UiRect> {
-        let get = |names: [&str; 2]| names.iter().find_map(|n| c.get(n)).and_then(Value::as_int).map(|n| n.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        let get =
+            |names: [&str; 2]| names.iter().find_map(|n| c.get(n)).and_then(Value::as_int).map(|n| n.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
         let (width, height) = (get(["Width", "Size.Width"]), get(["Height", "Size.Height"]));
         if width.is_none() && height.is_none() {
             return None;
@@ -694,7 +718,11 @@ fn framework(c: &Component, cpp: bool) -> &'static str {
     if c.get("LCLVersion").is_some() {
         "Lazarus LCL"
     } else if any(c, &["FormFactor.Width", "FormFactor.Devices", "Size.PlatformDefault", "Size.Width", "Position.X"]) {
-        if cpp { "C++Builder FireMonkey" } else { "Delphi FireMonkey" }
+        if cpp {
+            "C++Builder FireMonkey"
+        } else {
+            "Delphi FireMonkey"
+        }
     } else if cpp {
         "C++Builder VCL"
     } else {
@@ -813,29 +841,69 @@ mod tests {
 
     #[test]
     fn a_form_with_controls_menu_and_action() {
-        let button = component("TButton", "Button1", &[place(8, 9, 75, 25), vec![
-            ("Caption", text("&Run && go")), ("Hint", text("Starts")), ("TabOrder", int(2)), ("Enabled", vec![8]), ("OnClick", ident("Button1Click")),
-        ]].concat(), &[]);
-        let group = component("TRadioGroup", "Units", &[place(8, 40, 100, 60), vec![
-            ("Caption", text("Units")), ("ItemIndex", int(1)), ("Items.Strings", strings(&["SI", "&English"])),
-        ]].concat(), &[]);
-        let save = component("TMenuItem", "Save1", &[("Caption", text("&Save")), ("ShortCut", int(0x4053)), ("Checked", vec![9]), ("OnClick", ident("Save1Click"))], &[]);
+        let button = component(
+            "TButton",
+            "Button1",
+            &[
+                place(8, 9, 75, 25),
+                vec![
+                    ("Caption", text("&Run && go")),
+                    ("Hint", text("Starts")),
+                    ("TabOrder", int(2)),
+                    ("Enabled", vec![8]),
+                    ("OnClick", ident("Button1Click")),
+                ],
+            ]
+            .concat(),
+            &[],
+        );
+        let group = component(
+            "TRadioGroup",
+            "Units",
+            &[place(8, 40, 100, 60), vec![("Caption", text("Units")), ("ItemIndex", int(1)), ("Items.Strings", strings(&["SI", "&English"]))]]
+                .concat(),
+            &[],
+        );
+        let save = component(
+            "TMenuItem",
+            "Save1",
+            &[("Caption", text("&Save")), ("ShortCut", int(0x4053)), ("Checked", vec![9]), ("OnClick", ident("Save1Click"))],
+            &[],
+        );
         let line = component("TMenuItem", "N1", &[("Caption", text("-"))], &[]);
         let quit = component("TMenuItem", "Quit1", &[("Action", ident("DoQuit"))], &[]);
         let file = component("TMenuItem", "File1", &[("Caption", text("&File"))], &[save, line, quit]);
         let menu = component("TMainMenu", "MainMenu1", &[("Left", int(1)), ("Top", int(2))], &[file]);
-        let act = component("TAction", "DoQuit", &[("Caption", text("E&xit")), ("ShortCut", int(0x8073)), ("OnExecute", ident("DoQuitExecute"))], &[]);
+        let act =
+            component("TAction", "DoQuit", &[("Caption", text("E&xit")), ("ShortCut", int(0x8073)), ("OnExecute", ident("DoQuitExecute"))], &[]);
         let acts = component("TActionList", "ActionList1", &[("Left", int(1))], &[act]);
-        let f = form(component("TMain", "Main", &[
-            ("Left", int(5)), ("Top", int(6)), ("BorderStyle", ident("bsDialog")), ("Caption", text("Main window")),
-            ("ClientHeight", int(200)), ("ClientWidth", int(300)), ("Color", ident("clBtnFace")), ("Font.Height", int(-11)),
-            ("Font.Name", text("Tahoma")), ("Font.Color", int(0x0000ff)), ("Font.Style", [vec![11], short("fsBold"), vec![0]].concat()),
-            ("PixelsPerInch", int(96)), ("OnCreate", ident("FormCreate")),
-        ], &[button, group, menu, acts]));
-        let ui = read(&[f], vec![
-            class("TMain", "TForm", &[("button1click", 0x2000), ("FormCreate", 0x3000)]),
-            class("TForm", "TCustomForm", &[("DoQuitExecute", 0x4000)]),
-        ]);
+        let f = form(component(
+            "TMain",
+            "Main",
+            &[
+                ("Left", int(5)),
+                ("Top", int(6)),
+                ("BorderStyle", ident("bsDialog")),
+                ("Caption", text("Main window")),
+                ("ClientHeight", int(200)),
+                ("ClientWidth", int(300)),
+                ("Color", ident("clBtnFace")),
+                ("Font.Height", int(-11)),
+                ("Font.Name", text("Tahoma")),
+                ("Font.Color", int(0x0000ff)),
+                ("Font.Style", [vec![11], short("fsBold"), vec![0]].concat()),
+                ("PixelsPerInch", int(96)),
+                ("OnCreate", ident("FormCreate")),
+            ],
+            &[button, group, menu, acts],
+        ));
+        let ui = read(
+            &[f],
+            vec![
+                class("TMain", "TForm", &[("button1click", 0x2000), ("FormCreate", 0x3000)]),
+                class("TForm", "TCustomForm", &[("DoQuitExecute", 0x4000)]),
+            ],
+        );
 
         assert_eq!(ui.frameworks.iter().collect::<Vec<_>>(), ["Delphi VCL"]);
         let v = &ui.views[0];
@@ -879,7 +947,10 @@ mod tests {
         let changed = [vec![0xf1], component("TEdit", "Edit1", &[("Text", text("y"))], &[])].concat();
         let placed = [vec![0xf4], component("TPick", "Pick1", &[("Left", int(4))], &[changed])].concat();
         let derived = form([vec![0xf1], component("TDerived", "Derived", &[("Caption", text("Derived"))], &[moved, placed])].concat());
-        let ui = read(&[derived, base, frame], vec![class("TDerived", "TBase", &[]), class("TBase", "TForm", &[]), class("TPick", "TFrame", &[]), class("TFrame", "TCustomFrame", &[])]);
+        let ui = read(
+            &[derived, base, frame],
+            vec![class("TDerived", "TBase", &[]), class("TBase", "TForm", &[]), class("TPick", "TFrame", &[]), class("TFrame", "TCustomFrame", &[])],
+        );
         assert!(ui.notes.is_empty(), "{:?}", ui.notes);
         let v = &ui.views[0];
         assert_eq!((v.title.as_deref(), v.bounds.as_ref().unwrap().width), (Some("Derived"), 90));
@@ -915,7 +986,12 @@ mod tests {
 
     #[test]
     fn frameworks_are_told_apart() {
-        let fmx = component("TButton", "Button1", &[("Position.X", int(4)), ("Position.Y", int(5)), ("Size.Width", int(80)), ("Size.Height", int(22)), ("Text", text("Go"))], &[]);
+        let fmx = component(
+            "TButton",
+            "Button1",
+            &[("Position.X", int(4)), ("Position.Y", int(5)), ("Size.Width", int(80)), ("Size.Height", int(22)), ("Text", text("Go"))],
+            &[],
+        );
         let fmx = form(component("TForm1", "Form1", &[("Caption", text("a")), ("ClientWidth", int(100))], &[fmx]));
         let lcl = form(component("TForm2", "Form2", &[("Caption", text("b")), ("LCLVersion", text("3.0.0.3"))], &[]));
         let ui = read(&[fmx, lcl], Vec::new());

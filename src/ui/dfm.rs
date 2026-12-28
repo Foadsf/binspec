@@ -90,8 +90,8 @@ impl Value<'_> {
 /// Text in the code page of the program's author: UTF-8 if it is valid, else Windows-1252.
 pub(crate) fn decode(b: &[u8]) -> String {
     const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•',
-        '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—',
+        '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
     ];
     match std::str::from_utf8(b) {
         Ok(s) => s.to_string(),
@@ -107,7 +107,11 @@ fn extended(b: &[u8; 10]) -> f64 {
     let value = if mantissa == 0 {
         0.0
     } else if exponent == 0x7fff {
-        if mantissa << 1 == 0 { f64::INFINITY } else { f64::NAN }
+        if mantissa << 1 == 0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        }
     } else {
         // Powers of two are built from their bits: `powi` may differ between platforms.
         let mut n = (exponent.max(1) - 16383 - 63).clamp(-2200, 2200);
@@ -119,7 +123,11 @@ fn extended(b: &[u8; 10]) -> f64 {
         }
         v
     };
-    if top & 0x8000 != 0 { -value } else { value }
+    if top & 0x8000 != 0 {
+        -value
+    } else {
+        value
+    }
 }
 
 struct Reader<'a, 'b> {

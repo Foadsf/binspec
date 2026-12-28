@@ -71,11 +71,7 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
     let specs = Specs::open()?;
     let loaded = if o.data_only { Loaded::Data } else { image::load(data, &specs, &o.job.options())? };
     let mut m = Model { sha256: o.job.sha256.clone(), size: data.len() as u64, ..empty_model() };
-    let bundle = if o.bundle && !o.job.path.is_empty() {
-        Some(crate::ui::bundle::scan_bundle(std::path::Path::new(&o.job.path)))
-    } else {
-        None
-    };
+    let bundle = if o.bundle && !o.job.path.is_empty() { Some(crate::ui::bundle::scan_bundle(std::path::Path::new(&o.job.path))) } else { None };
 
     // Native JVM `.class` / `.jar` bytecode lifter (before generic archive/data fallback)
     if !o.data_only && (crate::jvm::is_jvm_class(data) || crate::jvm::is_jar_archive(data)) {
@@ -97,10 +93,7 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
                 m.security = crate::security::audit(data, &m);
                 m.protocols = crate::protocols::extract(data);
                 if let Some(fw) = crate::firmware::parse_container(data) {
-                    m.diagnostics.push(format!(
-                        "{} firmware image detected; pass --arch (for example --arch arm-cortex) to analyse",
-                        fw.format
-                    ));
+                    m.diagnostics.push(format!("{} firmware image detected; pass --arch (for example --arch arm-cortex) to analyse", fw.format));
                 } else if m.ui.is_none() && m.protocols.is_none() {
                     m.diagnostics.push("not a recognised program; use --arch (and --base) if this is raw machine code".into());
                 }
@@ -313,19 +306,9 @@ fn refine_callgraph_signatures(m: &mut Model) {
             if f.declared.is_some() || !is_weak_type(&f.returns) || f.body.is_empty() {
                 continue;
             }
-            let var_types: BTreeMap<&str, &str> = f
-                .parameters
-                .iter()
-                .chain(&f.locals)
-                .map(|v| (v.name.as_str(), v.ty.as_str()))
-                .collect();
+            let var_types: BTreeMap<&str, &str> = f.parameters.iter().chain(&f.locals).map(|v| (v.name.as_str(), v.ty.as_str())).collect();
             let mut inferred: BTreeSet<String> = BTreeSet::new();
-            fn collect_returns(
-                stmts: &[Stmt],
-                var_types: &BTreeMap<&str, &str>,
-                fn_returns: &BTreeMap<String, String>,
-                out: &mut BTreeSet<String>,
-            ) {
+            fn collect_returns(stmts: &[Stmt], var_types: &BTreeMap<&str, &str>, fn_returns: &BTreeMap<String, String>, out: &mut BTreeSet<String>) {
                 for s in stmts {
                     match s {
                         Stmt::Return(Some(e)) => {
@@ -361,36 +344,23 @@ fn refine_callgraph_signatures(m: &mut Model) {
     }
 
     // Pass 2: Unanimous call-site parameter type propagation into stripped callees.
-    let fn_returns: BTreeMap<String, String> = m
-        .functions
-        .iter()
-        .filter(|f| !is_weak_type(&f.returns))
-        .map(|f| (f.name.clone(), f.returns.clone()))
-        .collect();
+    let fn_returns: BTreeMap<String, String> =
+        m.functions.iter().filter(|f| !is_weak_type(&f.returns)).map(|f| (f.name.clone(), f.returns.clone())).collect();
     let mut arg_votes: BTreeMap<(String, usize), BTreeSet<String>> = BTreeMap::new();
     for caller in &m.functions {
         if caller.body.is_empty() {
             continue;
         }
-        let var_types: BTreeMap<&str, &str> = caller
-            .parameters
-            .iter()
-            .chain(&caller.locals)
-            .map(|v| (v.name.as_str(), v.ty.as_str()))
-            .collect();
-        walk_ref(
-            &caller.body,
-            &mut |_| {},
-            &mut |c| {
-                if let Target::Function(callee) = &c.target {
-                    for (idx, arg) in c.arguments.iter().enumerate() {
-                        if let Some(ty) = infer_expr_type(arg, &var_types, &fn_returns) {
-                            arg_votes.entry((callee.clone(), idx)).or_default().insert(ty);
-                        }
+        let var_types: BTreeMap<&str, &str> = caller.parameters.iter().chain(&caller.locals).map(|v| (v.name.as_str(), v.ty.as_str())).collect();
+        walk_ref(&caller.body, &mut |_| {}, &mut |c| {
+            if let Target::Function(callee) = &c.target {
+                for (idx, arg) in c.arguments.iter().enumerate() {
+                    if let Some(ty) = infer_expr_type(arg, &var_types, &fn_returns) {
+                        arg_votes.entry((callee.clone(), idx)).or_default().insert(ty);
                     }
                 }
-            },
-        );
+            }
+        });
     }
     for f in &mut m.functions {
         if f.declared.is_some() {
@@ -453,7 +423,13 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             }
         }
     }
-    pool.tell(d.thunks.iter().map(|(&a, t)| Known { addr: a, noreturn: d.noreturn.contains(&a), thumb: None, like: externals.get(t).copied(), declare: None }));
+    pool.tell(d.thunks.iter().map(|(&a, t)| Known {
+        addr: a,
+        noreturn: d.noreturn.contains(&a),
+        thumb: None,
+        like: externals.get(t).copied(),
+        declare: None,
+    }));
     d.known.extend(d.thunks.keys());
 
     let wanted: Option<BTreeSet<u64>> = (!o.only.is_empty()).then(|| {
@@ -462,7 +438,11 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             .iter()
             .flat_map(|w| match by_name(w) {
                 v if !v.is_empty() => v,
-                _ => crate::parse_number(w.trim_start_matches("fn_")).ok().or(u64::from_str_radix(w.trim_start_matches("fn_"), 16).ok()).into_iter().collect(),
+                _ => crate::parse_number(w.trim_start_matches("fn_"))
+                    .ok()
+                    .or(u64::from_str_radix(w.trim_start_matches("fn_"), 16).ok())
+                    .into_iter()
+                    .collect(),
             })
             .collect()
     });
@@ -479,8 +459,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     d.known.extend(p.seeds.keys());
     d.known.extend(&pending);
     pool.tell(d.known.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
-    let extra_types: BTreeSet<String> =
-        info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
+    let extra_types: BTreeSet<String> = info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     let mut limited = false;
     let mut weak_done = false;
     let mut callees_done = false;
@@ -506,7 +485,10 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                 report(*completed_count, *completed_count + queued.len());
                 let mut fresh: BTreeMap<u64, Option<bool>> = BTreeMap::new();
                 let mut now_noreturn = BTreeSet::new();
-                if out.thunk && out.calls.len() == 1 && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none())) {
+                if out.thunk
+                    && out.calls.len() == 1
+                    && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none()))
+                {
                     d.thunks.insert(out.addr, out.calls[0].0);
                 }
                 for &(t, thumb) in &out.calls {
@@ -670,97 +652,106 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             run_stream(&mut pool, d, init_more, false, &mut completed_count, &mut applied_nr, &mut applied_jumps);
         }
     } else {
-    // Bounded wave discovery when `--function` or `--max-functions` constrains the subset.
-    for _ in 0..64 {
-        if d.done.len() + pending.len() > o.max_functions {
-            let keep = o.max_functions.saturating_sub(d.done.len());
-            pending = pending.into_iter().filter(|a| !d.done.contains_key(a)).take(keep).collect();
-            limited = true;
-        }
-        let batch: Vec<u64> = pending.iter().copied().collect();
-        let of = batch.len();
-        let outs = pool.run(&batch, false, &|n| report(n, of));
-        pending.clear();
+        // Bounded wave discovery when `--function` or `--max-functions` constrains the subset.
+        for _ in 0..64 {
+            if d.done.len() + pending.len() > o.max_functions {
+                let keep = o.max_functions.saturating_sub(d.done.len());
+                pending = pending.into_iter().filter(|a| !d.done.contains_key(a)).take(keep).collect();
+                limited = true;
+            }
+            let batch: Vec<u64> = pending.iter().copied().collect();
+            let of = batch.len();
+            let outs = pool.run(&batch, false, &|n| report(n, of));
+            pending.clear();
 
-        let mut fresh: BTreeMap<u64, Option<bool>> = BTreeMap::new();
-        let mut now_noreturn = BTreeSet::new();
-        for out in outs {
-            if out.thunk && out.calls.len() == 1 && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none())) {
-                d.thunks.insert(out.addr, out.calls[0].0);
+            let mut fresh: BTreeMap<u64, Option<bool>> = BTreeMap::new();
+            let mut now_noreturn = BTreeSet::new();
+            for out in outs {
+                if out.thunk
+                    && out.calls.len() == 1
+                    && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none()))
+                {
+                    d.thunks.insert(out.addr, out.calls[0].0);
+                }
+                for &(t, thumb) in &out.calls {
+                    let t = p.aliases.get(&t).copied().unwrap_or(t);
+                    if !d.known.contains(&t) && p.is_code(t) {
+                        fresh.entry(t).or_insert(thumb);
+                    }
+                }
+                if out.noreturn && out.error.is_none() && d.noreturn.insert(out.addr) {
+                    now_noreturn.insert(out.addr);
+                    now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
+                }
+                let mut out = out;
+                let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
+                d.done.insert(out.addr, Found { out, lifted });
             }
-            for &(t, thumb) in &out.calls {
-                let t = p.aliases.get(&t).copied().unwrap_or(t);
-                if !d.known.contains(&t) && p.is_code(t) {
-                    fresh.entry(t).or_insert(thumb);
+            // `main` is only passed as a pointer to the C runtime's start routine.
+            for &e in &p.entries {
+                for a in code_pointers(d.done.get(&e), p) {
+                    if !d.known.contains(&a) {
+                        fresh.entry(a).or_insert(None);
+                    }
                 }
             }
-            if out.noreturn && out.error.is_none() && d.noreturn.insert(out.addr) {
-                now_noreturn.insert(out.addr);
-                now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
-            }
-            let mut out = out;
-            let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
-            d.done.insert(out.addr, Found { out, lifted });
-        }
-        // `main` is only passed as a pointer to the C runtime's start routine.
-        for &e in &p.entries {
-            for a in code_pointers(d.done.get(&e), p) {
-                if !d.known.contains(&a) {
-                    fresh.entry(a).or_insert(None);
+            if fresh.is_empty() && now_noreturn.is_empty() && !weak_done {
+                // Pointers into code that no known function covers: callbacks and method tables.
+                weak_done = true;
+                // Start and largest end so far, as functions can enclose others.
+                let mut covered: Vec<(u64, u64)> = Vec::new();
+                for f in d.done.values() {
+                    let size = p.seeds.get(&f.out.addr).and_then(|s| s.size).unwrap_or(0);
+                    let end = f.out.end.max(f.out.addr.saturating_add(size)).max(covered.last().map_or(0, |c| c.1));
+                    covered.push((f.out.addr, end));
+                }
+                let inside = |a: u64| {
+                    let i = covered.partition_point(|c| c.0 <= a);
+                    i > 0 && a < covered[i - 1].1
+                };
+                let mut weak: BTreeSet<u64> = p.pointers.iter().copied().filter(|a| p.is_code(*a)).collect();
+                for f in d.done.values() {
+                    weak.extend(code_pointers(Some(f), p));
+                }
+                for a in weak {
+                    if !d.known.contains(&a) && !inside(a) {
+                        fresh.insert(a, None);
+                    }
                 }
             }
-        }
-        if fresh.is_empty() && now_noreturn.is_empty() && !weak_done {
-            // Pointers into code that no known function covers: callbacks and method tables.
-            weak_done = true;
-            // Start and largest end so far, as functions can enclose others.
-            let mut covered: Vec<(u64, u64)> = Vec::new();
+            pool.tell(fresh.iter().map(|(&a, &t)| Known {
+                addr: a,
+                noreturn: false,
+                thumb: t.or(p.thumb.get(&a).copied()),
+                like: None,
+                declare: None,
+            }));
+            pool.tell(now_noreturn.iter().map(|&a| Known { addr: a, noreturn: true, thumb: None, like: None, declare: None }));
+            d.known.extend(fresh.keys());
+            // Functions that were read with outdated knowledge are read again.
             for f in d.done.values() {
-                let size = p.seeds.get(&f.out.addr).and_then(|s| s.size).unwrap_or(0);
-                let end = f.out.end.max(f.out.addr.saturating_add(size)).max(covered.last().map_or(0, |c| c.1));
-                covered.push((f.out.addr, end));
-            }
-            let inside = |a: u64| {
-                let i = covered.partition_point(|c| c.0 <= a);
-                i > 0 && a < covered[i - 1].1
-            };
-            let mut weak: BTreeSet<u64> = p.pointers.iter().copied().filter(|a| p.is_code(*a)).collect();
-            for f in d.done.values() {
-                weak.extend(code_pointers(Some(f), p));
-            }
-            for a in weak {
-                if !d.known.contains(&a) && !inside(a) {
-                    fresh.insert(a, None);
+                let again = f.out.calls.iter().any(|c| now_noreturn.contains(&c.0)) || f.out.jumps.iter().any(|j| fresh.contains_key(j));
+                if again {
+                    pending.insert(f.out.addr);
                 }
             }
-        }
-        pool.tell(fresh.iter().map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(p.thumb.get(&a).copied()), like: None, declare: None }));
-        pool.tell(now_noreturn.iter().map(|&a| Known { addr: a, noreturn: true, thumb: None, like: None, declare: None }));
-        d.known.extend(fresh.keys());
-        // Functions that were read with outdated knowledge are read again.
-        for f in d.done.values() {
-            let again = f.out.calls.iter().any(|c| now_noreturn.contains(&c.0)) || f.out.jumps.iter().any(|j| fresh.contains_key(j));
-            if again {
-                pending.insert(f.out.addr);
+            if wanted.is_none() && !limited {
+                pending.extend(fresh.keys());
+            }
+            if let (true, Some(w)) = (!callees_done, &wanted) {
+                // What the selected functions call decides on arguments and results.
+                callees_done = true;
+                let calls = w.iter().filter_map(|a| d.done.get(a)).flat_map(|f| f.out.calls.iter().map(|c| c.0));
+                let calls = calls.map(|t| p.aliases.get(&t).copied().unwrap_or(t));
+                pending.extend(calls.filter(|t| p.is_code(*t) && !d.done.contains_key(t) && !d.thunks.contains_key(t)));
+            }
+            if pending.is_empty() {
+                if weak_done || limited || wanted.is_some() {
+                    break;
+                }
+                weak_done = false;
             }
         }
-        if wanted.is_none() && !limited {
-            pending.extend(fresh.keys());
-        }
-        if let (true, Some(w)) = (!callees_done, &wanted) {
-            // What the selected functions call decides on arguments and results.
-            callees_done = true;
-            let calls = w.iter().filter_map(|a| d.done.get(a)).flat_map(|f| f.out.calls.iter().map(|c| c.0));
-            let calls = calls.map(|t| p.aliases.get(&t).copied().unwrap_or(t));
-            pending.extend(calls.filter(|t| p.is_code(*t) && !d.done.contains_key(t) && !d.thunks.contains_key(t)));
-        }
-        if pending.is_empty() {
-            if weak_done || limited || wanted.is_some() {
-                break;
-            }
-            weak_done = false;
-        }
-    }
     }
     repair_signatures(&mut pool, info, p, d);
     if show {
@@ -811,8 +802,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
 /// the callee reads, and a function that ends in a jump to another returns what that one returns.
 fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Discovery) {
     let externals: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
-    let extra_types: BTreeSet<String> =
-        info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
+    let extra_types: BTreeSet<String> = info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     // Calls that were read again already; whatever they lack now cannot be found.
     let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
     // Functions that were too much for the decompiler with the new declarations.
@@ -843,13 +833,19 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             );
         }
         let short = |callee: u64| -> Vec<u64> {
-            let Some(l) = d.done.get(&callee).and_then(|f| f.lifted.as_ref()).filter(|_| !info.functions.contains_key(&callee)) else { return Vec::new() };
+            let Some(l) = d.done.get(&callee).and_then(|f| f.lifted.as_ref()).filter(|_| !info.functions.contains_key(&callee)) else {
+                return Vec::new();
+            };
             let calls = sites.get(&callee).into_iter().flatten();
             calls.filter(|c| c.2 < l.parameters.len() && c.0 != callee && !tried.contains(&(c.0, callee))).map(|c| c.0).collect()
         };
         // A function that is nothing but a jump may get there through a register.
         let ends = |f: &Found| -> Vec<u64> {
-            if f.out.tails.is_empty() && f.out.thunk { f.out.calls.iter().map(|c| c.0).collect() } else { f.out.tails.clone() }
+            if f.out.tails.is_empty() && f.out.thunk {
+                f.out.calls.iter().map(|c| c.0).collect()
+            } else {
+                f.out.tails.clone()
+            }
         };
         // The parameters of these are not final: arguments they only pass on are still missing.
         let open: BTreeSet<u64> = d.done.keys().flat_map(|&a| short(a)).collect();
@@ -1002,7 +998,11 @@ fn ram_address(name: &str) -> Option<u64> {
     let i = name.find("Ram")?;
     let (prefix, digits) = (&name[..i], &name[i + 3..]);
     let ok = prefix.len() <= 8 && prefix.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && digits.len() >= 4;
-    if ok { u64::from_str_radix(digits, 16).ok() } else { None }
+    if ok {
+        u64::from_str_radix(digits, 16).ok()
+    } else {
+        None
+    }
 }
 
 struct Resolver<'a> {
@@ -1229,7 +1229,8 @@ fn constants(p: &Program, at: &BTreeSet<u64>) -> Vec<Constant> {
 }
 
 /// C runtime routines that are handed `main`, and the position of that argument.
-const START: &[(&str, usize)] = &[("__libc_start_main", 0), ("__uClibc_main", 0), ("__libc_start1", 4), ("__libc_start1_gcrt", 4), ("__libc_init", 2)];
+const START: &[(&str, usize)] =
+    &[("__libc_start_main", 0), ("__uClibc_main", 0), ("__libc_start1", 4), ("__libc_start1_gcrt", 4), ("__libc_init", 2)];
 
 /// True only when every indirect call in `body` (at least one) targets a plain function pointer
 /// rather than a computed jump-table address (including through a local variable).
@@ -1278,13 +1279,17 @@ fn is_simple_indirect_tail_call(body: &[Stmt]) -> bool {
         let before = computed_vars.len();
         for (v, val) in &assigns {
             let mut uses_computed = false;
-            walk_expr_ref(val, &mut |x| {
-                if let Expr::Var(n) = x {
-                    if computed_vars.contains(n) {
-                        uses_computed = true;
+            walk_expr_ref(
+                val,
+                &mut |x| {
+                    if let Expr::Var(n) = x {
+                        if computed_vars.contains(n) {
+                            uses_computed = true;
+                        }
                     }
-                }
-            }, &mut |_| {});
+                },
+                &mut |_| {},
+            );
             if uses_computed {
                 computed_vars.insert(v.clone());
             }
@@ -1380,9 +1385,7 @@ fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>, Vec<String>)> {
     let mut rtti_by_suffix: BTreeMap<String, u64> = BTreeMap::new();
     for (&addr, (name, _)) in &p.objects {
         if let Some(suffix) = name.strip_prefix("_ZTI").or_else(|| name.strip_prefix("__ZTI")) {
-            let clean = demangle(name)
-                .map(|d| d.strip_prefix("typeinfo for ").unwrap_or(&d).to_string())
-                .unwrap_or_else(|| name.clone());
+            let clean = demangle(name).map(|d| d.strip_prefix("typeinfo for ").unwrap_or(&d).to_string()).unwrap_or_else(|| name.clone());
             rtti_names.insert(addr, clean);
             rtti_by_suffix.insert(suffix.to_string(), addr);
         }
@@ -1401,11 +1404,8 @@ fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>, Vec<String>)> {
         let is_itanium = raw.starts_with("_ZTV") || raw.starts_with("__ZTV");
         let class = demangle(&raw)
             .map(|d| {
-                let s = d
-                    .strip_prefix("vtable for ")
-                    .or_else(|| d.strip_suffix("::`vftable'"))
-                    .or_else(|| d.strip_suffix("::'vftable'"))
-                    .unwrap_or(&d);
+                let s =
+                    d.strip_prefix("vtable for ").or_else(|| d.strip_suffix("::`vftable'")).or_else(|| d.strip_suffix("::'vftable'")).unwrap_or(&d);
                 s.strip_prefix("const ").unwrap_or(s).to_string()
             })
             .unwrap_or_else(|| raw.clone());
@@ -1413,11 +1413,7 @@ fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>, Vec<String>)> {
             let rtti_ptr = p
                 .read(addr.saturating_add(ptr as u64), ptr)
                 .filter(|&a| a != 0 && rtti_names.contains_key(&a))
-                .or_else(|| {
-                    raw.strip_prefix("_ZTV")
-                        .or_else(|| raw.strip_prefix("__ZTV"))
-                        .and_then(|suf| rtti_by_suffix.get(suf).copied())
-                });
+                .or_else(|| raw.strip_prefix("_ZTV").or_else(|| raw.strip_prefix("__ZTV")).and_then(|suf| rtti_by_suffix.get(suf).copied()));
             rtti_ptr.map(|a| rtti_bases(p, a, ptr, &rtti_names)).unwrap_or_default()
         } else {
             Vec::new()
@@ -1480,24 +1476,12 @@ fn is_runtime_boilerplate(name: &str) -> bool {
     if EXACT.contains(&name) {
         return true;
     }
-    const PREFIXES: &[&str] = &[
-        "__scrt_",
-        "_RTC_",
-        "__GSHandlerCheck",
-        "__mingw_",
-        "__dyn_tls_",
-        "__x86.get_pc_thunk.",
-        "__crt_",
-        "__vcrt_",
-    ];
+    const PREFIXES: &[&str] = &["__scrt_", "_RTC_", "__GSHandlerCheck", "__mingw_", "__dyn_tls_", "__x86.get_pc_thunk.", "__crt_", "__vcrt_"];
     PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 fn classify_static_pattern(f: &Function) -> Option<&'static str> {
-    if f.entry_point
-        && f.name != "main"
-        && f.uses.iter().any(|u| matches!(u.as_str(), "__libc_start_main" | "__uClibc_main" | "__libc_start1"))
-    {
+    if f.entry_point && f.name != "main" && f.uses.iter().any(|u| matches!(u.as_str(), "__libc_start_main" | "__uClibc_main" | "__libc_start1")) {
         return Some("crt:start");
     }
     if !f.name.starts_with("fn_") || f.declared.is_some() || f.recovery != "complete" || f.body.is_empty() {
@@ -1549,13 +1533,7 @@ fn classify_static_pattern(f: &Function) -> Option<&'static str> {
             }
         }
     }
-    fn inspect_expr(
-        e: &Expr,
-        deref_loads: &mut usize,
-        byte_derefs: &mut usize,
-        compares_zero: &mut bool,
-        has_bitshift_or_xor: &mut bool,
-    ) {
+    fn inspect_expr(e: &Expr, deref_loads: &mut usize, byte_derefs: &mut usize, compares_zero: &mut bool, has_bitshift_or_xor: &mut bool) {
         walk_expr_ref(
             e,
             &mut |x| match x {
@@ -1594,7 +1572,14 @@ fn classify_static_pattern(f: &Function) -> Option<&'static str> {
     if f.parameters.len() == 3 && first_is_ptr && deref_stores >= 1 && deref_loads >= 1 && !compares_zero && f.size <= 256 {
         return Some("libc:memcpy");
     }
-    if f.parameters.len() == 2 && first_is_ptr && is_int_ret && deref_stores == 0 && deref_loads >= 2 && (byte_derefs >= 1 || compares_zero) && f.size <= 192 {
+    if f.parameters.len() == 2
+        && first_is_ptr
+        && is_int_ret
+        && deref_stores == 0
+        && deref_loads >= 2
+        && (byte_derefs >= 1 || compares_zero)
+        && f.size <= 192
+    {
         return Some("libc:strcmp");
     }
     None
@@ -1657,7 +1642,13 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             Some(n) if import_names.contains(n.as_str()) => format!("{n}_{a:x}"),
             Some(n) => n,
             None if Some(a) == main => "main".into(),
-            None if p.entries.contains(&a) => if p.entries.len() == 1 { "entry".into() } else { format!("entry_{a:x}") },
+            None if p.entries.contains(&a) => {
+                if p.entries.len() == 1 {
+                    "entry".into()
+                } else {
+                    format!("entry_{a:x}")
+                }
+            }
             None => format!("fn_{a:x}"),
         };
         (a, n)
@@ -1674,8 +1665,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     let mut arity: BTreeMap<String, usize> = BTreeMap::new();
     let mut globals: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut tables: BTreeSet<u64> = BTreeSet::new();
-    let extra_types: BTreeSet<String> =
-        info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
+    let extra_types: BTreeSet<String> = info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     let type_sizes: BTreeMap<String, u64> = info.types.iter().map(|t| (t.name.clone(), t.size)).collect();
     let field_map = crate::lower::build_field_map(&info.types);
     let mut returned: BTreeMap<String, String> = BTreeMap::new();
@@ -1714,7 +1704,9 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         }
         // The value of the global pointer register is a convention, not part of the algorithm.
         fn strip_register_inits(stmts: &mut Vec<Stmt>, registers: &[(&str, u64)]) {
-            stmts.retain(|s| !matches!(s, Stmt::Assign { target: Expr::Var(n) | Expr::Global(n), value: Expr::Int(_) } if registers.iter().any(|r| r.0 == n)));
+            stmts.retain(
+                |s| !matches!(s, Stmt::Assign { target: Expr::Var(n) | Expr::Global(n), value: Expr::Int(_) } if registers.iter().any(|r| r.0 == n)),
+            );
             for s in stmts {
                 match s {
                     Stmt::If { then, otherwise, .. } => {
@@ -1787,7 +1779,13 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         let known = parameters.iter().chain(&locals).chain(&touched).map(|v| (v.name.clone(), v.ty.clone())).collect();
         crate::lower::settle_unsigned(
             &mut body,
-            &crate::lower::Types { vars: known, pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &returned, fields: Some(&field_map) },
+            &crate::lower::Types {
+                vars: known,
+                pointer: (p.bits as u64 / 8).max(1),
+                sizes: &type_sizes,
+                returns: &returned,
+                fields: Some(&field_map),
+            },
         );
         let mut warnings = out.warnings;
         tidy(&mut warnings);
@@ -1850,10 +1848,8 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         }
         let build_ref = &build_one;
         std::thread::scope(|s| {
-            let handles: Vec<_> = buckets
-                .into_iter()
-                .map(|bucket| s.spawn(move || bucket.into_iter().map(|(a, f)| build_ref(a, f)).collect::<Vec<_>>()))
-                .collect();
+            let handles: Vec<_> =
+                buckets.into_iter().map(|bucket| s.spawn(move || bucket.into_iter().map(|(a, f)| build_ref(a, f)).collect::<Vec<_>>())).collect();
             let mut all = Vec::new();
             for h in handles {
                 all.extend(h.join().expect("assemble worker"));
@@ -1905,17 +1901,23 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                     ty = dg.ty.clone();
                 }
             }
-            let size = dbg_global
-                .and_then(|dg| (dg.size > 0).then_some(dg.size))
-                .or_else(|| {
-                    crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &BTreeMap::new(), fields: Some(&field_map) }.size(&ty)
-                });
+            let size = dbg_global.and_then(|dg| (dg.size > 0).then_some(dg.size)).or_else(|| {
+                crate::lower::Types {
+                    vars: BTreeMap::new(),
+                    pointer: (p.bits as u64 / 8).max(1),
+                    sizes: &type_sizes,
+                    returns: &BTreeMap::new(),
+                    fields: Some(&field_map),
+                }
+                .size(&ty)
+            });
             let bytes = known_addr.and_then(|a| p.bytes(a, size.unwrap_or(1).clamp(1, 256) as usize)).filter(|b| b.iter().any(|x| *x != 0));
             GlobalVariable { name, address, ty, initial: bytes.map(hex) }
         })
         .collect();
 
-    const KNOWN_DATA_IMPORTS: &[&str] = &["stdin", "stdout", "stderr", "__stdinp", "__stdoutp", "__stderrp", "environ", "optarg", "optind", "opterr", "optopt", "__progname"];
+    const KNOWN_DATA_IMPORTS: &[&str] =
+        &["stdin", "stdout", "stderr", "__stdinp", "__stdoutp", "__stderrp", "environ", "optarg", "optind", "opterr", "optopt", "__progname"];
     let called_imports: BTreeSet<&str> = m.functions.iter().flat_map(|f| f.uses.iter().map(String::as_str)).collect();
     let signature = |n: &str| libc::signature(n, p.bits, p.format == "PE" || p.format == "COFF");
     m.imports = p
@@ -1954,10 +1956,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             class: class.clone(),
             address: *addr,
             bases: bases.clone(),
-            methods: slots
-                .iter()
-                .map(|a| functions.get(a).cloned().unwrap_or_else(|| format!("fn_{a:x}")))
-                .collect(),
+            methods: slots.iter().map(|a| functions.get(a).cloned().unwrap_or_else(|| format!("fn_{a:x}"))).collect(),
             unit: None,
             instance_size: None,
             named_methods: Vec::new(),
@@ -2021,13 +2020,7 @@ mod tests {
     fn rodata_strings_preserve_tabs_and_newlines() {
         let mut p = Program {
             format: "ELF".into(),
-            segments: vec![image::Segment {
-                addr: 0x2000,
-                size: 16,
-                data: b"line1\n\tline2\0\0\0\0".to_vec(),
-                write: false,
-                exec: false,
-            }],
+            segments: vec![image::Segment { addr: 0x2000, size: 16, data: b"line1\n\tline2\0\0\0\0".to_vec(), write: false, exec: false }],
             sections: vec![image::Section {
                 name: ".rodata".into(),
                 addr: 0x2000,
@@ -2094,7 +2087,8 @@ mod tests {
 
     #[test]
     fn static_pattern_recognizes_strlen_and_memset() {
-        let l_strlen = clift::lift("int8 fn_1000(char *p)\n{\n int8 n;\n n = 0;\n while (*(char *)(p + n) != 0) {\n  n = n + 1;\n }\n return n;\n}\n").unwrap();
+        let l_strlen =
+            clift::lift("int8 fn_1000(char *p)\n{\n int8 n;\n n = 0;\n while (*(char *)(p + n) != 0) {\n  n = n + 1;\n }\n return n;\n}\n").unwrap();
         let f_strlen = Function {
             name: "fn_1000".into(),
             demangled: None,

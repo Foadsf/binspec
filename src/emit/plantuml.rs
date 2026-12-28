@@ -157,7 +157,11 @@ fn member(v: &str) -> String {
 
 /// Levels of a hierarchy within a class; PlantUML drops leading spaces.
 fn level(depth: usize) -> String {
-    if depth == 0 { String::new() } else { format!("{} ", "..".repeat(depth)) }
+    if depth == 0 {
+        String::new()
+    } else {
+        format!("{} ", "..".repeat(depth))
+    }
 }
 
 fn ui_events(events: &[UiEvent], depth: usize, o: &mut String) {
@@ -247,7 +251,14 @@ pub fn render(m: &Model) -> String {
     }
     for f in &m.functions {
         let ps: Vec<String> = f.parameters.iter().map(|p| format!("{} : {}", member(&p.name), member(&p.ty))).collect();
-        let _ = writeln!(o, "  {{method}} {}{}({}) : {}", if f.exported || f.entry_point { "+" } else { "-" }, member(&f.name), ps.join(", "), member(&f.returns));
+        let _ = writeln!(
+            o,
+            "  {{method}} {}{}({}) : {}",
+            if f.exported || f.entry_point { "+" } else { "-" },
+            member(&f.name),
+            ps.join(", "),
+            member(&f.returns)
+        );
     }
     let _ = writeln!(o, "}}");
     for (i, (l, list)) in libraries.iter().enumerate().filter(|l| !l.1 .1.is_empty()) {

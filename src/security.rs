@@ -234,74 +234,70 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
             continue;
         }
         let loc = format!("{}@{:#x}", f.name, f.address);
-        walk_ref(
-            &f.body,
-            &mut |_| {},
-            &mut |c| {
-                let Some(sym) = call_sym(c) else { return };
+        walk_ref(&f.body, &mut |_| {}, &mut |c| {
+            let Some(sym) = call_sym(c) else { return };
 
-                // BSSEC001: format-string sink with non-literal format argument (POSIX + Windows UCRT)
-                let fmt_idx = match sym {
-                    "printf" | "vprintf" | "wprintf" => Some(0usize),
-                    "fprintf" | "sprintf" | "vsprintf" | "dprintf" | "syslog" => Some(1usize),
-                    "snprintf" | "vsnprintf" | "stdio_common_vfprintf" | "stdio_common_vfwprintf" => Some(2usize),
-                    "stdio_common_vsprintf" | "stdio_common_vswprintf" => Some(3usize),
-                    _ => None,
-                };
-                if let Some(idx) = fmt_idx {
-                    if let Some(arg) = c.arguments.get(idx) {
-                        if !is_const_text(arg) {
-                            let key = ("BSSEC001", f.name.clone(), sym.to_string());
-                            if seen_findings.insert(key) {
-                                findings.push(SecurityFinding {
-                                    rule_id: "BSSEC001".into(),
-                                    severity: "error".into(),
-                                    category: "format_string".into(),
-                                    message: format!("Function '{}' calls '{}' with a non-constant format string argument", f.name, sym),
-                                    function: Some(f.name.clone()),
-                                    location: Some(loc.clone()),
-                                });
-                            }
+            // BSSEC001: format-string sink with non-literal format argument (POSIX + Windows UCRT)
+            let fmt_idx = match sym {
+                "printf" | "vprintf" | "wprintf" => Some(0usize),
+                "fprintf" | "sprintf" | "vsprintf" | "dprintf" | "syslog" => Some(1usize),
+                "snprintf" | "vsnprintf" | "stdio_common_vfprintf" | "stdio_common_vfwprintf" => Some(2usize),
+                "stdio_common_vsprintf" | "stdio_common_vswprintf" => Some(3usize),
+                _ => None,
+            };
+            if let Some(idx) = fmt_idx {
+                if let Some(arg) = c.arguments.get(idx) {
+                    if !is_const_text(arg) {
+                        let key = ("BSSEC001", f.name.clone(), sym.to_string());
+                        if seen_findings.insert(key) {
+                            findings.push(SecurityFinding {
+                                rule_id: "BSSEC001".into(),
+                                severity: "error".into(),
+                                category: "format_string".into(),
+                                message: format!("Function '{}' calls '{}' with a non-constant format string argument", f.name, sym),
+                                function: Some(f.name.clone()),
+                                location: Some(loc.clone()),
+                            });
                         }
                     }
                 }
+            }
 
-                // BSSEC002: unbounded buffer copy / read
-                if matches!(sym, "gets" | "strcpy" | "strcat" | "sprintf" | "vsprintf" | "wcscpy" | "wcscat") {
-                    let key = ("BSSEC002", f.name.clone(), sym.to_string());
-                    if seen_findings.insert(key) {
-                        findings.push(SecurityFinding {
-                            rule_id: "BSSEC002".into(),
-                            severity: "warning".into(),
-                            category: "unbounded_copy".into(),
-                            message: format!("Function '{}' calls unbounded memory/string routine '{}'", f.name, sym),
-                            function: Some(f.name.clone()),
-                            location: Some(loc.clone()),
-                        });
-                    }
+            // BSSEC002: unbounded buffer copy / read
+            if matches!(sym, "gets" | "strcpy" | "strcat" | "sprintf" | "vsprintf" | "wcscpy" | "wcscat") {
+                let key = ("BSSEC002", f.name.clone(), sym.to_string());
+                if seen_findings.insert(key) {
+                    findings.push(SecurityFinding {
+                        rule_id: "BSSEC002".into(),
+                        severity: "warning".into(),
+                        category: "unbounded_copy".into(),
+                        message: format!("Function '{}' calls unbounded memory/string routine '{}'", f.name, sym),
+                        function: Some(f.name.clone()),
+                        location: Some(loc.clone()),
+                    });
                 }
+            }
 
-                // BSSEC003: command execution with non-constant command string
-                if matches!(sym, "system" | "popen" | "ShellExecuteA" | "ShellExecuteW") {
-                    let cmd_idx = if sym.starts_with("ShellExecute") { 2 } else { 0 };
-                    if let Some(arg) = c.arguments.get(cmd_idx) {
-                        if !is_const_text(arg) {
-                            let key = ("BSSEC003", f.name.clone(), sym.to_string());
-                            if seen_findings.insert(key) {
-                                findings.push(SecurityFinding {
-                                    rule_id: "BSSEC003".into(),
-                                    severity: "error".into(),
-                                    category: "command_injection".into(),
-                                    message: format!("Function '{}' passes a non-constant command to '{}'", f.name, sym),
-                                    function: Some(f.name.clone()),
-                                    location: Some(loc.clone()),
-                                });
-                            }
+            // BSSEC003: command execution with non-constant command string
+            if matches!(sym, "system" | "popen" | "ShellExecuteA" | "ShellExecuteW") {
+                let cmd_idx = if sym.starts_with("ShellExecute") { 2 } else { 0 };
+                if let Some(arg) = c.arguments.get(cmd_idx) {
+                    if !is_const_text(arg) {
+                        let key = ("BSSEC003", f.name.clone(), sym.to_string());
+                        if seen_findings.insert(key) {
+                            findings.push(SecurityFinding {
+                                rule_id: "BSSEC003".into(),
+                                severity: "error".into(),
+                                category: "command_injection".into(),
+                                message: format!("Function '{}' passes a non-constant command to '{}'", f.name, sym),
+                                function: Some(f.name.clone()),
+                                location: Some(loc.clone()),
+                            });
                         }
                     }
                 }
-            },
-        );
+            }
+        });
     }
 
     // BSSEC004: hardcoded secret tokens in binary strings (never prints the secret value)
@@ -329,7 +325,9 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
             rule_id: "BSSEC004".into(),
             severity: "warning".into(),
             category: "hardcoded_secret".into(),
-            message: format!("Detected {secret_count} hardcoded credential/token pattern(s) in binary strings (use --redact-secrets before publishing)"),
+            message: format!(
+                "Detected {secret_count} hardcoded credential/token pattern(s) in binary strings (use --redact-secrets before publishing)"
+            ),
             function: None,
             location: Some("binary::strings".into()),
         });

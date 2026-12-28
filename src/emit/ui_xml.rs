@@ -173,13 +173,7 @@ pub fn render(m: &Model) -> String {
     if !ui.menus.is_empty() {
         let _ = writeln!(o, "  <menus>");
         for menu in &ui.menus {
-            let _ = write!(
-                o,
-                "    <menu id=\"{}\" name=\"{}\" source=\"{}\"",
-                esc_attr(&menu.id),
-                esc_attr(&menu.name),
-                esc_attr(&menu.source)
-            );
+            let _ = write!(o, "    <menu id=\"{}\" name=\"{}\" source=\"{}\"", esc_attr(&menu.id), esc_attr(&menu.name), esc_attr(&menu.source));
             if let Some(v) = &menu.view {
                 let _ = write!(o, " view=\"{}\"", esc_attr(v));
             }

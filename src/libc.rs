@@ -36,14 +36,56 @@ MessageBoxA:i(pssu) MessageBoxW:i(pwwu) RegOpenKeyExW:i(pwuup) RegOpenKeyExA:i(p
 ";
 
 const NEVER_RETURN: &[&str] = &[
-    "exit", "_exit", "_Exit", "abort", "quick_exit", "err", "errx", "verr", "verrx", "longjmp", "_longjmp", "siglongjmp",
-    "__longjmp_chk", "pthread_exit", "__assert_fail", "__assert", "__assert_rtn", "__assert13", "__stack_chk_fail",
-    "__stack_chk_fail_local", "__stack_smash_handler", "__fortify_fail", "__chk_fail", "__cxa_throw", "__cxa_rethrow",
-    "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length", "__cxa_pure_virtual", "_Unwind_Resume",
-    "_ZSt9terminatev", "_ZSt17__throw_bad_allocv", "_ZSt20__throw_length_errorPKc", "_ZSt19__throw_logic_errorPKc",
-    "_ZSt20__throw_out_of_rangePKc", "_ZSt24__throw_out_of_range_fmtPKcz", "_ZSt16__throw_bad_castv",
-    "ExitProcess", "ExitThread", "FatalExit", "FreeLibraryAndExitThread", "RaiseFailFastException", "_CxxThrowException",
-    "_invalid_parameter_noinfo_noreturn", "_amsg_exit", "__std_terminate", "terminate", "_o__exit", "_o_exit", "_o_abort",
+    "exit",
+    "_exit",
+    "_Exit",
+    "abort",
+    "quick_exit",
+    "err",
+    "errx",
+    "verr",
+    "verrx",
+    "longjmp",
+    "_longjmp",
+    "siglongjmp",
+    "__longjmp_chk",
+    "pthread_exit",
+    "__assert_fail",
+    "__assert",
+    "__assert_rtn",
+    "__assert13",
+    "__stack_chk_fail",
+    "__stack_chk_fail_local",
+    "__stack_smash_handler",
+    "__fortify_fail",
+    "__chk_fail",
+    "__cxa_throw",
+    "__cxa_rethrow",
+    "__cxa_bad_cast",
+    "__cxa_bad_typeid",
+    "__cxa_throw_bad_array_new_length",
+    "__cxa_pure_virtual",
+    "_Unwind_Resume",
+    "_ZSt9terminatev",
+    "_ZSt17__throw_bad_allocv",
+    "_ZSt20__throw_length_errorPKc",
+    "_ZSt19__throw_logic_errorPKc",
+    "_ZSt20__throw_out_of_rangePKc",
+    "_ZSt24__throw_out_of_range_fmtPKcz",
+    "_ZSt16__throw_bad_castv",
+    "ExitProcess",
+    "ExitThread",
+    "FatalExit",
+    "FreeLibraryAndExitThread",
+    "RaiseFailFastException",
+    "_CxxThrowException",
+    "_invalid_parameter_noinfo_noreturn",
+    "_amsg_exit",
+    "__std_terminate",
+    "terminate",
+    "_o__exit",
+    "_o_exit",
+    "_o_abort",
 ];
 
 pub fn never_returns(name: &str) -> bool {
@@ -154,7 +196,10 @@ mod tests {
         assert_eq!(prototype("printf", 0x10, 64, false).unwrap(), "extern int4 fn_10(char * a0,...);");
         assert_eq!(prototype("getpid", 0x10, 32, false).unwrap(), "extern int4 fn_10(void);");
         assert!(prototype("print", 0x10, 64, false).is_none());
-        assert_eq!(prototype("ReadFile", 0x10, 32, true).as_deref(), Some("extern int4 __stdcall fn_10(void * a0,void * a1,uint4 a2,void * a3,void * a4);"));
+        assert_eq!(
+            prototype("ReadFile", 0x10, 32, true).as_deref(),
+            Some("extern int4 __stdcall fn_10(void * a0,void * a1,uint4 a2,void * a3,void * a4);")
+        );
         assert_eq!(prototype("ReadFile", 0x10, 64, true).as_deref(), Some("extern int4 fn_10(void * a0,void * a1,uint4 a2,void * a3,void * a4);"));
         assert_eq!(format_spec("wprintf"), Some(("i(w.)", 0, false)));
         assert_eq!(format_spec("swprintf"), Some(("i(wzw.)", 2, false)));

@@ -235,12 +235,7 @@ pub fn render(m: &Model) -> String {
         }
     }
 
-    let bundle = ApiBundle {
-        schema: API_SCHEMA,
-        generator: m.generator.clone(),
-        project_id: det_uuid(seed, "project"),
-        elements,
-    };
+    let bundle = ApiBundle { schema: API_SCHEMA, generator: m.generator.clone(), project_id: det_uuid(seed, "project"), elements };
     serde_json::to_string_pretty(&bundle).expect("SysML JSON-API serialization") + "\n"
 }
 

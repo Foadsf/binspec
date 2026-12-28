@@ -75,13 +75,9 @@ fn every_platform_yields_the_same_facts() {
 
 #[test]
 fn output_does_not_depend_on_scheduling() {
-    for name in [
-        "sample.x86_64-windows-gnu",
-        "sample.mips-linux-gnueabi",
-        "sample.aarch64-macos",
-        "sample.riscv64-linux-gnu",
-        "unoptimised.x86_64-linux-gnu",
-    ] {
+    for name in
+        ["sample.x86_64-windows-gnu", "sample.mips-linux-gnueabi", "sample.aarch64-macos", "sample.riscv64-linux-gnu", "unoptimised.x86_64-linux-gnu"]
+    {
         for format in ["json", "sysml", "plantuml", "mermaid", "c"] {
             let one = text(&fixture(name), &["-f", format, "-j", "1"]);
             assert_eq!(one, text(&fixture(name), &["-f", format, "-j", "7"]), "{name} {format}");
@@ -169,7 +165,12 @@ fn wasm_module_is_lifted_natively() {
 #[test]
 fn any_file_is_accepted() {
     let elf = std::fs::read(fixture("sample.x86_64-linux-gnu")).unwrap();
-    let noise: Vec<u8> = (0..20_000u32).scan(1u32, |s, _| { *s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345); Some((*s >> 16) as u8) }).collect();
+    let noise: Vec<u8> = (0..20_000u32)
+        .scan(1u32, |s, _| {
+            *s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            Some((*s >> 16) as u8)
+        })
+        .collect();
     let mut broken = elf[..64].to_vec();
     broken.extend_from_slice(&noise);
     for (name, data) in [("empty", vec![]), ("one", vec![0x7f]), ("noise", noise), ("broken", broken), ("text", b"hello, world\n".to_vec())] {
@@ -322,7 +323,8 @@ fn cache_skip_runtime_formats_and_library_api() {
     // Raw machine code with two functions separated by padding discovered via --scan-prologues.
     // fn1: push rbp; mov rbp, rsp; mov eax, 1; pop rbp; ret; nop
     // fn2: endbr64; mov eax, 2; ret
-    let raw = temporary("raw_prologues", &[0x55, 0x48, 0x89, 0xe5, 0xb8, 1, 0, 0, 0, 0x5d, 0xc3, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 2, 0, 0, 0, 0xc3]);
+    let raw =
+        temporary("raw_prologues", &[0x55, 0x48, 0x89, 0xe5, 0xb8, 1, 0, 0, 0, 0x5d, 0xc3, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 2, 0, 0, 0, 0xc3]);
     let rm = json(&raw, &["--arch", "x86_64", "--base", "0x401000", "--scan-prologues"]);
     assert!(rm["functions"].as_array().unwrap().len() >= 2, "expected prologue scanner to find >=2 functions");
 
@@ -380,12 +382,7 @@ fn firmware_ihex_svd_dwarf_source_and_system_linking() {
     //   add eax, 1                       (83 c0 01)
     //   mov dword ptr [0x40020000], eax  (89 04 25 00 00 02 40)
     //   ret                              (c3)
-    let code: [u8; 18] = [
-        0x8b, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40,
-        0x83, 0xc0, 0x01,
-        0x89, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40,
-        0xc3,
-    ];
+    let code: [u8; 18] = [0x8b, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40, 0x83, 0xc0, 0x01, 0x89, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40, 0xc3];
     let ihex_line = |rec_type: u8, addr: u16, payload: &[u8]| -> String {
         let mut bytes = vec![payload.len() as u8, (addr >> 8) as u8, addr as u8, rec_type];
         bytes.extend_from_slice(payload);
@@ -444,10 +441,21 @@ fn ui_ux_extraction_and_markup_dsl_emitters() {
     assert!(ui_xml.starts_with("<?xml version=\"1.0\"") && ui_xml.contains("<ui-spec") && ui_xml.contains("handler=\"on_apply\""), "{ui_xml}");
 
     let slint = text(&ui_file, &["-f", "slint"]);
-    assert!(slint.contains("export component ControlStudio inherits Window") && slint.contains("callback on-apply();") && slint.contains("root.on-apply()"), "{slint}");
+    assert!(
+        slint.contains("export component ControlStudio inherits Window")
+            && slint.contains("callback on-apply();")
+            && slint.contains("root.on-apply()"),
+        "{slint}"
+    );
 
     let qml = text(&ui_file, &["-f", "qml"]);
-    assert!(qml.contains("import QtQuick 2.15") && qml.contains("ApplicationWindow") && qml.contains("signal on_apply()") && qml.contains("onClicked: root.on_apply()"), "{qml}");
+    assert!(
+        qml.contains("import QtQuick 2.15")
+            && qml.contains("ApplicationWindow")
+            && qml.contains("signal on_apply()")
+            && qml.contains("onClicked: root.on_apply()"),
+        "{qml}"
+    );
 
     let sysml = text(&ui_file, &["-f", "sysml"]);
     assert!(sysml.contains("part def UserInterface") && sysml.contains("attribute uiKind : String = \"gui\";"), "{sysml}");
@@ -478,11 +486,7 @@ fn surfaces_bundle_redact_fusion_and_breaking_drift() {
         r#"<Package><Dependencies><PackageDependency Name="Microsoft.WindowsAppRuntime.1.5"/></Dependencies><Applications><Application EntryPoint="Windows.FullTrustApplication"><Extensions><uap5:AppExecutionAlias><desktop:ExecutionAlias Alias="studio.exe"/></uap5:AppExecutionAlias></Extensions></Application></Applications></Package>"#,
     )
     .unwrap();
-    std::fs::write(
-        bdir.join("main.qml"),
-        "import QtQuick 2.15\nApplicationWindow { title: \"Bundled QML\"; Button { text: \"Start\" } }",
-    )
-    .unwrap();
+    std::fs::write(bdir.join("main.qml"), "import QtQuick 2.15\nApplicationWindow { title: \"Bundled QML\"; Button { text: \"Start\" } }").unwrap();
 
     // 2. --ui-capture + --har + --redact-secrets fused cleanly into JSON, SysML, and HTML.
     let cap_file = bdir.join("capture.json");
@@ -498,14 +502,7 @@ fn surfaces_bundle_redact_fusion_and_breaking_drift() {
     )
     .unwrap();
 
-    let args = [
-        "--bundle",
-        "--redact-secrets",
-        "--ui-capture",
-        cap_file.to_str().unwrap(),
-        "--har",
-        har_file.to_str().unwrap(),
-    ];
+    let args = ["--bundle", "--redact-secrets", "--ui-capture", cap_file.to_str().unwrap(), "--har", har_file.to_str().unwrap()];
     let m = json(&app_bin, &args);
     let m_str = m.to_string();
     assert!(!m_str.contains("ghp_1234567890"), "secret leaked into JSON: {m_str}");
@@ -525,8 +522,10 @@ fn surfaces_bundle_redact_fusion_and_breaking_drift() {
     assert!(html.contains("tab-surfaces") && html.contains("Surfaces"), "{html}");
 
     // 3. --diff --fail-on-breaking exits 1 on breaking removal and 0 on identical inputs.
-    let v1 = temporary("drift_v1.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">OldView</property></object></interface>"#);
-    let v2 = temporary("drift_v2.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">NewView</property></object></interface>"#);
+    let v1 =
+        temporary("drift_v1.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">OldView</property></object></interface>"#);
+    let v2 =
+        temporary("drift_v2.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">NewView</property></object></interface>"#);
     let fail_out = Command::new(env!("CARGO_BIN_EXE_binspec"))
         .args([v1.to_str().unwrap(), "--diff", v2.to_str().unwrap(), "--fail-on-breaking", "-q"])
         .output()

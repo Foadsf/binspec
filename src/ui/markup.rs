@@ -23,11 +23,7 @@ struct XmlNode {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&quot;", "\"").replace("&apos;", "'")
 }
 
 /// Small, fuzz-safe pure-Rust XML/HTML-tolerant tree parser for embedded UI fragments.
@@ -213,7 +209,14 @@ fn map_class_role(cls: &str) -> &'static str {
         "button"
     } else if low.contains("textarea") || low.contains("textview") || low.contains("textedit") || low.contains("plaintextedit") {
         "textarea"
-    } else if low.contains("entry") || low.contains("lineedit") || low.contains("textbox") || low.contains("textfield") || low.contains("passwordbox") || low.contains("spinbox") || low.contains("input") {
+    } else if low.contains("entry")
+        || low.contains("lineedit")
+        || low.contains("textbox")
+        || low.contains("textfield")
+        || low.contains("passwordbox")
+        || low.contains("spinbox")
+        || low.contains("input")
+    {
         "text_input"
     } else if low.contains("label") || low.contains("textblock") || low.contains("statictext") {
         "label"
@@ -245,7 +248,13 @@ fn map_class_role(cls: &str) -> &'static str {
         "group"
     } else if low.contains("grid") {
         "grid"
-    } else if low.contains("box") || low.contains("stackpanel") || low.contains("dockpanel") || low.contains("layout") || low.contains("row") || low.contains("column") {
+    } else if low.contains("box")
+        || low.contains("stackpanel")
+        || low.contains("dockpanel")
+        || low.contains("layout")
+        || low.contains("row")
+        || low.contains("column")
+    {
         "box"
     } else if low.contains("canvas") || low.contains("drawingarea") || low.contains("glarea") {
         "canvas"
@@ -568,12 +577,7 @@ fn parse_xaml(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
     let fw = if xml.contains("avaloniaui.net") { "Avalonia/XAML" } else { "WPF/XAML" };
     fn walk_xaml(node: &XmlNode, out: &mut MarkupUiResult, seq: &mut usize) -> UiWidget {
         *seq += 1;
-        let id = node
-            .attrs
-            .get("x:Name")
-            .or_else(|| node.attrs.get("Name"))
-            .cloned()
-            .unwrap_or_else(|| format!("xaml_{}", *seq));
+        let id = node.attrs.get("x:Name").or_else(|| node.attrs.get("Name")).cloned().unwrap_or_else(|| format!("xaml_{}", *seq));
         let label = node
             .attrs
             .get("Content")
@@ -600,12 +604,7 @@ fn parse_xaml(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
         let width = node.attrs.get("Width").and_then(|s| s.parse::<i32>().ok());
         let height = node.attrs.get("Height").and_then(|s| s.parse::<i32>().ok());
         let bounds = width.zip(height).map(|(w, h)| UiRect { x: 0, y: 0, width: w, height: h, units: "px".into() });
-        let children = node
-            .children
-            .iter()
-            .filter(|c| !c.tag.contains('.'))
-            .map(|c| walk_xaml(c, out, seq))
-            .collect();
+        let children = node.children.iter().filter(|c| !c.tag.contains('.')).map(|c| walk_xaml(c, out, seq)).collect();
         UiWidget {
             id,
             role: map_class_role(&node.tag).into(),
@@ -649,11 +648,7 @@ fn parse_xib(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                 "button" | "textField" | "secureTextField" | "tableView" | "slider" | "progressIndicator" | "popUpButton" | "tabView" => {
                     *seq += 1;
                     let id = ch.attrs.get("id").cloned().unwrap_or_else(|| format!("xib_{}", *seq));
-                    let label = ch
-                        .attrs
-                        .get("title")
-                        .cloned()
-                        .or_else(|| ch.children.iter().find_map(|c| c.attrs.get("title").cloned()));
+                    let label = ch.attrs.get("title").cloned().or_else(|| ch.children.iter().find_map(|c| c.attrs.get("title").cloned()));
                     let bounds = ch.children.iter().find(|c| c.tag == "rect" && c.attrs.get("key").map(String::as_str) == Some("frame")).map(|r| {
                         let g = |k: &str| r.attrs.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) as i32;
                         UiRect { x: g("x"), y: g("y"), width: g("width"), height: g("height"), units: "pt".into() }
@@ -793,12 +788,7 @@ pub fn parse_html_payload(html: &str, out: &mut MarkupUiResult, seq: &mut usize)
         };
         if let Some(role) = role {
             *seq += 1;
-            let id = node
-                .attrs
-                .get("id")
-                .or_else(|| node.attrs.get("name"))
-                .cloned()
-                .unwrap_or_else(|| format!("html_{}", *seq));
+            let id = node.attrs.get("id").or_else(|| node.attrs.get("name")).cloned().unwrap_or_else(|| format!("html_{}", *seq));
             let label = (!node.text.is_empty())
                 .then(|| node.text.clone())
                 .or_else(|| node.attrs.get("value").cloned())

@@ -137,10 +137,7 @@ fn extract_electron_js_hints(fpath: &str, js: &str, out: &mut BundleScanResult) 
                 if let Some(end) = after[1..].find(q as char) {
                     let chan = &after[1..1 + end];
                     if !chan.is_empty() && chan.len() <= 80 {
-                        out.ipc_protocols.push(IpcSurface {
-                            protocol: "electron-ipc".into(),
-                            evidence: format!("{pat}'{chan}') in {fpath}"),
-                        });
+                        out.ipc_protocols.push(IpcSurface { protocol: "electron-ipc".into(), evidence: format!("{pat}'{chan}') in {fpath}") });
                     }
                 }
             }
@@ -317,9 +314,8 @@ pub fn scan_bundle(binary_path: &Path) -> BundleScanResult {
                             extract_asar(&bytes, &mut out);
                         }
                     } else if *model == "chromium" {
-                        out.observability_notes.push(format!(
-                            "chromium_embedder: {marker} indicates embedded Chromium (CEF/WebView2/QtWebEngine); inspect via CDP"
-                        ));
+                        out.observability_notes
+                            .push(format!("chromium_embedder: {marker} indicates embedded Chromium (CEF/WebView2/QtWebEngine); inspect via CDP"));
                     }
                     break 'outer;
                 }

@@ -225,11 +225,7 @@ fn parse_svd_number(s: &str) -> Option<u64> {
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&quot;", "\"").replace("&apos;", "'")
 }
 
 fn tag_text(block: &str, tag: &str) -> Option<String> {
@@ -298,9 +294,7 @@ fn strip_xml_comments(xml: &str) -> String {
 }
 
 fn clean_ident(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect()
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
 }
 
 #[derive(Clone)]
@@ -381,12 +375,7 @@ pub fn parse_svd(xml: &str) -> Result<Vec<SvdRegister>> {
             let full_name = format!("{pclean}_{rclean}");
             let bits = if r.size_bits == 0 { p.default_bits } else { r.size_bits };
             let size_bytes = (bits / 8).clamp(1, 8);
-            out_map.entry(addr).or_insert(SvdRegister {
-                addr,
-                name: full_name,
-                size_bytes,
-                description: r.description.clone(),
-            });
+            out_map.entry(addr).or_insert(SvdRegister { addr, name: full_name, size_bytes, description: r.description.clone() });
         }
     }
     Ok(out_map.into_values().collect())

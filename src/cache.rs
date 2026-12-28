@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 pub fn default_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("TEMP"))
-            .map(|d| PathBuf::from(d).join("binspec").join("cache"))
+        std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("TEMP")).map(|d| PathBuf::from(d).join("binspec").join("cache"))
     }
     #[cfg(not(windows))]
     {
@@ -130,14 +128,7 @@ pub fn put(dir: &Path, key: &str, model: &Model) -> Result<()> {
 }
 
 /// Content-addressed key for an individual function's decompiler `Output`.
-pub fn fn_digest(
-    arch: &str,
-    compiler: &str,
-    addr: u64,
-    code_bytes: &[u8],
-    context_digest: &str,
-    declared_sig: Option<&str>,
-) -> String {
+pub fn fn_digest(arch: &str, compiler: &str, addr: u64, code_bytes: &[u8], context_digest: &str, declared_sig: Option<&str>) -> String {
     let mut h = Sha256::new();
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(b"|");

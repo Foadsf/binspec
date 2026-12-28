@@ -95,19 +95,9 @@ pub fn lift_if_jvm(data: &[u8], m: &mut Model, max_functions: usize, interface_o
     for cls in &parsed_classes {
         let mut fields = Vec::new();
         for (idx, fld) in cls.fields.iter().enumerate() {
-            fields.push(Field {
-                name: fld.name.clone(),
-                ty: jvm_field_type(&fld.descriptor),
-                offset: (idx as u64) * 8,
-            });
+            fields.push(Field { name: fld.name.clone(), ty: jvm_field_type(&fld.descriptor), offset: (idx as u64) * 8 });
         }
-        m.types.push(TypeDef {
-            name: cls.name.clone(),
-            kind: "struct",
-            size: (fields.len() as u64).max(1) * 8,
-            fields,
-            values: Vec::new(),
-        });
+        m.types.push(TypeDef { name: cls.name.clone(), kind: "struct", size: (fields.len() as u64).max(1) * 8, fields, values: Vec::new() });
 
         let mut bases = Vec::new();
         if let Some(sup) = &cls.super_name {
@@ -159,12 +149,7 @@ pub fn lift_if_jvm(data: &[u8], m: &mut Model, max_functions: usize, interface_o
                 m.entry_points.push(addr);
             }
             if is_public {
-                m.exports.push(Export {
-                    name: full_name.clone(),
-                    address: addr,
-                    kind: "function",
-                    function: Some(full_name.clone()),
-                });
+                m.exports.push(Export { name: full_name.clone(), address: addr, kind: "function", function: Some(full_name.clone()) });
             }
 
             m.functions.push(Function {
@@ -212,15 +197,7 @@ pub fn lift_if_jvm(data: &[u8], m: &mut Model, max_functions: usize, interface_o
         if !m.libraries.contains(&lib) {
             m.libraries.push(lib.clone());
         }
-        m.imports.push(Import {
-            library: Some(lib),
-            name,
-            kind: "function",
-            demangled: None,
-            returns: ret,
-            parameters: params,
-            arity: None,
-        });
+        m.imports.push(Import { library: Some(lib), name, kind: "function", demangled: None, returns: ret, parameters: params, arity: None });
     }
     m.libraries.sort();
     m.libraries.dedup();
@@ -465,12 +442,7 @@ fn parse_class(bytes: &[u8], fallback: &str) -> Option<JvmClass> {
             }
         }
         if let (Some(mn), Some(md)) = (cp_utf8(&cp, ni), cp_utf8(&cp, di)) {
-            methods.push(JvmMethod {
-                access_flags: af,
-                name: mn.to_string(),
-                descriptor: md.to_string(),
-                code,
-            });
+            methods.push(JvmMethod { access_flags: af, name: mn.to_string(), descriptor: md.to_string(), code });
         }
     }
 
@@ -917,10 +889,7 @@ fn lift_bytecode(
             0xbb => {
                 let idx = code.get(pc + 1..pc + 3).map(|s| u16::from_be_bytes([s[0], s[1]])).unwrap_or(0);
                 let cname = cp_class(cp, idx).unwrap_or_else(|| format!("obj_{idx}"));
-                stack.push(Expr::Call(Box::new(Call {
-                    target: Target::Primitive("new".into()),
-                    arguments: vec![Expr::Text(cname)],
-                })));
+                stack.push(Expr::Call(Box::new(Call { target: Target::Primitive("new".into()), arguments: vec![Expr::Text(cname)] })));
                 pc + 3
             }
             0xba => pc + 5,
@@ -933,14 +902,7 @@ fn lift_bytecode(
         pc = next_pc;
     }
 
-    (
-        stmts,
-        calls.into_iter().collect(),
-        uses.into_iter().collect(),
-        fstrings.into_iter().collect(),
-        branches + 1,
-        insns,
-    )
+    (stmts, calls.into_iter().collect(), uses.into_iter().collect(), fstrings.into_iter().collect(), branches + 1, insns)
 }
 
 #[cfg(test)]
@@ -953,7 +915,7 @@ mod tests {
         b.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
         b.extend_from_slice(&0u16.to_be_bytes()); // minor
         b.extend_from_slice(&52u16.to_be_bytes()); // major (Java 8)
-        // Constant pool: 7 entries (indices 1..=6)
+                                                   // Constant pool: 7 entries (indices 1..=6)
         b.extend_from_slice(&7u16.to_be_bytes());
         let utf8 = |b: &mut Vec<u8>, s: &str| {
             b.push(1);
@@ -968,7 +930,7 @@ mod tests {
         b.extend_from_slice(&3u16.to_be_bytes()); // 4: Class Object
         utf8(&mut b, "add"); // 5
         utf8(&mut b, "(II)I"); // 6
-        // Wait: need "Code" attribute utf8 too -> let's make cp_count = 8!
+                               // Wait: need "Code" attribute utf8 too -> let's make cp_count = 8!
         let cp_count_pos = 8;
         b[cp_count_pos..cp_count_pos + 2].copy_from_slice(&8u16.to_be_bytes());
         utf8(&mut b, "Code"); // 7
@@ -978,7 +940,7 @@ mod tests {
         b.extend_from_slice(&4u16.to_be_bytes()); // super_class = Object
         b.extend_from_slice(&0u16.to_be_bytes()); // interfaces
         b.extend_from_slice(&0u16.to_be_bytes()); // fields
-        // 1 method: public static int add(int, int)
+                                                  // 1 method: public static int add(int, int)
         b.extend_from_slice(&1u16.to_be_bytes());
         b.extend_from_slice(&0x0009u16.to_be_bytes()); // public static
         b.extend_from_slice(&5u16.to_be_bytes()); // "add"

@@ -18,10 +18,7 @@ fn parse_c(src: &str) -> Result<tree_sitter::Tree> {
             p.set_language(&tree_sitter_c::LANGUAGE.into())?;
             *slot = Some(p);
         }
-        slot.as_mut()
-            .unwrap()
-            .parse(src, None)
-            .ok_or_else(|| anyhow!("C parser gave up"))
+        slot.as_mut().unwrap().parse(src, None).ok_or_else(|| anyhow!("C parser gave up"))
     })
 }
 
@@ -87,7 +84,8 @@ fn end_labels(src: &str) -> String {
     let mut lines = src.lines().peekable();
     while let Some(l) = lines.next() {
         out.push_str(l);
-        let label = l.trim().strip_suffix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && n != "default");
+        let label =
+            l.trim().strip_suffix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && n != "default");
         if label && lines.peek().is_some_and(|n| n.trim_start().starts_with('}')) {
             out.push(';');
         }
@@ -677,10 +675,12 @@ impl Ctx<'_> {
                 let base = Box::new(self.field(n, "argument"));
                 let index = match n.child_by_field_name("index") {
                     Some(i) => self.expr(i),
-                    None => match kids(n).get(1).and_then(|s| if s.kind() == "subscript_argument_list" { kids(*s).first().copied() } else { Some(*s) }) {
-                        Some(i) => self.expr(i),
-                        None => Expr::Raw(self.raw_text(n)),
-                    },
+                    None => {
+                        match kids(n).get(1).and_then(|s| if s.kind() == "subscript_argument_list" { kids(*s).first().copied() } else { Some(*s) }) {
+                            Some(i) => self.expr(i),
+                            None => Expr::Raw(self.raw_text(n)),
+                        }
+                    }
                 };
                 Expr::Index { base, index: Box::new(index) }
             }
@@ -752,8 +752,7 @@ fn part(field: &str) -> Option<(u32, u32)> {
 }
 
 fn binary_op(op: &str) -> Option<&'static str> {
-    const OPS: &[&str] =
-        &["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^", "<<", ">>"];
+    const OPS: &[&str] = &["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^", "<<", ">>"];
     OPS.iter().find(|o| **o == op).copied()
 }
 
@@ -789,7 +788,8 @@ mod tests {
 
     #[test]
     fn labels_at_the_end_of_a_block() {
-        let l = lift("void fn_1(int4 a)\n{\n do {\n  if (a == 1) goto joined_r0x01;\n  g();\njoined_r0x01:\n } while (a != 0);\n return;\n}\n").unwrap();
+        let l =
+            lift("void fn_1(int4 a)\n{\n do {\n  if (a == 1) goto joined_r0x01;\n  g();\njoined_r0x01:\n } while (a != 0);\n return;\n}\n").unwrap();
         assert_eq!(l.raw, 0);
         assert!(matches!(&l.body[0], Stmt::DoWhile { .. }), "{:?}", l.body);
     }
@@ -821,7 +821,9 @@ mod tests {
     #[test]
     fn comments_with_quotes_do_not_break_type_marking() {
         let b = body("/* WARNING: don't lose casts */\n y = (int4)-x;");
-        assert!(matches!(&b[0], Stmt::Assign { value: Expr::Cast { to, value }, .. } if to == "int32_t" && matches!(**value, Expr::Unary { op: "-", .. })));
+        assert!(
+            matches!(&b[0], Stmt::Assign { value: Expr::Cast { to, value }, .. } if to == "int32_t" && matches!(**value, Expr::Unary { op: "-", .. }))
+        );
     }
 
     #[test]

@@ -124,8 +124,10 @@ fn class(c: &mut Code, name: &str, parent: &str, size: u32, virtuals: &[&str], t
 
 fn code() -> Code {
     let mut c = Code::default();
-    let class_type = |name: &'static str, unit: &'static str| move |c: &mut Code| {
-        c.at(&format!("{name}.vmt")).at("").u16(0).short(unit);
+    let class_type = |name: &'static str, unit: &'static str| {
+        move |c: &mut Code| {
+            c.at(&format!("{name}.vmt")).at("").u16(0).short(unit);
+        }
     };
     type_info(&mut c, "Integer", 1, "Integer", &|c| {
         c.put(&[4]).u32(0x8000_0000).u32(0x7fff_ffff);
@@ -150,7 +152,14 @@ fn code() -> Code {
             c.at(entry).u16(flags).u16(slot as u16);
         }
         c.label("m.compute");
-        method(c, "compute", "Compute", "Integer", 12, &[me, Parameter(0, "Integer", 1, "A"), Parameter(2, "Integer", 2, "B"), Parameter(0, "Integer", 8, "C")]);
+        method(
+            c,
+            "compute",
+            "Compute",
+            "Integer",
+            12,
+            &[me, Parameter(0, "Integer", 1, "A"), Parameter(2, "Integer", 2, "B"), Parameter(0, "Integer", 8, "C")],
+        );
         c.label("m.scale");
         method(c, "scale", "Scale", "Extended", 20, &[Parameter(8, "TMain.type", 0, "Self"), Parameter(0, "Extended", 8, "Factor")]);
         c.label("m.resize");
@@ -237,11 +246,25 @@ fn form() -> Vec<u8> {
     let ident = |s: &str| [vec![7], short(s)].concat();
     let int = |n: i16| [vec![3], n.to_le_bytes().to_vec()].concat();
     let place = |x, y, w, h| vec![("Left", int(x)), ("Top", int(y)), ("Width", int(w)), ("Height", int(h))];
-    let button = component("TButton", "Button1", &[place(10, 70, 75, 25), vec![("Caption", text("&Calculate")), ("Hint", text("Adds")), ("TabOrder", int(1)), ("OnClick", ident("Button1Click"))]].concat(), &[]);
+    let button = component(
+        "TButton",
+        "Button1",
+        &[
+            place(10, 70, 75, 25),
+            vec![("Caption", text("&Calculate")), ("Hint", text("Adds")), ("TabOrder", int(1)), ("OnClick", ident("Button1Click"))],
+        ]
+        .concat(),
+        &[],
+    );
     let edit = component("TEdit", "Edit1", &[place(4, 6, 90, 21), vec![("Text", text("42")), ("Enabled", vec![8])]].concat(), &[]);
     let panel = component("TPanel", "Panel1", &place(10, 10, 200, 50), &[edit]);
     let list = [vec![1], text("SI"), text("English"), vec![0]].concat();
-    let radio = component("TRadioGroup", "Units", &[place(100, 70, 90, 60), vec![("Caption", text("Units")), ("ItemIndex", int(1)), ("Items.Strings", list)]].concat(), &[]);
+    let radio = component(
+        "TRadioGroup",
+        "Units",
+        &[place(100, 70, 90, 60), vec![("Caption", text("Units")), ("ItemIndex", int(1)), ("Items.Strings", list)]].concat(),
+        &[],
+    );
     let open = component("TMenuItem", "Open1", &[("Caption", text("&Open...")), ("ShortCut", int(0x404f)), ("OnClick", ident("Button1Click"))], &[]);
     let file = component("TMenuItem", "File1", &[("Caption", text("&File"))], &[open]);
     let menu = component("TMainMenu", "MainMenu1", &[], &[file]);
@@ -249,8 +272,13 @@ fn form() -> Vec<u8> {
         "TMain",
         "Main",
         &[
-            ("Caption", text("Test window")), ("ClientWidth", int(320)), ("ClientHeight", int(200)), ("Color", ident("clBtnFace")),
-            ("Font.Height", int(-11)), ("Font.Name", text("Tahoma")), ("Menu", ident("MainMenu1")),
+            ("Caption", text("Test window")),
+            ("ClientWidth", int(320)),
+            ("ClientHeight", int(200)),
+            ("Color", ident("clBtnFace")),
+            ("Font.Height", int(-11)),
+            ("Font.Name", text("Tahoma")),
+            ("Menu", ident("MainMenu1")),
         ],
         &[panel, button, radio, menu],
     );
@@ -383,8 +411,10 @@ fn class_tables_name_functions_and_describe_classes() {
 fn functions_have_their_register_parameters() {
     let (exe, at) = program(&form());
     let m = json("convention.exe", &exe);
-    let function = |l: &str| m["functions"].as_array().unwrap().iter().find(|f| f["address"] == format!("{:#x}", at[l])).unwrap_or_else(|| panic!("no {l}"));
-    let parameters = |l: &str| function(l)["parameters"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let function =
+        |l: &str| m["functions"].as_array().unwrap().iter().find(|f| f["address"] == format!("{:#x}", at[l])).unwrap_or_else(|| panic!("no {l}"));
+    let parameters =
+        |l: &str| function(l)["parameters"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     // Described by the class.
     assert_eq!(parameters("compute"), ["Self", "A", "B", "C"]);
     assert_eq!(function("compute")["returns"], "int32_t");
@@ -430,11 +460,23 @@ fn forms_lead_to_their_code_in_every_format() {
     assert_eq!((v["title"].as_str(), v["bounds"]["width"].as_i64()), (Some("Test window"), Some(320)));
     assert_eq!(v["widgets"][0]["children"][0]["properties"]["text"], "42");
     let click = &v["widgets"][1]["events"][0];
-    assert_eq!((click["handler"].as_str(), click["handler_address"].as_str()), (Some("TMain.Button1Click"), Some(format!("{:#x}", at["click"]).as_str())));
+    assert_eq!(
+        (click["handler"].as_str(), click["handler_address"].as_str()),
+        (Some("TMain.Button1Click"), Some(format!("{:#x}", at["click"]).as_str()))
+    );
     assert_eq!(ui["menus"][0]["items"][0]["children"][0]["shortcut"], "Ctrl+O");
 
     for (format, wanted) in [
-        ("ui-xml", &["observability=\"observed\"", "label=\"Calculate\"", "name=\"tab_order\" value=\"1\"", "shortcut=\"Ctrl+O\"", "handler=\"TMain.Button1Click\""][..]),
+        (
+            "ui-xml",
+            &[
+                "observability=\"observed\"",
+                "label=\"Calculate\"",
+                "name=\"tab_order\" value=\"1\"",
+                "shortcut=\"Ctrl+O\"",
+                "handler=\"TMain.Button1Click\"",
+            ][..],
+        ),
         ("sysml", &["Test window", "TButton", "Calculate", "Ctrl+O", "TMain.Button1Click", "tab_order = 1"]),
         ("slint", &["title: \"Test window\"", "text: \"Calculate\"", "text: \"42\"", "Ctrl+O", "x: 10px"]),
         ("qml", &["title: \"Test window\"", "text: \"Calculate\"", "text: \"42\"", "shortcut: \"Ctrl+O\"", "x: 10"]),

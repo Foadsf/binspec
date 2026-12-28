@@ -163,9 +163,7 @@ impl Engine {
         let lang = p.language.as_deref().context("no processor specification")?;
         let l = specs.load(lang, &p.compiler)?;
         let id = CString::new(format!("{lang}:{}", p.compiler))?;
-        let s = unsafe {
-            bs_new(id.as_ptr(), l.pspec.as_ptr(), l.pspec.len(), l.cspec.as_ptr(), l.cspec.len(), l.sla.as_ptr(), l.sla.len())
-        };
+        let s = unsafe { bs_new(id.as_ptr(), l.pspec.as_ptr(), l.pspec.len(), l.cspec.as_ptr(), l.cspec.len(), l.sla.as_ptr(), l.sla.len()) };
         let mut e = Engine {
             s,
             arm: lang.starts_with("ARM:"),
@@ -235,7 +233,9 @@ impl Engine {
                     let _ = e.check(unsafe { bs_declare(s, CString::new(d)?.as_ptr()) });
                 }
                 if let Some((sig, idx, is_scanf)) = crate::libc::format_spec(&i.name) {
-                    let _ = e.check(unsafe { bs_add_format_fn(s, i.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, e.windows as c_int, e.bits as c_int) });
+                    let _ = e.check(unsafe {
+                        bs_add_format_fn(s, i.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, e.windows as c_int, e.bits as c_int)
+                    });
                 }
             }
         }
@@ -262,7 +262,9 @@ impl Engine {
         let records: Vec<&crate::ir::TypeDef> = debug
             .types
             .iter()
-            .filter(|t| matches!(t.kind, "struct" | "union") && t.size > 0 && t.size <= 0x100000 && !t.fields.is_empty() && crate::debug::is_c_ident(&t.name))
+            .filter(|t| {
+                matches!(t.kind, "struct" | "union") && t.size > 0 && t.size <= 0x100000 && !t.fields.is_empty() && crate::debug::is_c_ident(&t.name)
+            })
             .collect();
         let mut stubs_added = Vec::new();
         for t in &records {
@@ -316,7 +318,19 @@ impl Engine {
                     }
                     let nptrs: Vec<*const c_char> = fnames.iter().map(|c| c.as_ptr()).collect();
                     let tptrs: Vec<*const c_char> = ftypes.iter().map(|c| c.as_ptr()).collect();
-                    if unsafe { bs_set_record_fields(s, cname.as_ptr(), is_union, t.size as u32, nptrs.as_ptr(), tptrs.as_ptr(), foffsets.as_ptr(), nptrs.len()) } == 0 {
+                    if unsafe {
+                        bs_set_record_fields(
+                            s,
+                            cname.as_ptr(),
+                            is_union,
+                            t.size as u32,
+                            nptrs.as_ptr(),
+                            tptrs.as_ptr(),
+                            foffsets.as_ptr(),
+                            nptrs.len(),
+                        )
+                    } == 0
+                    {
                         defined_types.insert(t.name.clone());
                         progressed = true;
                     }
@@ -340,7 +354,18 @@ impl Engine {
                         }
                         let nptrs: Vec<*const c_char> = fnames.iter().map(|c| c.as_ptr()).collect();
                         let tptrs: Vec<*const c_char> = ftypes.iter().map(|c| c.as_ptr()).collect();
-                        let _ = unsafe { bs_set_record_fields(s, cname.as_ptr(), is_union, t.size as u32, nptrs.as_ptr(), tptrs.as_ptr(), foffsets.as_ptr(), nptrs.len()) };
+                        let _ = unsafe {
+                            bs_set_record_fields(
+                                s,
+                                cname.as_ptr(),
+                                is_union,
+                                t.size as u32,
+                                nptrs.as_ptr(),
+                                tptrs.as_ptr(),
+                                foffsets.as_ptr(),
+                                nptrs.len(),
+                            )
+                        };
                     }
                 }
                 break;
@@ -390,7 +415,9 @@ impl Engine {
             let _ = self.check(unsafe { bs_declare(self.s, d.as_ptr()) });
         }
         if let Some((sig, idx, is_scanf)) = k.like.and_then(|i| self.formats[i]) {
-            let _ = self.check(unsafe { bs_add_format_fn(self.s, k.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, self.windows as c_int, self.bits as c_int) });
+            let _ = self.check(unsafe {
+                bs_add_format_fn(self.s, k.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, self.windows as c_int, self.bits as c_int)
+            });
         }
         if let Some(d) = &k.declare {
             let _ = self.check(unsafe { bs_declare(self.s, CString::new(d.as_str())?.as_ptr()) });
@@ -519,7 +546,13 @@ fn write_snapshot(p: &Program, debug: &DebugInfo) -> Result<PathBuf> {
         imports: p
             .imports
             .iter()
-            .map(|i| crate::image::Import { library: i.library.clone(), name: i.name.clone(), is_data: i.is_data, slots: i.slots.clone(), addr: i.addr })
+            .map(|i| crate::image::Import {
+                library: i.library.clone(),
+                name: i.name.clone(),
+                is_data: i.is_data,
+                slots: i.slots.clone(),
+                addr: i.addr,
+            })
             .collect(),
         seeds: p.seeds.clone(),
         thumb: p.thumb.clone(),
@@ -699,16 +732,8 @@ fn answer(out: &mut impl Write, r: Output) -> Result<()> {
 }
 
 enum WorkerTransport {
-    Subprocess {
-        child: Child,
-        stdin: BufWriter<ChildStdin>,
-        frames: Receiver<Vec<u8>>,
-    },
-    InProcess {
-        tx: Option<Sender<Request>>,
-        rx: Receiver<Output>,
-        handle: Option<JoinHandle<()>>,
-    },
+    Subprocess { child: Child, stdin: BufWriter<ChildStdin>, frames: Receiver<Vec<u8>> },
+    InProcess { tx: Option<Sender<Request>>, rx: Receiver<Output>, handle: Option<JoinHandle<()>> },
 }
 
 struct Worker {
@@ -832,10 +857,7 @@ impl Worker {
             })
             .context("cannot start in-process decompiler thread")?;
         match ready_rx.recv_timeout(Duration::from_secs(300)) {
-            Ok(Ok(())) => Ok(Worker {
-                transport: WorkerTransport::InProcess { tx: Some(req_tx), rx: res_rx, handle: Some(handle) },
-                told: 0,
-            }),
+            Ok(Ok(())) => Ok(Worker { transport: WorkerTransport::InProcess { tx: Some(req_tx), rx: res_rx, handle: Some(handle) }, told: 0 }),
             Ok(Err(e)) => bail!("{e}"),
             Err(_) => bail!("the decompiler did not start"),
         }
@@ -858,7 +880,9 @@ impl Worker {
                 match frames.recv_timeout(limit) {
                     Ok(b) => serde_json::from_slice(&b).map_err(|_| "unreadable decompiler answer"),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("time limit reached (raise it with --timeout)"),
-                    Err(_) if child.wait().is_ok_and(|s| s.code() == Some(OUT_OF_MEMORY)) => Err("the decompiler needed too much memory for this function"),
+                    Err(_) if child.wait().is_ok_and(|s| s.code() == Some(OUT_OF_MEMORY)) => {
+                        Err("the decompiler needed too much memory for this function")
+                    }
                     Err(_) => Err(crash),
                 }
             }
@@ -958,7 +982,11 @@ impl Pool {
                     let delta = {
                         let guard = known_lock.read().unwrap();
                         let told = slot.as_ref().map_or(0, |w| w.told);
-                        if told < guard.len() { guard[told..].to_vec() } else { Vec::new() }
+                        if told < guard.len() {
+                            guard[told..].to_vec()
+                        } else {
+                            Vec::new()
+                        }
                     };
                     let r = match slot {
                         Some(w) => w.run_delta(addr, false, &delta, limit),

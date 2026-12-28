@@ -77,9 +77,7 @@ fn rule(id: &'static str, name: &'static str, desc: &str) -> SarifRule {
 }
 
 fn logical(name: &str, fqn: String, kind: &'static str) -> Vec<SarifLocation> {
-    vec![SarifLocation {
-        logical_locations: vec![SarifLogicalLocation { name: name.into(), fully_qualified_name: fqn, kind }],
-    }]
+    vec![SarifLocation { logical_locations: vec![SarifLogicalLocation { name: name.into(), fully_qualified_name: fqn, kind }] }]
 }
 
 pub fn render_model(m: &Model) -> String {

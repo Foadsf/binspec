@@ -383,12 +383,28 @@ pub struct Declared {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Stmt {
-    Assign { target: Expr, value: Expr },
+    Assign {
+        target: Expr,
+        value: Expr,
+    },
     Call(Call),
-    If { condition: Expr, then: Vec<Stmt>, otherwise: Vec<Stmt> },
-    While { condition: Expr, body: Vec<Stmt> },
-    DoWhile { body: Vec<Stmt>, condition: Expr },
-    Switch { value: Expr, cases: Vec<Case> },
+    If {
+        condition: Expr,
+        then: Vec<Stmt>,
+        otherwise: Vec<Stmt>,
+    },
+    While {
+        condition: Expr,
+        body: Vec<Stmt>,
+    },
+    DoWhile {
+        body: Vec<Stmt>,
+        condition: Expr,
+    },
+    Switch {
+        value: Expr,
+        cases: Vec<Case>,
+    },
     Return(Option<Expr>),
     Break,
     Continue,
@@ -438,19 +454,49 @@ pub enum Expr {
     Real(String),
     Text(String),
     Bool(bool),
-    Unary { #[serde(deserialize_with = "de_static")] op: StaticStr, value: Box<Expr> },
-    Binary { #[serde(deserialize_with = "de_static")] op: StaticStr, left: Box<Expr>, right: Box<Expr> },
+    Unary {
+        #[serde(deserialize_with = "de_static")]
+        op: StaticStr,
+        value: Box<Expr>,
+    },
+    Binary {
+        #[serde(deserialize_with = "de_static")]
+        op: StaticStr,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     Call(Box<Call>),
     Deref(Box<Expr>),
     AddressOf(Box<Expr>),
-    Index { base: Box<Expr>, index: Box<Expr> },
-    Field { base: Box<Expr>, field: String, arrow: bool },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        field: String,
+        arrow: bool,
+    },
     /// Bytes `offset .. offset + size` of a wider value.
-    Part { base: Box<Expr>, offset: u32, size: u32 },
-    Cast { to: String, value: Box<Expr> },
-    Choose { condition: Box<Expr>, then: Box<Expr>, otherwise: Box<Expr> },
+    Part {
+        base: Box<Expr>,
+        offset: u32,
+        size: u32,
+    },
+    Cast {
+        to: String,
+        value: Box<Expr>,
+    },
+    Choose {
+        condition: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
     /// Statements that run before the value is taken (C's comma operator).
-    After { first: Vec<Stmt>, value: Box<Expr> },
+    After {
+        first: Vec<Stmt>,
+        value: Box<Expr>,
+    },
     Raw(String),
 }
 

@@ -59,8 +59,17 @@ const HEADERS: [u64; 3] = [22, 19, 16];
 
 /// The methods in front of the VMT, from the last one backwards.
 const STANDARD: [&str; 11] = [
-    "Destroy", "FreeInstance", "NewInstance", "DefaultHandler", "Dispatch", "BeforeDestruction", "AfterConstruction",
-    "SafeCallException", "ToString", "GetHashCode", "Equals",
+    "Destroy",
+    "FreeInstance",
+    "NewInstance",
+    "DefaultHandler",
+    "Dispatch",
+    "BeforeDestruction",
+    "AfterConstruction",
+    "SafeCallException",
+    "ToString",
+    "GetHashCode",
+    "Equals",
 ];
 
 struct Reader<'a> {
@@ -275,7 +284,11 @@ impl Reader<'_> {
                     let zero = g.data.get((o + 8).saturating_add(len)..).and_then(|z| z.get(..1 + wide as usize));
                     let control = |c: u16| c < 32 && !matches!(c, 9 | 10 | 13 | 27);
                     let fits = text.is_some_and(|t| {
-                        if wide { !t.chunks_exact(2).any(|c| control(u16::from_le_bytes([c[0], c[1]]))) } else { !t.iter().any(|&c| control(c as u16)) }
+                        if wide {
+                            !t.chunks_exact(2).any(|c| control(u16::from_le_bytes([c[0], c[1]])))
+                        } else {
+                            !t.iter().any(|&c| control(c as u16))
+                        }
                     });
                     if n > 0 && fits && zero.is_some_and(|z| z.iter().all(|&b| b == 0)) {
                         let header = if o >= 4 && matches!(g.data[o - 2..o], [1 | 2, 0]) { 4 } else { 0 };
@@ -466,7 +479,8 @@ pub fn read(p: &mut Program) {
             keep[i] = false;
         }
     }
-    let root = classes.iter().zip(&keep).any(|(c, k)| *k && (c.0.name == "TObject" && c.0.parent.is_none() || c.0.parent.is_some() && c.0.base.is_none()));
+    let root =
+        classes.iter().zip(&keep).any(|(c, k)| *k && (c.0.name == "TObject" && c.0.parent.is_none() || c.0.parent.is_some() && c.0.base.is_none()));
     if !root || keep.iter().filter(|k| **k).count() < 2 {
         return;
     }
@@ -647,7 +661,10 @@ fn class_tables(r: &mut Reader, c: &mut Class, header: u64, starts: &[u64], func
             let n = r.num(at, 2).unwrap_or(0);
             at += 2;
             for _ in 0..n {
-                let (Some(()), Some(cell), Some(offset), Some(name)) = (r.spend(), r.word(at + 1), r.num(at + 1 + ptr, 4), r.name(at + 5 + ptr)) else { break };
+                let (Some(()), Some(cell), Some(offset), Some(name)) = (r.spend(), r.word(at + 1), r.num(at + 1 + ptr, 4), r.name(at + 5 + ptr))
+                else {
+                    break;
+                };
                 at += 6 + ptr + name.len() as u64;
                 let Some(more) = r.num(at, 2).filter(|&n| n >= 2) else { break };
                 at += more;
@@ -801,9 +818,7 @@ fn finally_blocks(p: &mut Program) {
             }
             let (after, block) = match g.data[o + 6] {
                 0xeb => (o + 8, (o + 8) as i64 + g.data[o + 7] as i8 as i64),
-                0xe9 if o + 11 <= g.data.len() => {
-                    (o + 11, (o + 11) as i64 + i32::from_le_bytes(g.data[o + 7..o + 11].try_into().unwrap()) as i64)
-                }
+                0xe9 if o + 11 <= g.data.len() => (o + 11, (o + 11) as i64 + i32::from_le_bytes(g.data[o + 7..o + 11].try_into().unwrap()) as i64),
                 _ => continue,
             };
             let Some(push) = usize::try_from(block - 5).ok().filter(|b| *b < o) else { continue };
@@ -844,7 +859,11 @@ pub fn literal(p: &Program, a: u64) -> Option<String> {
     let n = p.read(a - 4, 4)? as usize;
     if a >= 12 && p.read(a - 10, 2) == Some(2) {
         let b = p.bytes(a, n.checked_mul(2)?)?;
-        Some(char::decode_utf16(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
+        Some(
+            char::decode_utf16(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])))
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        )
     } else {
         Some(crate::ui::dfm::decode(p.bytes(a, n)?))
     }

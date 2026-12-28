@@ -156,9 +156,7 @@ fn pack(ghidra: &Path, output: &Path) -> Result<()> {
                 let truncate: Vec<Value> = lang
                     .children()
                     .filter(|n| n.has_tag_name("truncate_space"))
-                    .map(|n| {
-                        json!([n.attribute("space").unwrap_or(""), n.attribute("size").unwrap_or("0").parse::<u32>().unwrap_or(0)])
-                    })
+                    .map(|n| json!([n.attribute("space").unwrap_or(""), n.attribute("size").unwrap_or("0").parse::<u32>().unwrap_or(0)]))
                     .collect();
                 let description = lang.children().find(|n| n.has_tag_name("description")).and_then(|n| n.text()).unwrap_or("");
                 languages.insert(
@@ -203,8 +201,7 @@ fn pack(ghidra: &Path, output: &Path) -> Result<()> {
         blob_index.insert(name.clone(), json!([body.len(), packed[&i].len(), raw.len()]));
         body.extend(&packed[&i]);
     }
-    let files: Map<String, Value> =
-        slices.into_iter().map(|(k, (b, o, l))| (k, json!([format!("text:{b}"), o, l]))).collect();
+    let files: Map<String, Value> = slices.into_iter().map(|(k, (b, o, l))| (k, json!([format!("text:{b}"), o, l]))).collect();
     let n_lang = languages.len();
     let index = serde_json::to_vec(&json!({"languages": languages, "files": files, "blobs": blob_index}))?;
     let index_xz = xz(&index)?;

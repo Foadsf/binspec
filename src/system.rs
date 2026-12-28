@@ -110,19 +110,12 @@ pub fn link_models(named: &[(String, &Model)]) -> SystemModel {
                 .map(|v| v.iter().copied().filter(|(idx, _, _)| *idx != from_idx).collect::<Vec<_>>())
                 .unwrap_or_default();
             let chosen = if let Some(lib) = imp.library.as_deref() {
-                candidates
-                    .iter()
-                    .copied()
-                    .find(|(idx, _, _)| lib_matches_module(lib, &named[*idx].0))
-                    .or_else(|| candidates.first().copied())
+                candidates.iter().copied().find(|(idx, _, _)| lib_matches_module(lib, &named[*idx].0)).or_else(|| candidates.first().copied())
             } else {
                 candidates.first().copied()
             };
             if let Some((to_idx, addr, ekind)) = chosen {
-                let callers = callers_by_sym
-                    .get(imp.name.as_str())
-                    .map(|s| s.iter().map(|&c| c.to_string()).collect())
-                    .unwrap_or_default();
+                let callers = callers_by_sym.get(imp.name.as_str()).map(|s| s.iter().map(|&c| c.to_string()).collect()).unwrap_or_default();
                 links.push(SymbolLink {
                     from_module: from_name.clone(),
                     to_module: named[to_idx].0.clone(),
@@ -146,13 +139,7 @@ pub fn link_models(named: &[(String, &Model)]) -> SystemModel {
     links.sort_by(|a, b| (&a.from_module, &a.to_module, &a.symbol).cmp(&(&b.from_module, &b.to_module, &b.symbol)));
     unresolved.sort_by(|a, b| (&a.module, &a.library, &a.symbol).cmp(&(&b.module, &b.library, &b.symbol)));
 
-    SystemModel {
-        schema: SYSTEM_SCHEMA.into(),
-        generator: format!("binspec {}", env!("CARGO_PKG_VERSION")),
-        modules,
-        links,
-        unresolved,
-    }
+    SystemModel { schema: SYSTEM_SCHEMA.into(), generator: format!("binspec {}", env!("CARGO_PKG_VERSION")), modules, links, unresolved }
 }
 
 fn sysml_str(s: &str) -> String {
@@ -214,7 +201,16 @@ pub fn render_sysml(sys: &SystemModel) -> String {
         let _ = writeln!(o, "    }}");
 
         let _ = writeln!(o, "    part def {def_name} {{");
-        let _ = writeln!(o, "        doc /* {} ({} {}, {}, {} bits, SHA-256 {}). */", m.name, m.format, m.kind, m.architecture, m.bits, &m.sha256[..m.sha256.len().min(12)]);
+        let _ = writeln!(
+            o,
+            "        doc /* {} ({} {}, {}, {} bits, SHA-256 {}). */",
+            m.name,
+            m.format,
+            m.kind,
+            m.architecture,
+            m.bits,
+            &m.sha256[..m.sha256.len().min(12)]
+        );
         let _ = writeln!(o, "        attribute moduleName : String = {};", sysml_str(&m.name));
         let _ = writeln!(o, "        attribute functionCount : Integer = {};", m.functions);
         let _ = writeln!(o, "        port provides : {}::Provided;", quote(&format!("{} exports", m.name)));
@@ -240,12 +236,7 @@ pub fn render_sysml(sys: &SystemModel) -> String {
     for ((from, to), syms) in &pair_syms {
         let fi = idx_of[from];
         let ti = idx_of[to];
-        let _ = writeln!(
-            o,
-            "        connect m{fi}.{} to m{ti}.provides {{ doc /* {} linked symbols */ }}",
-            quote(&format!("uses {to}")),
-            syms.len()
-        );
+        let _ = writeln!(o, "        connect m{fi}.{} to m{ti}.provides {{ doc /* {} linked symbols */ }}", quote(&format!("uses {to}")), syms.len());
     }
     let _ = writeln!(o, "    }}");
     let _ = writeln!(o, "}}");
@@ -272,11 +263,7 @@ pub fn render_dot(sys: &SystemModel) -> String {
         }
     }
     for ((a, b), syms) in edges {
-        let preview = if syms.len() <= 4 {
-            syms.join(", ")
-        } else {
-            format!("{}, ... ({} total)", syms[..3].join(", "), syms.len())
-        };
+        let preview = if syms.len() <= 4 { syms.join(", ") } else { format!("{}, ... ({} total)", syms[..3].join(", "), syms.len()) };
         let _ = writeln!(o, "  m{a} -> m{b} [label=\"{}\"];", preview.replace('"', "\\\""));
     }
     let _ = writeln!(o, "}}");
@@ -284,10 +271,7 @@ pub fn render_dot(sys: &SystemModel) -> String {
 }
 
 fn esc_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// Emit a self-contained HTML report for a linked multi-binary system.
@@ -375,12 +359,7 @@ mod tests {
         lib.architecture = "x86_64".into();
         lib.bits = 64;
         lib.sha256 = "222222222222".into();
-        lib.exports.push(Export {
-            name: "fast_crc".into(),
-            address: 0x1200,
-            kind: "function",
-            function: Some("fast_crc".into()),
-        });
+        lib.exports.push(Export { name: "fast_crc".into(), address: 0x1200, kind: "function", function: Some("fast_crc".into()) });
 
         let sys = link_models(&[("app".into(), &app), ("libmath.so".into(), &lib)]);
         assert_eq!(sys.links.len(), 1);

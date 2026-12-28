@@ -125,18 +125,8 @@ pub fn redact_str(input: &str) -> (String, usize) {
     }
 
     // 5. Sensitive query/assignment params (`api_key=...`, `token=...`, `secret=...`, `password=...`)
-    const PARAM_KEYS: &[&str] = &[
-        "access_token=",
-        "refresh_token=",
-        "api_key=",
-        "apikey=",
-        "client_secret=",
-        "password=",
-        "passwd=",
-        "secret=",
-        "token=",
-        "auth=",
-    ];
+    const PARAM_KEYS: &[&str] =
+        &["access_token=", "refresh_token=", "api_key=", "apikey=", "client_secret=", "password=", "passwd=", "secret=", "token=", "auth="];
     for key in PARAM_KEYS {
         let mut search_from = 0usize;
         while let Some(rel) = s[search_from..].to_ascii_lowercase().find(key) {

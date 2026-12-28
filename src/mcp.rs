@@ -34,15 +34,7 @@ impl ServerState {
         bundle: bool,
         redact_secrets: bool,
     ) -> Result<&Model> {
-        let key = (
-            path.to_string(),
-            pdb.map(String::from),
-            dsym.map(String::from),
-            svd.map(String::from),
-            skip_runtime,
-            bundle,
-            redact_secrets,
-        );
+        let key = (path.to_string(), pdb.map(String::from), dsym.map(String::from), svd.map(String::from), skip_runtime, bundle, redact_secrets);
         if !self.cache.contains_key(&key) {
             let bin = Path::new(path);
             let data = std::fs::read(bin).with_context(|| format!("cannot read '{path}'"))?;
@@ -80,15 +72,12 @@ impl ServerState {
             }
             let full = std::path::absolute(bin)?;
             let full_str = full.to_str().context("path is not valid Unicode")?.to_string();
-            let pdb_abs = pdb
-                .map(|p| std::path::absolute(Path::new(p))?.to_str().map(String::from).context("pdb path is not valid Unicode"))
-                .transpose()?;
-            let dsym_abs = dsym
-                .map(|p| std::path::absolute(Path::new(p))?.to_str().map(String::from).context("dsym path is not valid Unicode"))
-                .transpose()?;
-            let svd_abs = svd
-                .map(|p| std::path::absolute(Path::new(p))?.to_str().map(String::from).context("svd path is not valid Unicode"))
-                .transpose()?;
+            let pdb_abs =
+                pdb.map(|p| std::path::absolute(Path::new(p))?.to_str().map(String::from).context("pdb path is not valid Unicode")).transpose()?;
+            let dsym_abs =
+                dsym.map(|p| std::path::absolute(Path::new(p))?.to_str().map(String::from).context("dsym path is not valid Unicode")).transpose()?;
+            let svd_abs =
+                svd.map(|p| std::path::absolute(Path::new(p))?.to_str().map(String::from).context("svd path is not valid Unicode")).transpose()?;
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
             let opts = analyze::Options {
                 job: engine::Job {
@@ -295,8 +284,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
                 .iter()
                 .filter(|f| {
                     filter.as_deref().is_none_or(|q| {
-                        f.name.to_ascii_lowercase().contains(q)
-                            || f.demangled.as_deref().is_some_and(|d| d.to_ascii_lowercase().contains(q))
+                        f.name.to_ascii_lowercase().contains(q) || f.demangled.as_deref().is_some_and(|d| d.to_ascii_lowercase().contains(q))
                     })
                 })
                 .collect();
@@ -329,11 +317,8 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
             let fmt = str_arg("format").unwrap_or("c");
             let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false, false, false)?;
             let addr_q = crate::parse_number(query.trim_start_matches("fn_")).ok();
-            let func = m
-                .functions
-                .iter()
-                .find(|f| f.name == query || addr_q == Some(f.address))
-                .ok_or_else(|| anyhow!("no function matching '{query}'"))?;
+            let func =
+                m.functions.iter().find(|f| f.name == query || addr_q == Some(f.address)).ok_or_else(|| anyhow!("no function matching '{query}'"))?;
             match fmt {
                 "c" => Ok(emit::c::function_body(func)),
                 "json" => Ok(serde_json::to_string_pretty(func)?),
@@ -374,15 +359,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
         "inspect_ui" => {
             let path = str_arg("path").ok_or_else(|| anyhow!("missing 'path'"))?;
             let fmt = str_arg("format").unwrap_or("json");
-            let m = state.load_model(
-                path,
-                str_arg("pdb"),
-                str_arg("dsym"),
-                str_arg("svd"),
-                false,
-                bool_arg("bundle"),
-                bool_arg("redact_secrets"),
-            )?;
+            let m = state.load_model(path, str_arg("pdb"), str_arg("dsym"), str_arg("svd"), false, bool_arg("bundle"), bool_arg("redact_secrets"))?;
             match fmt {
                 "ui-xml" => Ok(emit::ui_xml::render(m)),
                 "slint" => Ok(emit::slint::render(m)),
@@ -430,7 +407,9 @@ pub fn handle_message(state: &mut ServerState, line: &str) -> Option<String> {
     let req: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
         Err(e) => {
-            return Some(json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32700, "message": format!("parse error: {e}") } }).to_string());
+            return Some(
+                json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32700, "message": format!("parse error: {e}") } }).to_string(),
+            );
         }
     };
     let id = req.get("id").cloned();

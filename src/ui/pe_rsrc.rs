@@ -178,14 +178,7 @@ pub fn parse_rsrc_section(rsrc: &[u8], rsrc_rva: u32, out: &mut PeUiResult) {
     }
 }
 
-fn walk_dir<'a>(
-    rsrc: &'a [u8],
-    rsrc_rva: u32,
-    dir_off: usize,
-    path: &mut Vec<ResId>,
-    out: &mut Vec<(ResId, ResId, &'a [u8])>,
-    depth: usize,
-) {
+fn walk_dir<'a>(rsrc: &'a [u8], rsrc_rva: u32, dir_off: usize, path: &mut Vec<ResId>, out: &mut Vec<(ResId, ResId, &'a [u8])>, depth: usize) {
     if depth > 4 || out.len() >= 2048 || dir_off + 16 > rsrc.len() {
         return;
     }
@@ -261,7 +254,11 @@ fn classify_win32_control(class: &SzOrOrd, style: u32) -> (&'static str, String,
             let role = if low.contains("button") {
                 "button"
             } else if low.contains("edit") || low.contains("scintilla") {
-                if low.contains("rich") { "textarea" } else { "text_input" }
+                if low.contains("rich") {
+                    "textarea"
+                } else {
+                    "text_input"
+                }
             } else if low.contains("static") || low.contains("label") {
                 "label"
             } else if low.contains("listview") {
@@ -336,11 +333,7 @@ pub fn parse_dialog_template(b: &[u8], res_name: &str) -> Option<(UiView, Option
                 let mut attrs = BTreeMap::new();
                 attrs.insert("font_family".into(), face);
                 attrs.insert("font_size_pt".into(), pt.to_string());
-                font_style = Some(UiStyle {
-                    name: format!("dialog_{res_name}_font"),
-                    kind: "font".into(),
-                    attributes: attrs,
-                });
+                font_style = Some(UiStyle { name: format!("dialog_{res_name}_font"), kind: "font".into(), attributes: attrs });
             }
         }
     }
@@ -384,11 +377,7 @@ pub fn parse_dialog_template(b: &[u8], res_name: &str) -> Option<(UiView, Option
             SzOrOrd::Ord(o) => Some(format!("#{o}")),
             _ => None,
         };
-        let res_id = if ctrl_id != 0xffff && ctrl_id != 0xffff_ffff {
-            Some(ctrl_id.to_string())
-        } else {
-            None
-        };
+        let res_id = if ctrl_id != 0xffff && ctrl_id != 0xffff_ffff { Some(ctrl_id.to_string()) } else { None };
         widgets.push(UiWidget {
             id: format!("dlg_{res_name}_ctrl_{}", idx + 1),
             role: role.into(),
@@ -441,13 +430,7 @@ pub fn parse_menu_template(b: &[u8], res_name: &str) -> Option<UiMenu> {
     if items.is_empty() {
         return None;
     }
-    Some(UiMenu {
-        id: format!("menu_{res_name}"),
-        name: format!("Menu_{res_name}"),
-        source: "pe_resource".into(),
-        view: None,
-        items,
-    })
+    Some(UiMenu { id: format!("menu_{res_name}"), name: format!("Menu_{res_name}"), source: "pe_resource".into(), view: None, items })
 }
 
 fn split_menu_label(raw: &str) -> (String, Option<String>) {
@@ -603,13 +586,7 @@ pub fn parse_accelerator_table(b: &[u8], out: &mut Vec<UiShortcut>) {
             parts.push("Shift".to_string());
         }
         parts.push(vk_name(key, flags & 0x01 != 0));
-        out.push(UiShortcut {
-            keys: parts.join("+"),
-            command_id: Some(cmd.to_string()),
-            action: None,
-            handler: None,
-            view: None,
-        });
+        out.push(UiShortcut { keys: parts.join("+"), command_id: Some(cmd.to_string()), action: None, handler: None, view: None });
         if flags & 0x80 != 0 {
             break;
         }

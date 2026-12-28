@@ -3,9 +3,7 @@
 //! - `--har <file.har>`: ingests HAR 1.2 network captures (API endpoints with inferred JSON schemas,
 //!   auth header names, and server-rendered HTML DOM views + structural landmarks)
 
-use crate::ir::{
-    AppSurfaces, Model, NetworkEndpoint, UiEvent, UiMenu, UiMenuItem, UiModel, UiRect, UiShortcut, UiView, UiWidget,
-};
+use crate::ir::{AppSurfaces, Model, NetworkEndpoint, UiEvent, UiMenu, UiMenuItem, UiModel, UiRect, UiShortcut, UiView, UiWidget};
 use crate::redact::redact_str;
 use crate::ui::markup;
 use anyhow::{anyhow, Context, Result};
@@ -184,17 +182,8 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
     let root: Value = serde_json::from_str(json_text).context("invalid --ui-capture JSON")?;
     let obj = root.as_object().ok_or_else(|| anyhow!("--ui-capture root must be a JSON object"))?;
 
-    let fabric = obj
-        .get("fabric")
-        .or_else(|| obj.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("gui");
-    let framework = obj
-        .get("framework")
-        .or_else(|| obj.get("app_model"))
-        .or_else(|| obj.get("backend"))
-        .and_then(Value::as_str)
-        .map(String::from);
+    let fabric = obj.get("fabric").or_else(|| obj.get("kind")).and_then(Value::as_str).unwrap_or("gui");
+    let framework = obj.get("framework").or_else(|| obj.get("app_model")).or_else(|| obj.get("backend")).and_then(Value::as_str).map(String::from);
 
     let mut new_views: Vec<UiView> = Vec::new();
     let mut new_menus: Vec<UiMenu> = Vec::new();
@@ -207,11 +196,7 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             for (i, wv) in arr.iter().enumerate() {
                 let Some(wobj) = wv.as_object() else { continue };
-                let title = wobj
-                    .get("title")
-                    .or_else(|| wobj.get("name"))
-                    .and_then(Value::as_str)
-                    .map(String::from);
+                let title = wobj.get("title").or_else(|| wobj.get("name")).and_then(Value::as_str).map(String::from);
                 let mut widgets = Vec::new();
                 for ckey in ["controls", "elements", "widgets", "children"] {
                     if let Some(carr) = wobj.get(ckey).and_then(Value::as_array) {
@@ -222,11 +207,7 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
                         }
                     }
                 }
-                let vid = wobj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("capture_view_{}", i + 1));
+                let vid = wobj.get("id").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("capture_view_{}", i + 1));
                 new_views.push(UiView {
                     id: vid.clone(),
                     name: title.clone().unwrap_or(vid),
@@ -345,16 +326,8 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
     }
 
     // Link captured widget command_ids to existing statically recovered WM_COMMAND events if present.
-    let static_cmd_handlers: BTreeMap<String, String> = m
-        .ui
-        .as_ref()
-        .map(|u| {
-            u.events
-                .iter()
-                .filter_map(|e| Some((e.command_id.clone()?, e.handler.clone()?)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let static_cmd_handlers: BTreeMap<String, String> =
+        m.ui.as_ref().map(|u| u.events.iter().filter_map(|e| Some((e.command_id.clone()?, e.handler.clone()?))).collect()).unwrap_or_default();
     fn link_handlers(ws: &mut [UiWidget], map: &BTreeMap<String, String>) {
         for w in ws {
             if let Some(rid) = &w.resource_id {
@@ -422,11 +395,7 @@ pub fn json_shape(v: &Value, depth: usize) -> String {
             }
         }
         Value::Object(map) => {
-            let mut parts: Vec<String> = map
-                .iter()
-                .take(12)
-                .map(|(k, val)| format!("{k}: {}", json_shape(val, depth + 1)))
-                .collect();
+            let mut parts: Vec<String> = map.iter().take(12).map(|(k, val)| format!("{k}: {}", json_shape(val, depth + 1))).collect();
             if map.len() > 12 {
                 parts.push(format!("+{} more", map.len() - 12));
             }
@@ -441,8 +410,7 @@ fn normalize_url_path(raw_path: &str) -> String {
         .split('/')
         .map(|seg| {
             if !seg.is_empty()
-                && (seg.bytes().all(|b| b.is_ascii_digit())
-                    || (seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')))
+                && (seg.bytes().all(|b| b.is_ascii_digit()) || (seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')))
             {
                 "{id}"
             } else {
@@ -489,10 +457,7 @@ fn extract_html_landmarks(html: &str) -> Vec<String> {
 /// Automatically redacts credentials/tokens from URLs and bodies (never stores raw secret values).
 pub fn merge_har(m: &mut Model, har_text: &str) -> Result<()> {
     let root: Value = serde_json::from_str(har_text).context("invalid --har JSON")?;
-    let entries = root
-        .pointer("/log/entries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("--har file missing log.entries array"))?;
+    let entries = root.pointer("/log/entries").and_then(Value::as_array).ok_or_else(|| anyhow!("--har file missing log.entries array"))?;
 
     let mut grouped: BTreeMap<(String, String, String), (BTreeSet<String>, Option<String>, Option<String>)> = BTreeMap::new();
     let mut html_views: Vec<UiView> = Vec::new();
@@ -510,11 +475,7 @@ pub fn merge_har(m: &mut Model, har_text: &str) -> Result<()> {
             None => (after_scheme, "/"),
         };
         let norm_path = normalize_url_path(raw_path);
-        let mime = resp
-            .pointer("/content/mimeType")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let mime = resp.pointer("/content/mimeType").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
         let body_text = resp.pointer("/content/text").and_then(Value::as_str).unwrap_or("");
 
         // Server-rendered HTML document -> UI view + structural DOM landmarks
@@ -543,9 +504,7 @@ pub fn merge_har(m: &mut Model, har_text: &str) -> Result<()> {
         if !is_api {
             continue;
         }
-        let entry_slot = grouped
-            .entry((method, host.to_string(), norm_path))
-            .or_insert_with(|| (BTreeSet::new(), None, None));
+        let entry_slot = grouped.entry((method, host.to_string(), norm_path)).or_insert_with(|| (BTreeSet::new(), None, None));
 
         if let Some(hdrs) = req.get("headers").and_then(Value::as_array) {
             for h in hdrs {

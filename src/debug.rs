@@ -36,10 +36,7 @@ pub struct DebugFn {
 }
 
 pub fn is_c_ident(s: &str) -> bool {
-    !s.is_empty()
-        && !s.as_bytes()[0].is_ascii_digit()
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !RESERVED.contains(&s)
+    !s.is_empty() && !s.as_bytes()[0].is_ascii_digit() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !RESERVED.contains(&s)
 }
 
 /// Sanitize a decompiler-dialect type against the set of composite types actually registered in Ghidra.
@@ -110,9 +107,9 @@ impl DebugFn {
 }
 
 const RESERVED: &[&str] = &[
-    "auto", "bool", "break", "case", "char", "code", "const", "continue", "default", "do", "double", "else", "enum", "extern",
-    "float", "for", "goto", "if", "inline", "int", "long", "register", "return", "short", "signed", "sizeof", "static",
-    "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "true", "false",
+    "auto", "bool", "break", "case", "char", "code", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for",
+    "goto", "if", "inline", "int", "long", "register", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+    "unsigned", "void", "volatile", "while", "true", "false",
 ];
 
 type R<'a> = EndianSlice<'a, RunTimeEndian>;
@@ -240,11 +237,9 @@ impl<'a> Names<'a, '_> {
     fn reference(&self, u: usize, e: &gimli::DebuggingInformationEntry<R<'a>>, at: gimli::DwAt) -> Option<DieRef> {
         match e.attr_value(at)? {
             AttributeValue::UnitRef(offset) => Some(DieRef { unit: u, offset }),
-            AttributeValue::DebugInfoRef(dio) => self
-                .units
-                .iter()
-                .enumerate()
-                .find_map(|(idx, unit)| dio.to_unit_offset(&unit.header).map(|offset| DieRef { unit: idx, offset })),
+            AttributeValue::DebugInfoRef(dio) => {
+                self.units.iter().enumerate().find_map(|(idx, unit)| dio.to_unit_offset(&unit.header).map(|offset| DieRef { unit: idx, offset }))
+            }
             _ => None,
         }
     }
@@ -351,7 +346,10 @@ fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
                 subs.push(e.offset());
             } else if is_record(e.tag()) && e.attr_value(gimli::DW_AT_name).is_some() && e.attr_value(gimli::DW_AT_declaration).is_none() {
                 records.push(e.offset());
-            } else if e.tag() == gimli::DW_TAG_variable && e.attr_value(gimli::DW_AT_location).is_some() && e.attr_value(gimli::DW_AT_declaration).is_none() {
+            } else if e.tag() == gimli::DW_TAG_variable
+                && e.attr_value(gimli::DW_AT_location).is_some()
+                && e.attr_value(gimli::DW_AT_declaration).is_none()
+            {
                 vars.push(e.offset());
             }
         }
@@ -640,9 +638,7 @@ fn dwarf_global(n: &Names, r: DieRef) -> Option<(u64, DebugGlobal)> {
         return None;
     }
     let ty = n.ty(ty_ref, 0).0;
-    let size = ty_ref
-        .and_then(|tr| n.unit(tr.unit).entry(tr.offset).ok()?.attr_value(gimli::DW_AT_byte_size)?.udata_value())
-        .unwrap_or(0);
+    let size = ty_ref.and_then(|tr| n.unit(tr.unit).entry(tr.offset).ok()?.attr_value(gimli::DW_AT_byte_size)?.udata_value()).unwrap_or(0);
     Some((addr, DebugGlobal { name, ty, size }))
 }
 
@@ -787,11 +783,7 @@ fn pdb_fields(finder: &pdb2::TypeFinder<'_>, mut idx: pdb2::TypeIndex, bits: u32
         for entry in list.fields {
             match entry {
                 pdb2::TypeData::Member(m) => {
-                    fields.push(Field {
-                        name: m.name.to_string().into_owned(),
-                        ty: pdb_type(finder, m.field_type, bits, 0).0,
-                        offset: m.offset,
-                    });
+                    fields.push(Field { name: m.name.to_string().into_owned(), ty: pdb_type(finder, m.field_type, bits, 0).0, offset: m.offset });
                 }
                 pdb2::TypeData::Enumerate(ev) => {
                     values.push((ev.name.to_string().into_owned(), pdb_variant(ev.value)));

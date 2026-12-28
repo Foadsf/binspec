@@ -3,12 +3,32 @@ use std::path::Path;
 
 const SOURCES: &[&str] = &[
     // CORE
-    "xml", "marshal", "space", "float", "address", "pcoderaw", "translate", "opcodes", "globalcontext",
+    "xml",
+    "marshal",
+    "space",
+    "float",
+    "address",
+    "pcoderaw",
+    "translate",
+    "opcodes",
+    "globalcontext",
     // SLEIGH
-    "sleigh", "pcodeparse", "pcodecompile", "sleighbase", "slghsymbol", "slghpatexpress", "slghpattern",
-    "semantics", "context", "slaformat", "compression", "filemanage",
+    "sleigh",
+    "pcodeparse",
+    "pcodecompile",
+    "sleighbase",
+    "slghsymbol",
+    "slghpatexpress",
+    "slghpattern",
+    "semantics",
+    "context",
+    "slaformat",
+    "compression",
+    "filemanage",
     // SLACOMP
-    "slgh_compile", "slghparse", "slghscan",
+    "slgh_compile",
+    "slghparse",
+    "slghscan",
 ];
 
 fn main() {
@@ -20,7 +40,13 @@ fn main() {
     }
 
     let mut b = cc::Build::new();
-    b.cpp(true).std("c++14").warnings(false).include(root.join("cpp")).include(root.join("zlib")).define("LOCAL_ZLIB", None).define("main", "sleigh_main_unused");
+    b.cpp(true)
+        .std("c++14")
+        .warnings(false)
+        .include(root.join("cpp"))
+        .include(root.join("zlib"))
+        .define("LOCAL_ZLIB", None)
+        .define("main", "sleigh_main_unused");
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
         b.define("_WINDOWS", None).define("NOMINMAX", None).flag_if_supported("/EHsc");
     }

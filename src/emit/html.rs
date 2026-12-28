@@ -113,11 +113,7 @@ pub fn render_model(m: &Model) -> String {
     } else {
         String::new()
     };
-    let surf_tab = if m.surfaces.is_some() {
-        "<button class=\"tab\" onclick=\"showTab('surfaces',this)\">Surfaces</button>"
-    } else {
-        ""
-    };
+    let surf_tab = if m.surfaces.is_some() { "<button class=\"tab\" onclick=\"showTab('surfaces',this)\">Surfaces</button>" } else { "" };
     let sec_tab = if m.security.is_some() || m.protocols.is_some() {
         "<button class=\"tab\" onclick=\"showTab('sec',this)\">Security &amp; Protocols</button>"
     } else {
@@ -221,11 +217,7 @@ pub fn render_model(m: &Model) -> String {
     let _ = writeln!(o, "<section id=\"tab-ifaces\" class=\"panel\"><h3>Imports ({})</h3>", m.imports.len());
     let _ = writeln!(o, "<table><thead><tr><th>Library</th><th>Name</th><th>Kind</th><th>Signature</th></tr></thead><tbody>");
     for imp in &m.imports {
-        let sig = imp
-            .returns
-            .as_ref()
-            .map(|r| format!("{r} ({})", imp.parameters.join(", ")))
-            .unwrap_or_default();
+        let sig = imp.returns.as_ref().map(|r| format!("{r} ({})", imp.parameters.join(", "))).unwrap_or_default();
         let _ = writeln!(
             o,
             "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td><code>{}</code></td></tr>",
@@ -235,7 +227,11 @@ pub fn render_model(m: &Model) -> String {
             esc(&sig)
         );
     }
-    let _ = writeln!(o, "</tbody></table><h3>Exports ({})</h3><table><thead><tr><th>Name</th><th>Address</th><th>Kind</th></tr></thead><tbody>", m.exports.len());
+    let _ = writeln!(
+        o,
+        "</tbody></table><h3>Exports ({})</h3><table><thead><tr><th>Name</th><th>Address</th><th>Kind</th></tr></thead><tbody>",
+        m.exports.len()
+    );
     for ex in &m.exports {
         let _ = writeln!(o, "<tr><td><code>{}</code></td><td><code>{:#x}</code></td><td>{}</td></tr>", esc(&ex.name), ex.address, ex.kind);
     }
@@ -276,7 +272,11 @@ pub fn render_model(m: &Model) -> String {
         }
         let _ = writeln!(o, "</tbody></table>");
     }
-    let _ = writeln!(o, "<h3>Globals ({})</h3><table><thead><tr><th>Name</th><th>Address</th><th>Type</th><th>Initial</th></tr></thead><tbody>", m.globals.len());
+    let _ = writeln!(
+        o,
+        "<h3>Globals ({})</h3><table><thead><tr><th>Name</th><th>Address</th><th>Type</th><th>Initial</th></tr></thead><tbody>",
+        m.globals.len()
+    );
     for g in &m.globals {
         let _ = writeln!(
             o,
@@ -372,7 +372,12 @@ pub fn render_model(m: &Model) -> String {
             }
             let _ = writeln!(o, "<h3>Menus ({})</h3>", ui.menus.len());
             for menu in &ui.menus {
-                let _ = writeln!(o, "<details><summary>{} <span class=\"ui-meta\">{}</span></summary>", esc(&menu.name), esc(menu.view.as_deref().unwrap_or(&menu.source)));
+                let _ = writeln!(
+                    o,
+                    "<details><summary>{} <span class=\"ui-meta\">{}</span></summary>",
+                    esc(&menu.name),
+                    esc(menu.view.as_deref().unwrap_or(&menu.source))
+                );
                 render_ui_items(&menu.items, &mut o);
                 let _ = writeln!(o, "</details>");
             }
@@ -443,7 +448,11 @@ pub fn render_model(m: &Model) -> String {
             let _ = writeln!(o, "</div>");
         }
         if !s.scripting_engines.is_empty() {
-            let _ = writeln!(o, "<h3>Embedded Scripting Engines ({})</h3><table><thead><tr><th>Language</th><th>Evidence</th></tr></thead><tbody>", s.scripting_engines.len());
+            let _ = writeln!(
+                o,
+                "<h3>Embedded Scripting Engines ({})</h3><table><thead><tr><th>Language</th><th>Evidence</th></tr></thead><tbody>",
+                s.scripting_engines.len()
+            );
             for e in &s.scripting_engines {
                 let _ = writeln!(o, "<tr><td><code>{}</code></td><td><code>{}</code></td></tr>", esc(&e.language), esc(&e.evidence.join(", ")));
             }
@@ -453,7 +462,11 @@ pub fn render_model(m: &Model) -> String {
             let _ = writeln!(o, "<h3>Plugin System</h3><div class=\"card\" style=\"margin-bottom:14px;\"><strong>Loaders:</strong> <code>{}</code> | <strong>Paths:</strong> <code>{}</code></div>", esc(&s.plugin_loaders.join(", ")), esc(&s.plugin_paths.join(", ")));
         }
         if !s.ipc_protocols.is_empty() {
-            let _ = writeln!(o, "<h3>IPC &amp; Automation Protocols ({})</h3><table><thead><tr><th>Protocol</th><th>Evidence</th></tr></thead><tbody>", s.ipc_protocols.len());
+            let _ = writeln!(
+                o,
+                "<h3>IPC &amp; Automation Protocols ({})</h3><table><thead><tr><th>Protocol</th><th>Evidence</th></tr></thead><tbody>",
+                s.ipc_protocols.len()
+            );
             for ipc in &s.ipc_protocols {
                 let _ = writeln!(o, "<tr><td><code>{}</code></td><td>{}</td></tr>", esc(&ipc.protocol), esc(&ipc.evidence));
             }
@@ -482,7 +495,11 @@ pub fn render_model(m: &Model) -> String {
         let _ = writeln!(o, "<section id=\"tab-sec\" class=\"panel\">");
         if let Some(sec) = &m.security {
             if let Some(h) = &sec.hardening {
-                let flag = |v: Option<bool>| match v { Some(true) => "enabled", Some(false) => "disabled", None => "n/a" };
+                let flag = |v: Option<bool>| match v {
+                    Some(true) => "enabled",
+                    Some(false) => "disabled",
+                    None => "n/a",
+                };
                 let _ = writeln!(
                     o,
                     "<div class=\"card\" style=\"margin-bottom:14px;\"><strong>Hardening:</strong> PIE <code>{}</code> | NX <code>{}</code> | RELRO <code>{}</code> | Canary <code>{}</code> | CFG <code>{}</code> | Fortify <code>{}</code></div>",
@@ -514,12 +531,22 @@ pub fn render_model(m: &Model) -> String {
             if !proto.crypto.is_empty() {
                 let _ = writeln!(o, "<h3>Detected Cryptographic Constants ({})</h3><table><thead><tr><th>Algorithm</th><th>Kind</th><th>Offset</th></tr></thead><tbody>", proto.crypto.len());
                 for c in &proto.crypto {
-                    let _ = writeln!(o, "<tr><td><code>{}</code></td><td>{}</td><td><code>{:#x}</code></td></tr>", esc(&c.algorithm), esc(&c.kind), c.offset);
+                    let _ = writeln!(
+                        o,
+                        "<tr><td><code>{}</code></td><td>{}</td><td><code>{:#x}</code></td></tr>",
+                        esc(&c.algorithm),
+                        esc(&c.kind),
+                        c.offset
+                    );
                 }
                 let _ = writeln!(o, "</tbody></table>");
             }
             if !proto.certificates.is_empty() {
-                let _ = writeln!(o, "<h3>Embedded Certificates ({})</h3><table><thead><tr><th>Kind</th><th>Offset</th><th>Bytes</th></tr></thead><tbody>", proto.certificates.len());
+                let _ = writeln!(
+                    o,
+                    "<h3>Embedded Certificates ({})</h3><table><thead><tr><th>Kind</th><th>Offset</th><th>Bytes</th></tr></thead><tbody>",
+                    proto.certificates.len()
+                );
                 for c in &proto.certificates {
                     let _ = writeln!(o, "<tr><td>{}</td><td><code>{:#x}</code></td><td>{}</td></tr>", esc(&c.kind), c.offset, c.bytes);
                 }
@@ -584,7 +611,13 @@ pub fn render_diff(d: &Diff) -> String {
         let _ = writeln!(o, "<div class=\"card\">No semantic differences detected.</div>");
     } else {
         for f in &d.functions.changed {
-            let _ = writeln!(o, "<div class=\"card\" style=\"margin-bottom:14px;\"><h3><code>{}</code> ({} -> {})</h3>", esc(&f.name), esc(&f.before_address), esc(&f.after_address));
+            let _ = writeln!(
+                o,
+                "<div class=\"card\" style=\"margin-bottom:14px;\"><h3><code>{}</code> ({} -> {})</h3>",
+                esc(&f.name),
+                esc(&f.before_address),
+                esc(&f.after_address)
+            );
             if !f.pseudocode_diff.is_empty() {
                 let _ = writeln!(o, "<pre>");
                 for line in &f.pseudocode_diff {

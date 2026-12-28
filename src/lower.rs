@@ -122,19 +122,18 @@ impl Types<'_> {
     /// C computes with at least 32 bits.
     fn promoted(&self, ty: String) -> String {
         let small = !matches!(self.kind(&ty), Kind::Pointer | Kind::Real) && self.size(&ty).is_some_and(|n| n < 4);
-        if small { "int32_t".into() } else { ty }
+        if small {
+            "int32_t".into()
+        } else {
+            ty
+        }
     }
 
     pub fn field_info(&self, base: &Expr, field: &str, arrow: bool) -> Option<(&str, u64)> {
         let fields = self.fields?;
         let base_ty = self.of(base);
         let record_ty = if arrow { pointee(&base_ty)? } else { base_ty };
-        let clean = record_ty
-            .trim()
-            .trim_start_matches("const ")
-            .trim_start_matches("struct ")
-            .trim_start_matches("union ")
-            .trim();
+        let clean = record_ty.trim().trim_start_matches("const ").trim_start_matches("struct ").trim_start_matches("union ").trim();
         fields.get(&(clean.to_string(), field.to_string())).map(|(ty, off)| (ty.as_str(), *off))
     }
 
@@ -190,9 +189,7 @@ impl Types<'_> {
             Expr::Part { size, .. } => format!("undefined{size}"),
             Expr::Choose { then, .. } => self.of(then),
             Expr::After { value, .. } => self.of(value),
-            Expr::Field { base, field, arrow } => {
-                self.field_info(base, field, *arrow).map_or_else(|| "unknown".into(), |(ty, _)| ty.to_string())
-            }
+            Expr::Field { base, field, arrow } => self.field_info(base, field, *arrow).map_or_else(|| "unknown".into(), |(ty, _)| ty.to_string()),
             Expr::Raw(_) => "unknown".into(),
         }
     }
@@ -407,10 +404,8 @@ impl Purify<'_, '_> {
                 }
                 Stmt::Switch { value, cases } => {
                     let value = self.expr(value, out);
-                    let cases = cases
-                        .iter()
-                        .map(|c| Case { values: c.values.clone(), body: self.list(&c.body), falls_through: c.falls_through })
-                        .collect();
+                    let cases =
+                        cases.iter().map(|c| Case { values: c.values.clone(), body: self.list(&c.body), falls_through: c.falls_through }).collect();
                     out.push(Stmt::Switch { value, cases });
                 }
                 s => out.push(s.clone()),
@@ -714,7 +709,16 @@ mod tests {
         let sizes = BTreeMap::from([("node".to_string(), 24)]);
         let returns = BTreeMap::new();
         let t = Types { vars: BTreeMap::new(), pointer: 4, sizes: &sizes, returns: &returns, fields: None };
-        for (ty, n) in [("uint32_t", 4), ("undefined8", 8), ("char *", 4), ("int16_t[3]", 6), ("node", 24), ("float80", 10), ("undefined1 (*)[16]", 4), ("char16_t", 2)] {
+        for (ty, n) in [
+            ("uint32_t", 4),
+            ("undefined8", 8),
+            ("char *", 4),
+            ("int16_t[3]", 6),
+            ("node", 24),
+            ("float80", 10),
+            ("undefined1 (*)[16]", 4),
+            ("char16_t", 2),
+        ] {
             assert_eq!(t.size(ty), Some(n), "{ty}");
         }
         assert_eq!(pointee("undefined1 (*)[16]").as_deref(), Some("undefined1[16]"));

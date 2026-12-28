@@ -318,11 +318,7 @@ mod tests {
             calls: vec!["quit_app".into(), "save_doc".into()],
             uses: vec!["getch".into()],
             calls_through_pointers: false,
-            strings: vec![
-                "\x1b[?1049h\x1b[2;4HDashboard".into(),
-                "\x1b[3;2H┌─── Status ───┐".into(),
-                "\x1b[20;1H[q] Quit  [s] Save".into(),
-            ],
+            strings: vec!["\x1b[?1049h\x1b[2;4HDashboard".into(), "\x1b[3;2H┌─── Status ───┐".into(), "\x1b[20;1H[q] Quit  [s] Save".into()],
             body: lifted.body,
         });
 
