@@ -1,13 +1,16 @@
 //! Platform- and framework-agnostic UI/UX extraction engine.
 //!
 //! Combines three complementary layers:
-//! 1. Binary resource templates (PE `.rsrc`: `RT_DIALOG`, `RT_MENU`, `RT_ACCELERATOR`, `RT_HTML`)
+//! 1. Binary resource templates (PE `.rsrc`: `RT_DIALOG`, `RT_MENU`, `RT_ACCELERATOR`, `RT_HTML`,
+//!    and the forms of Delphi, C++Builder and Lazarus)
 //! 2. Embedded declarative UI markup (GTK/Glade XML, Qt `.ui`, QML, WPF/Avalonia XAML, XIB, HTML5)
 //! 3. Imperative GUI & TUI IR analysis (Win32, Dear ImGui, GTK, Qt, Nuklear, raygui, SDL/GLFW,
 //!    ncurses/PDCurses, ratatui/crossterm/bubbletea, ANSI/VT100 escapes, and key/command dispatch)
 
 pub mod bundle;
 pub mod containers;
+pub mod dfm;
+pub mod forms;
 pub mod imperative;
 pub mod markup;
 pub mod pe_rsrc;
@@ -26,6 +29,7 @@ fn attach_widget_handlers(widgets: &mut [UiWidget], cmd_handlers: &BTreeMap<Stri
                         command_id: Some(rid.clone()),
                         handler: Some(h.clone()),
                         source_function: None,
+                        handler_address: None,
                     });
                 }
             }
@@ -60,6 +64,7 @@ pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::Bundl
     let pe = pe_rsrc::extract_pe_resources(data);
     let cont = containers::extract_containers(data);
     let mk = markup::extract_embedded_markup(data, &pe.raw_html, &pe.raw_rcdata);
+    let forms = forms::extract(data, &pe.forms, &pe.delphi_markers, m);
     let imp = imperative::extract_imperative_ui(m);
 
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
@@ -68,6 +73,10 @@ pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::Bundl
 
     if !pe.views.is_empty() || !pe.menus.is_empty() || !pe.shortcuts.is_empty() {
         frameworks.insert("Win32".into());
+        gui_seen = true;
+    }
+    if !forms.frameworks.is_empty() {
+        frameworks.extend(forms.frameworks);
         gui_seen = true;
     }
     if !cont.frameworks.is_empty() || !cont.views.is_empty() {
@@ -88,6 +97,7 @@ pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::Bundl
 
     let mut views = Vec::new();
     views.extend(pe.views);
+    views.extend(forms.views);
     views.extend(cont.views);
     views.extend(mk.views);
     if let Some(b) = bundle {
@@ -97,6 +107,7 @@ pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::Bundl
 
     let mut menus = Vec::new();
     menus.extend(pe.menus);
+    menus.extend(forms.menus);
     menus.extend(cont.menus);
     menus.extend(mk.menus);
     if let Some(b) = bundle {
@@ -106,9 +117,11 @@ pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::Bundl
 
     let mut shortcuts = Vec::new();
     shortcuts.extend(pe.shortcuts);
+    shortcuts.extend(forms.shortcuts);
     shortcuts.extend(imp.shortcuts);
 
     let mut events = Vec::new();
+    events.extend(forms.events);
     events.extend(cont.events);
     events.extend(mk.events);
     if let Some(b) = bundle {
@@ -118,6 +131,7 @@ pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::Bundl
 
     let mut styles = Vec::new();
     styles.extend(pe.styles);
+    styles.extend(forms.styles);
     styles.extend(cont.styles);
     styles.extend(mk.styles);
     if let Some(b) = bundle {
@@ -126,6 +140,7 @@ pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::Bundl
     styles.extend(imp.styles);
 
     let mut observability_notes = cont.observability_notes;
+    observability_notes.extend(forms.notes);
     if let Some(b) = bundle {
         observability_notes.extend(b.observability_notes.clone());
     }

@@ -46,6 +46,12 @@ fn adversarial_corpus() -> Vec<Vec<u8>> {
         // Deeply nested XML/HTML & QML
         format!("{}{}", "<interface><object class=\"GtkBox\">".repeat(80), "</object></interface>".repeat(80)).into_bytes(),
         format!("import QtQuick 2.15\n{}{}", "Item { ".repeat(120), "}".repeat(120)).into_bytes(),
+        // Delphi forms: length bombs, endless nesting, unknown types of values
+        [b"TPF0\x01T\x01F\x01P\x0a".as_slice(), &[0xff; 64]].concat(),
+        [b"TPF0".as_slice(), &b"\x01T\x01F\x00".repeat(400)].concat(),
+        [b"TPF0\x01T\x01F\x01P".as_slice(), &[0x01; 400]].concat(),
+        [b"TPF0\x01T\x01F\x01P\x0e".as_slice(), &[0x01; 400]].concat(),
+        [b"TPF0\xf2\x0e\x01T\x01F\x01P\x63".as_slice(), &[0xff; 16]].concat(),
         // Bogus gzip & Protobuf varint loops
         [&[0x1f, 0x8b, 0x08, 0x1f][..], &[0xff; 64]].concat(),
         [&[0x0a, 0x07][..], b"a.proto", &[0xff; 64]].concat(),

@@ -1461,7 +1461,7 @@ pub fn render(m: &Model) -> String {
 }
 
 fn emit_sysml_widget(w: &UiWidget, names: &mut Names, pad: &str, o: &mut String, depth: usize) {
-    if depth > 8 {
+    if depth > 64 {
         return;
     }
     let wname = names.add(&format!("w_{}", w.id));
@@ -1477,6 +1477,13 @@ fn emit_sysml_widget(w: &UiWidget, names: &mut Names, pad: &str, o: &mut String,
     if let Some(rid) = &w.resource_id {
         let _ = writeln!(o, "{inner}attribute resourceId : String = {};", string(rid));
     }
+    if let Some(class) = &w.framework_class {
+        let _ = writeln!(o, "{inner}attribute frameworkClass : String = {};", string(class));
+    }
+    let lines: Vec<String> = w.properties.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+    if !lines.is_empty() {
+        let _ = writeln!(o, "{inner}attribute properties : String = {};", string(&lines.join("; ")));
+    }
     for ev in &w.events {
         if let Some(h) = &ev.handler {
             doc(o, &inner, &[format!("Event {} -> {}.", ev.trigger, h)]);
@@ -1485,12 +1492,32 @@ fn emit_sysml_widget(w: &UiWidget, names: &mut Names, pad: &str, o: &mut String,
     if !w.children.is_empty() {
         let mut child_names = Names::default();
         child_names.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
-        child_names.used.extend(["role", "label", "resourceId"].map(String::from));
+        child_names.used.extend(["role", "label", "resourceId", "frameworkClass", "properties"].map(String::from));
         for ch in &w.children {
             emit_sysml_widget(ch, &mut child_names, &inner, o, depth + 1);
         }
     }
     let _ = writeln!(o, "{pad}}}");
+}
+
+fn emit_sysml_menu_items(items: &[UiMenuItem], names: &mut Names, pad: &str, o: &mut String) {
+    for it in items.iter().filter(|i| !i.separator) {
+        let name = names.add(&format!("item_{}", it.command_id.as_deref().and_then(|c| c.rsplit('.').next()).unwrap_or(&it.label)));
+        let inner = format!("{pad}    ");
+        let _ = writeln!(o, "{pad}part {name} {{");
+        if let Some(h) = &it.handler {
+            doc(o, &inner, &[format!("Event click -> {h}.")]);
+        }
+        let _ = writeln!(o, "{inner}attribute label : String = {};", string(&it.label));
+        if let Some(k) = &it.shortcut {
+            let _ = writeln!(o, "{inner}attribute shortcut : String = {};", string(k));
+        }
+        let mut below = Names::default();
+        below.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        below.used.extend(["label", "shortcut"].map(String::from));
+        emit_sysml_menu_items(&it.children, &mut below, &inner, o);
+        let _ = writeln!(o, "{pad}}}");
+    }
 }
 
 fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
@@ -1525,6 +1552,14 @@ fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
         if let Some(bf) = &v.builder_function {
             vdoc.push(format!("Builder function: {bf}."));
         }
+        for ev in &v.events {
+            if let Some(h) = &ev.handler {
+                vdoc.push(format!("Event {} -> {h}.", ev.trigger));
+            }
+        }
+        if let Some(b) = v.bounds.as_ref().filter(|_| v.source == "delphi_dfm") {
+            vdoc.push(format!("Size: {}x{} {}.", b.width, b.height, b.units));
+        }
         doc(o, "            ", &vdoc);
         let _ = writeln!(o, "            attribute viewKind : String = {};", string(&v.kind));
         if let Some(t) = &v.title {
@@ -1543,6 +1578,9 @@ fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
         let labels: Vec<String> = menu.items.iter().filter(|i| !i.separator).map(|i| i.label.clone()).collect();
         let _ = writeln!(o, "        part {mname} {{");
         doc(o, "            ", &[format!("Menu '{}' ({}): {}.", menu.name, menu.source, labels.join(", "))]);
+        let mut inames = Names::default();
+        inames.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        emit_sysml_menu_items(&menu.items, &mut inames, "            ", o);
         let _ = writeln!(o, "        }}");
     }
     if !ui.shortcuts.is_empty() {

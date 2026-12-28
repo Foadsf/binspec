@@ -312,6 +312,7 @@ pub fn decode_axml(data: &[u8], view_name: &str) -> Option<UiView> {
                             command_id: None,
                             handler: Some(h),
                             source_function: None,
+                            handler_address: None,
                         });
                     }
                     stack.push(UiWidget {
@@ -359,6 +360,8 @@ pub fn decode_axml(data: &[u8], view_name: &str) -> Option<UiView> {
         source: "android_axml".into(),
         framework: Some("Android".into()),
         builder_function: None,
+        properties: Default::default(),
+        events: Vec::new(),
         bounds: None,
         widgets: roots,
     })
@@ -584,6 +587,8 @@ pub fn decode_nib_archive(b: &[u8], idx: usize) -> Option<UiView> {
         source: "apple_nib".into(),
         framework: Some(fw.into()),
         builder_function: None,
+        properties: Default::default(),
+        events: Vec::new(),
         bounds: None,
         widgets,
     })
@@ -675,6 +680,8 @@ fn extract_xbf_and_baml(data: &[u8], out: &mut ContainerUiResult) {
                 source: "winui_xbf".into(),
                 framework: Some("WinUI/XBF".into()),
                 builder_function: None,
+                properties: Default::default(),
+                events: Vec::new(),
                 bounds: None,
                 widgets,
             });

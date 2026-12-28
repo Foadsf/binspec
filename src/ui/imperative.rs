@@ -691,6 +691,7 @@ fn scan_ansi_and_tui_strings(f: &Function, out: &mut ImperativeUiResult, seq: &m
                     id: format!("tui_menu_{}_{}", f.name, *seq),
                     name: format!("{} TUI Menu", f.name),
                     source: "tui_ansi".into(),
+                    view: None,
                     items,
                 });
             }
@@ -706,6 +707,7 @@ fn scan_ansi_and_tui_strings(f: &Function, out: &mut ImperativeUiResult, seq: &m
                     id: format!("tui_menubar_{}_{}", f.name, *seq),
                     name: format!("{} MenuBar", f.name),
                     source: "tui_ansi".into(),
+                    view: None,
                     items,
                 });
             }
@@ -846,6 +848,8 @@ fn parse_box_dropdown_items(text: &str) -> Vec<UiMenuItem> {
                     command_id: None,
                     shortcut: Some(normalize_word_key(sc)),
                     handler: None,
+                    handler_address: None,
+                    properties: Default::default(),
                     separator: false,
                     children: Vec::new(),
                 });
@@ -869,6 +873,8 @@ fn parse_underlined_menubar(raw: &str) -> Vec<UiMenuItem> {
                         command_id: None,
                         shortcut: Some(format!("Alt+{}", ch.to_ascii_uppercase())),
                         handler: None,
+                        handler_address: None,
+                        properties: Default::default(),
                         separator: false,
                         children: Vec::new(),
                     });
@@ -994,6 +1000,7 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                                                 command_id: None,
                                                 handler: Some(h),
                                                 source_function: Some(f.name.clone()),
+                                                handler_address: None,
                                             };
                                             attach_event_to_widget(active_views, orphan_widgets, &wid, ev.clone());
                                             attach_event_to_widget(finished_views, &mut [], &wid, ev.clone());
@@ -1110,6 +1117,7 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                 id: format!("menu_{}_{}", f.name, seq),
                 name: format!("{} Menu", f.name),
                 source: "imperative_ir".into(),
+                view: None,
                 items: menu_items,
             });
         }
@@ -1131,6 +1139,8 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                     source: if is_tui { "tui_ansi" } else { "imperative_ir" }.into(),
                     framework: if is_tui { Some("ANSI/VT100".into()) } else { out.frameworks.iter().next().cloned() },
                     builder_function: Some(f.name.clone()),
+                    properties: Default::default(),
+                    events: Vec::new(),
                     bounds: None,
                     widgets: orphan_widgets,
                 });
@@ -1218,6 +1228,7 @@ fn record_wm_command(out: &mut ImperativeUiResult, f: &Function, id: i64, handle
         command_id: Some(cid),
         handler: Some(handler),
         source_function: Some(f.name.clone()),
+        handler_address: None,
     });
 }
 
@@ -1290,6 +1301,7 @@ fn extract_key_cases(cases: &[Case], f: &Function, out: &mut ImperativeUiResult)
                             command_id: None,
                             handler: Some(h.clone()),
                             source_function: Some(f.name.clone()),
+                            handler_address: None,
                         });
                     }
                 }
@@ -1373,6 +1385,8 @@ fn handle_call(
                 source: "imperative_ir".into(),
                 framework: Some("Win32".into()),
                 builder_function: Some(f.name.clone()),
+                properties: Default::default(),
+                events: Vec::new(),
                 bounds,
                 widgets: Vec::new(),
             });
@@ -1433,6 +1447,8 @@ fn handle_call(
             source: "imperative_ir".into(),
             framework: Some("Win32".into()),
             builder_function: Some(f.name.clone()),
+            properties: Default::default(),
+            events: Vec::new(),
             bounds: None,
             widgets,
         });
@@ -1477,6 +1493,8 @@ fn handle_call(
                 command_id: cmd_id,
                 shortcut: None,
                 handler: None,
+                handler_address: None,
+                properties: Default::default(),
                 separator: is_sep,
                 children: Vec::new(),
             });
@@ -1496,6 +1514,7 @@ fn handle_call(
                 command_id: None,
                 handler,
                 source_function: Some(f.name.clone()),
+                handler_address: None,
             });
         }
         return None;
@@ -1535,6 +1554,8 @@ fn handle_call(
                 source: "tui_ncurses".into(),
                 framework: Some("ncurses".into()),
                 builder_function: Some(f.name.clone()),
+                properties: Default::default(),
+                events: Vec::new(),
                 bounds,
                 widgets: Vec::new(),
             });
@@ -1640,6 +1661,8 @@ fn handle_call(
             source: "imperative_ir".into(),
             framework: Some(fw.into()),
             builder_function: Some(f.name.clone()),
+            properties: Default::default(),
+            events: Vec::new(),
             bounds,
             widgets: Vec::new(),
         });
@@ -1667,6 +1690,7 @@ fn handle_call(
                     command_id: None,
                     handler: Some(h.clone()),
                     source_function: Some(f.name.clone()),
+                    handler_address: None,
                 };
                 events.push(ev.clone());
                 out.events.push(ev);
@@ -1679,6 +1703,8 @@ fn handle_call(
                 command_id: None,
                 shortcut: sc,
                 handler: then_handlers.and_then(|h| h.first().cloned()),
+                handler_address: None,
+                properties: Default::default(),
                 separator: false,
                 children: Vec::new(),
             });

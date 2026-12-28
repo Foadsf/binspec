@@ -197,6 +197,16 @@ fn scrub_widgets(ws: &mut [UiWidget], total: &mut usize) {
     }
 }
 
+fn scrub_items(items: &mut [crate::ir::UiMenuItem], total: &mut usize) {
+    for it in items {
+        scrub_in_place(&mut it.label, total);
+        for p in it.properties.values_mut() {
+            scrub_in_place(p, total);
+        }
+        scrub_items(&mut it.children, total);
+    }
+}
+
 /// Scrub secrets across every string, expression, UI label, and surface artifact in `m`.
 /// Returns total number of redacted occurrences.
 pub fn redact_model(m: &mut Model) -> usize {
@@ -230,7 +240,13 @@ pub fn redact_model(m: &mut Model) -> usize {
         for v in &mut ui.views {
             scrub_in_place(&mut v.name, &mut total);
             scrub_opt(&mut v.title, &mut total);
+            for p in v.properties.values_mut() {
+                scrub_in_place(p, &mut total);
+            }
             scrub_widgets(&mut v.widgets, &mut total);
+        }
+        for menu in &mut ui.menus {
+            scrub_items(&mut menu.items, &mut total);
         }
         for s in &mut ui.shortcuts {
             scrub_opt(&mut s.action, &mut total);

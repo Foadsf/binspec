@@ -235,6 +235,8 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
                     source: "live_capture".into(),
                     framework: framework.clone(),
                     builder_function: None,
+                    properties: Default::default(),
+                    events: Vec::new(),
                     bounds: wobj.get("bounds").or_else(|| wobj.get("rect")).and_then(parse_rect),
                     widgets,
                 });
@@ -264,6 +266,8 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
                 source: "live_capture".into(),
                 framework: framework.clone(),
                 builder_function: None,
+                properties: Default::default(),
+                events: Vec::new(),
                 bounds: None,
                 widgets,
             });
@@ -311,6 +315,8 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
                             command_id: None,
                             shortcut: iv.get("shortcut").and_then(Value::as_str).map(String::from),
                             handler: None,
+                            handler_address: None,
+                            properties: Default::default(),
                             separator: false,
                             children: Vec::new(),
                         });
@@ -322,6 +328,7 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
                     id: format!("capture_menu_{}", mi + 1),
                     name: mobj.get("name").and_then(Value::as_str).unwrap_or("Captured Menu").into(),
                     source: "live_capture".into(),
+                    view: None,
                     items,
                 });
             }
@@ -358,6 +365,7 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
                         command_id: Some(rid.clone()),
                         handler: Some(h.clone()),
                         source_function: None,
+                        handler_address: None,
                     });
                 }
             }

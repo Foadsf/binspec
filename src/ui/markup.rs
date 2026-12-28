@@ -395,6 +395,7 @@ fn parse_gtk_builder(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                             command_id: None,
                             handler: Some(handler.clone()),
                             source_function: None,
+                            handler_address: None,
                         };
                         events.push(ev.clone());
                         out.events.push(ev);
@@ -443,6 +444,8 @@ fn parse_gtk_builder(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                         source: "embedded_xml".into(),
                         framework: Some("GTK".into()),
                         builder_function: None,
+                        properties: Default::default(),
+                        events: Vec::new(),
                         bounds: None,
                         widgets: if w.children.is_empty() { vec![w] } else { w.children },
                     });
@@ -530,6 +533,8 @@ fn parse_qt_ui(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                         source: "embedded_xml".into(),
                         framework: Some("Qt".into()),
                         builder_function: None,
+                        properties: Default::default(),
+                        events: Vec::new(),
                         bounds: w.bounds.clone(),
                         widgets: if w.children.is_empty() { vec![w] } else { w.children },
                     });
@@ -545,6 +550,7 @@ fn parse_qt_ui(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                                 command_id: None,
                                 handler: Some(slot.trim_end_matches("()").to_string()),
                                 source_function: None,
+                                handler_address: None,
                             });
                         }
                     }
@@ -585,6 +591,7 @@ fn parse_xaml(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                     command_id: None,
                     handler: Some(v.clone()),
                     source_function: None,
+                    handler_address: None,
                 };
                 events.push(ev.clone());
                 out.events.push(ev);
@@ -624,6 +631,8 @@ fn parse_xaml(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                 source: "embedded_xml".into(),
                 framework: Some(fw.into()),
                 builder_function: None,
+                properties: Default::default(),
+                events: Vec::new(),
                 bounds: w.bounds.clone(),
                 widgets: if w.children.is_empty() { vec![w] } else { w.children },
             });
@@ -661,6 +670,7 @@ fn parse_xib(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                                             command_id: None,
                                             handler: Some(sel.trim_end_matches(':').to_string()),
                                             source_function: None,
+                                            handler_address: None,
                                         };
                                         events.push(ev.clone());
                                         out.events.push(ev);
@@ -702,6 +712,8 @@ fn parse_xib(xml: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                 source: "embedded_xml".into(),
                 framework: Some("Cocoa/InterfaceBuilder".into()),
                 builder_function: None,
+                properties: Default::default(),
+                events: Vec::new(),
                 bounds: None,
                 widgets,
             });
@@ -745,6 +757,8 @@ pub fn parse_html_payload(html: &str, out: &mut MarkupUiResult, seq: &mut usize)
                             command_id: ch.attrs.get("href").cloned(),
                             shortcut: None,
                             handler: ch.attrs.get("onclick").cloned(),
+                            handler_address: None,
+                            properties: Default::default(),
                             separator: false,
                             children: Vec::new(),
                         });
@@ -800,6 +814,7 @@ pub fn parse_html_payload(html: &str, out: &mut MarkupUiResult, seq: &mut usize)
                         command_id: None,
                         handler: Some(v.trim_end_matches(';').trim_end_matches("()").to_string()),
                         source_function: None,
+                        handler_address: None,
                     };
                     events.push(ev.clone());
                     out.events.push(ev);
@@ -833,6 +848,7 @@ pub fn parse_html_payload(html: &str, out: &mut MarkupUiResult, seq: &mut usize)
                 id: format!("html_nav_{}", *seq),
                 name: "Navigation".into(),
                 source: "embedded_html".into(),
+                view: None,
                 items: nav_items,
             });
         }
@@ -844,6 +860,8 @@ pub fn parse_html_payload(html: &str, out: &mut MarkupUiResult, seq: &mut usize)
             source: "embedded_html".into(),
             framework: Some("HTML/WebView".into()),
             builder_function: None,
+            properties: Default::default(),
+            events: Vec::new(),
             bounds: None,
             widgets,
         });
@@ -970,6 +988,7 @@ fn parse_qml(src: &str, out: &mut MarkupUiResult, seq: &mut usize) {
                                     command_id: None,
                                     handler: Some(val.trim_matches(|c| matches!(c, '{' | '}' | ' ' | ';')).to_string()),
                                     source_function: None,
+                                    handler_address: None,
                                 };
                                 events.push(ev.clone());
                                 out.events.push(ev);
@@ -1020,6 +1039,8 @@ fn parse_qml(src: &str, out: &mut MarkupUiResult, seq: &mut usize) {
             source: "embedded_qml".into(),
             framework: Some("Qt/QML".into()),
             builder_function: None,
+            properties: Default::default(),
+            events: Vec::new(),
             bounds: w.bounds.clone(),
             widgets: if w.children.is_empty() { vec![w] } else { w.children },
         });

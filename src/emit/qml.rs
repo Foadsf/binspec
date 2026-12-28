@@ -53,6 +53,44 @@ fn scale_y(v: i32, units: &str) -> i32 {
     }
 }
 
+/// Timers, lists of images and the like: they belong to a window but are not seen on it.
+fn visual(widgets: &[UiWidget]) -> impl Iterator<Item = &UiWidget> {
+    widgets.iter().filter(|w| w.role != "component")
+}
+
+fn all_positioned(widgets: &[UiWidget]) -> bool {
+    visual(widgets).next().is_some() && visual(widgets).all(|w| w.bounds.is_some())
+}
+
+/// Properties that have a counterpart. They are only known for frameworks that store them.
+fn emit_state(w: &UiWidget, qtype: &str, pad: &str, o: &mut String) {
+    let get = |k: &str| w.properties.get(k).map(String::as_str);
+    for k in ["visible", "enabled"] {
+        if get(k) == Some("false") {
+            let _ = writeln!(o, "{pad}    {k}: false");
+        }
+    }
+    if matches!(qtype, "CheckBox" | "RadioButton") && get("checked") == Some("true") {
+        let _ = writeln!(o, "{pad}    checked: true");
+    }
+    if matches!(qtype, "TextField" | "TextArea") {
+        if let Some(t) = get("text").or(get("lines")).filter(|t| !t.is_empty()) {
+            let lines: Vec<String> = serde_json::from_str(t).unwrap_or_else(|_| vec![t.to_string()]);
+            let _ = writeln!(o, "{pad}    text: {}", qml_str(&lines.join("\n")));
+        }
+        if get("readonly") == Some("true") {
+            let _ = writeln!(o, "{pad}    readOnly: true");
+        }
+    }
+    if let (true, Some(items)) = (matches!(qtype, "ComboBox" | "ListView"), get("items").and_then(|t| serde_json::from_str::<Vec<String>>(t).ok())) {
+        let items: Vec<String> = items.iter().map(|i| qml_str(i)).collect();
+        let _ = writeln!(o, "{pad}    model: [{}]", items.join(", "));
+    }
+    if let Some(h) = get("hint").filter(|h| !h.is_empty() && !matches!(qtype, "Label" | "Rectangle")) {
+        let _ = writeln!(o, "{pad}    ToolTip.text: {}", qml_str(h));
+    }
+}
+
 fn collect_signals(widgets: &[UiWidget], out: &mut BTreeSet<String>) {
     for w in widgets {
         for ev in &w.events {
@@ -137,7 +175,7 @@ fn emit_widget(w: &UiWidget, positioned: bool, is_tui: bool, depth: usize, o: &m
     match qtype {
         "Button" | "CheckBox" | "RadioButton" => {
             let _ = writeln!(o, "{pad}    text: {}", qml_str(if label.is_empty() { &w.id } else { label }));
-            if let Some(ev) = w.events.first() {
+            if let Some(ev) = w.events.iter().find(|e| e.trigger == "OnClick").or(w.events.first()) {
                 if let Some(h) = &ev.handler {
                     let sig = qml_ident(h, "onAction");
                     let _ = writeln!(o, "{pad}    onClicked: root.{sig}()");
@@ -175,8 +213,10 @@ fn emit_widget(w: &UiWidget, positioned: bool, is_tui: bool, depth: usize, o: &m
         }
         _ => {}
     }
-    for ch in &w.children {
-        emit_widget(ch, false, is_tui, depth + 1, o);
+    emit_state(w, qtype, &pad, o);
+    let positioned = all_positioned(&w.children);
+    for ch in visual(&w.children) {
+        emit_widget(ch, positioned, is_tui, depth + 1, o);
     }
     let _ = writeln!(o, "{pad}}}");
 }
@@ -227,11 +267,22 @@ pub fn render(m: &Model) -> String {
     for sig in &signals {
         let _ = writeln!(o, "    signal {sig}()");
     }
-    if !ui.menus.is_empty() {
+    // A menu that belongs to another view, or that only opens on demand, is not on the bar.
+    let on_bar = |menu: &&UiMenu| match &menu.view {
+        Some(v) => primary.is_some_and(|p| p.id == *v) && ui.is_main_menu(menu),
+        None => true,
+    };
+    if ui.menus.iter().any(|m| on_bar(&m)) {
         let _ = writeln!(o, "\n    menuBar: MenuBar {{");
-        for menu in &ui.menus {
+        for menu in ui.menus.iter().filter(on_bar) {
             emit_menu_items(&menu.items, 2, &mut o);
         }
+        let _ = writeln!(o, "    }}");
+    }
+    for menu in ui.menus.iter().filter(|m| !on_bar(m)) {
+        let _ = writeln!(o, "\n    Menu {{");
+        let _ = writeln!(o, "        objectName: {}", qml_str(&menu.id));
+        emit_menu_items(&menu.items, 2, &mut o);
         let _ = writeln!(o, "    }}");
     }
     for sc in &ui.shortcuts {
@@ -244,11 +295,10 @@ pub fn render(m: &Model) -> String {
     }
 
     if let Some(v) = primary {
-        let all_pos = !v.widgets.is_empty() && v.widgets.iter().all(|w| w.bounds.is_some());
-        if all_pos {
+        if all_positioned(&v.widgets) {
             let _ = writeln!(o, "\n    Item {{");
             let _ = writeln!(o, "        anchors.fill: parent");
-            for w in &v.widgets {
+            for w in visual(&v.widgets) {
                 emit_widget(w, true, is_tui, 2, &mut o);
             }
             let _ = writeln!(o, "    }}");
@@ -256,7 +306,7 @@ pub fn render(m: &Model) -> String {
             let _ = writeln!(o, "\n    ColumnLayout {{");
             let _ = writeln!(o, "        anchors.fill: parent");
             let _ = writeln!(o, "        anchors.margins: 12");
-            for w in &v.widgets {
+            for w in visual(&v.widgets) {
                 emit_widget(w, false, is_tui, 2, &mut o);
             }
             let _ = writeln!(o, "    }}");
@@ -268,9 +318,14 @@ pub fn render(m: &Model) -> String {
         let _ = writeln!(o, "\n    Dialog {{");
         let _ = writeln!(o, "        objectName: {}", qml_str(&v.id));
         let _ = writeln!(o, "        title: {}", qml_str(v.title.as_deref().unwrap_or(&v.name)));
-        let _ = writeln!(o, "        ColumnLayout {{");
-        for w in &v.widgets {
-            emit_widget(w, false, is_tui, 3, &mut o);
+        let positioned = v.source == "delphi_dfm" && all_positioned(&v.widgets);
+        if let Some(b) = v.bounds.as_ref().filter(|b| positioned && b.width > 0 && b.height > 0) {
+            let _ = writeln!(o, "        width: {}", scale_x(b.width, &b.units));
+            let _ = writeln!(o, "        height: {}", scale_y(b.height, &b.units));
+        }
+        let _ = writeln!(o, "        {} {{", if positioned { "Item" } else { "ColumnLayout" });
+        for w in visual(&v.widgets) {
+            emit_widget(w, positioned, is_tui, 3, &mut o);
         }
         let _ = writeln!(o, "        }}");
         let _ = writeln!(o, "    }}");

@@ -301,21 +301,32 @@ pub fn render_model(m: &Model) -> String {
             ui.shortcuts.len(),
             ui.events.len()
         );
+        for note in &ui.observability_notes {
+            let _ = writeln!(o, "<p class=\"ui-meta\">Note: {}</p>", esc(note));
+        }
         if !ui.views.is_empty() {
             let _ = writeln!(o, "<div class=\"ui-grid\">");
             fn render_ui_widgets(ws: &[crate::ir::UiWidget], o: &mut String) {
                 for w in ws {
                     let cls = if matches!(w.role.as_str(), "button" | "link") { " btn" } else { "" };
                     let lbl = w.label.as_deref().unwrap_or(&w.id);
-                    let ev = w
+                    let ev: String = w
                         .events
-                        .first()
-                        .and_then(|e| e.handler.as_deref())
-                        .map(|h| format!(" -&gt; {h}()"))
-                        .unwrap_or_default();
+                        .iter()
+                        .take(if w.framework_class.is_some() { usize::MAX } else { 1 })
+                        .filter_map(|e| Some(format!(" -&gt; {}()", esc(e.handler.as_deref()?))))
+                        .collect();
+                    let details: Vec<String> = w
+                        .framework_class
+                        .iter()
+                        .map(|c| format!("class: {c}"))
+                        .chain(w.bounds.iter().map(|b| format!("bounds: {}, {}, {} x {} {}", b.x, b.y, b.width, b.height, b.units)))
+                        .chain(w.properties.iter().map(|(k, v)| format!("{k}: {v}")))
+                        .collect();
                     let _ = writeln!(
                         o,
-                        "<div class=\"ui-widget{cls}\"><span>{}</span><span class=\"ui-meta\">{}{ev}</span></div>",
+                        "<div class=\"ui-widget{cls}\" title=\"{}\"><span>{}</span><span class=\"ui-meta\">{}{ev}</span></div>",
+                        esc(&details.join("\n")),
                         esc(lbl),
                         esc(&w.role)
                     );
@@ -340,6 +351,31 @@ pub fn render_model(m: &Model) -> String {
                 let _ = writeln!(o, "</div></div>");
             }
             let _ = writeln!(o, "</div>");
+        }
+        if !ui.menus.is_empty() {
+            fn render_ui_items(items: &[crate::ir::UiMenuItem], o: &mut String) {
+                let _ = writeln!(o, "<ul>");
+                for it in items.iter().filter(|i| !i.separator) {
+                    let _ = write!(o, "<li>{}", esc(&it.label));
+                    if let Some(k) = &it.shortcut {
+                        let _ = write!(o, " <kbd>{}</kbd>", esc(k));
+                    }
+                    if let Some(h) = &it.handler {
+                        let _ = write!(o, " <span class=\"ui-meta\">-&gt; {}()</span>", esc(h));
+                    }
+                    if !it.children.is_empty() {
+                        render_ui_items(&it.children, o);
+                    }
+                    let _ = writeln!(o, "</li>");
+                }
+                let _ = writeln!(o, "</ul>");
+            }
+            let _ = writeln!(o, "<h3>Menus ({})</h3>", ui.menus.len());
+            for menu in &ui.menus {
+                let _ = writeln!(o, "<details><summary>{} <span class=\"ui-meta\">{}</span></summary>", esc(&menu.name), esc(menu.view.as_deref().unwrap_or(&menu.source)));
+                render_ui_items(&menu.items, &mut o);
+                let _ = writeln!(o, "</details>");
+            }
         }
         if !ui.shortcuts.is_empty() {
             let _ = writeln!(o, "<h3>Keyboard Shortcuts ({})</h3><table><thead><tr><th>Keys</th><th>Action</th><th>Command ID</th><th>Handler</th><th>View</th></tr></thead><tbody>", ui.shortcuts.len());

@@ -3,7 +3,7 @@
 
 use crate::ir::{UiMenu, UiMenuItem, UiRect, UiShortcut, UiStyle, UiView, UiWidget};
 use object::{Object, ObjectSection};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const RT_MENU: u32 = 4;
 const RT_DIALOG: u32 = 5;
@@ -19,6 +19,10 @@ pub struct PeUiResult {
     pub styles: Vec<UiStyle>,
     pub raw_html: Vec<String>,
     pub raw_rcdata: Vec<Vec<u8>>,
+    /// Resources that start with the signature of a Delphi form, by name.
+    pub forms: Vec<(String, Vec<u8>)>,
+    /// Names of the resources that Delphi and C++Builder add to every program.
+    pub delphi_markers: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +103,7 @@ fn align4(pos: &mut usize) {
 }
 
 /// Strip Win32 `&` mnemonic prefix while preserving `&&` as literal `&`.
-fn strip_mnemonic(s: &str) -> String {
+pub(super) fn strip_mnemonic(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -160,7 +164,12 @@ pub fn parse_rsrc_section(rsrc: &[u8], rsrc_rva: u32, out: &mut PeUiResult) {
                 }
             }
             RT_RCDATA => {
-                if payload.len() >= 16 && payload.len() <= 2 * 1024 * 1024 {
+                let name = name_id.label();
+                if matches!(name.as_str(), "DVCLAL" | "PACKAGEINFO") {
+                    out.delphi_markers.insert(name);
+                } else if payload.starts_with(b"TPF0") {
+                    out.forms.push((name, payload.to_vec()));
+                } else if payload.len() >= 16 && payload.len() <= 2 * 1024 * 1024 {
                     out.raw_rcdata.push(payload.to_vec());
                 }
             }
@@ -403,6 +412,8 @@ pub fn parse_dialog_template(b: &[u8], res_name: &str) -> Option<(UiView, Option
             source: "pe_resource".into(),
             framework: Some("Win32".into()),
             builder_function: None,
+            properties: Default::default(),
+            events: Vec::new(),
             bounds: Some(UiRect { x, y, width: cx, height: cy, units: "dlu".into() }),
             widgets,
         },
@@ -434,6 +445,7 @@ pub fn parse_menu_template(b: &[u8], res_name: &str) -> Option<UiMenu> {
         id: format!("menu_{res_name}"),
         name: format!("Menu_{res_name}"),
         source: "pe_resource".into(),
+        view: None,
         items,
     })
 }
@@ -472,6 +484,8 @@ fn parse_menu_items_v0(b: &[u8], pos: &mut usize, depth: usize) -> Vec<UiMenuIte
             command_id: cmd_id.filter(|&id| id != 0).map(|id| id.to_string()),
             shortcut,
             handler: None,
+            handler_address: None,
+            properties: Default::default(),
             separator: is_sep,
             children,
         });
@@ -511,6 +525,8 @@ fn parse_menu_items_v1(b: &[u8], pos: &mut usize, depth: usize) -> Vec<UiMenuIte
             command_id: (id != 0).then(|| id.to_string()),
             shortcut,
             handler: None,
+            handler_address: None,
+            properties: Default::default(),
             separator: is_sep,
             children,
         });
@@ -521,7 +537,7 @@ fn parse_menu_items_v1(b: &[u8], pos: &mut usize, depth: usize) -> Vec<UiMenuIte
     items
 }
 
-fn vk_name(key: u16, virt: bool) -> String {
+pub(super) fn vk_name(key: u16, virt: bool) -> String {
     if !virt {
         if (0x20..=0x7e).contains(&key) {
             return (key as u8 as char).to_string();
@@ -545,7 +561,25 @@ fn vk_name(key: u16, virt: bool) -> String {
         0x2d => "Insert".into(),
         0x2e => "Delete".into(),
         0x30..=0x39 | 0x41..=0x5a => (key as u8 as char).to_string(),
-        0x70..=0x7b => format!("F{}", key - 0x6f),
+        0x60..=0x69 => format!("Num{}", key - 0x60),
+        0x6a => "Num*".into(),
+        0x6b => "Num+".into(),
+        0x6d => "Num-".into(),
+        0x6e => "Num.".into(),
+        0x6f => "Num/".into(),
+        0x70..=0x87 => format!("F{}", key - 0x6f),
+        // Keys whose character depends on the keyboard layout; that of the US layout.
+        0xba => ";".into(),
+        0xbb => "=".into(),
+        0xbc => ",".into(),
+        0xbd => "-".into(),
+        0xbe => ".".into(),
+        0xbf => "/".into(),
+        0xc0 => "`".into(),
+        0xdb => "[".into(),
+        0xdc => "\\".into(),
+        0xdd => "]".into(),
+        0xde => "'".into(),
         _ => format!("VK_{key:#x}"),
     }
 }

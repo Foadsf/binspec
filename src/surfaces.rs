@@ -408,7 +408,14 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
 
     // 4. Authoritative fabric & app model
     let app_model = bundle.and_then(|b| b.app_model.clone()).or_else(|| {
-        if has_webview2_marker {
+        let delphi = |name: &str| m.ui.as_ref().is_some_and(|ui| ui.frameworks.iter().any(|f| f.ends_with(name)));
+        if delphi(" VCL") {
+            Some("vcl".into())
+        } else if delphi(" FireMonkey") {
+            Some("firemonkey".into())
+        } else if delphi(" LCL") {
+            Some("lcl".into())
+        } else if has_webview2_marker {
             Some("chromium".into())
         } else if let Some(ui) = &m.ui {
             if ui.frameworks.iter().any(|f| f == "Electron") {

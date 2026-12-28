@@ -175,6 +175,8 @@ fn extract_electron_js_hints(fpath: &str, js: &str, out: &mut BundleScanResult) 
                         command_id: None,
                         shortcut: acc,
                         handler: None,
+                        handler_address: None,
+                        properties: Default::default(),
                         separator: false,
                         children: Vec::new(),
                     });
@@ -187,6 +189,7 @@ fn extract_electron_js_hints(fpath: &str, js: &str, out: &mut BundleScanResult) 
                 id: format!("electron_menu_{}", fpath.replace(['/', '.'], "_")),
                 name: format!("Electron Menu ({fpath})"),
                 source: "electron_asar".into(),
+                view: None,
                 items,
             });
         }
@@ -213,6 +216,8 @@ fn extract_electron_js_hints(fpath: &str, js: &str, out: &mut BundleScanResult) 
                 source: "electron_asar".into(),
                 framework: Some("Electron".into()),
                 builder_function: None,
+                properties: Default::default(),
+                events: Vec::new(),
                 bounds: None,
                 widgets: vec![UiWidget {
                     id: "electron_webcontents".into(),

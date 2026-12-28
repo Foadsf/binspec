@@ -1905,6 +1905,9 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                 .iter()
                 .map(|a| functions.get(a).cloned().unwrap_or_else(|| format!("fn_{a:x}")))
                 .collect(),
+            unit: None,
+            instance_size: None,
+            named_methods: Vec::new(),
         })
         .collect();
 }
