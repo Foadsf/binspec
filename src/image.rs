@@ -918,7 +918,10 @@ fn pe_subsystem<P: ImageNtHeaders>(h: &P) -> u16 {
 
 fn section_perms(s: &object::Section) -> (bool, bool) {
     let exec = s.kind() == SectionKind::Text;
-    let write = matches!(s.kind(), SectionKind::Data | SectionKind::UninitializedData | SectionKind::Tls | SectionKind::UninitializedTls);
+    // Delphi does not say that its `.bss` holds data, only that it can be written.
+    let writable = matches!(s.flags(), object::SectionFlags::Coff { characteristics } if characteristics.0 & object::pe::IMAGE_SCN_MEM_WRITE.0 != 0);
+    let write = matches!(s.kind(), SectionKind::Data | SectionKind::UninitializedData | SectionKind::Tls | SectionKind::UninitializedTls)
+        || writable && s.kind() == SectionKind::Unknown;
     (write, exec)
 }
 
