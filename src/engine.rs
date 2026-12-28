@@ -754,8 +754,32 @@ fn worker_loop() -> Result<()> {
     Ok(())
 }
 
-fn answer(out: &mut impl Write, r: Output) -> Result<()> {
-    let payload = serde_json::to_vec(&r)?;
+/// How deeply the lists and objects of a JSON text are nested.
+fn depth(json: &[u8]) -> usize {
+    let (mut now, mut most, mut quoted, mut escaped) = (0usize, 0, false, false);
+    for &b in json {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => {
+                now += 1;
+                most = most.max(now);
+            }
+            b']' | b'}' if !quoted => now -= 1,
+            _ => {}
+        }
+    }
+    most
+}
+
+fn answer(out: &mut impl Write, mut r: Output) -> Result<()> {
+    let mut payload = serde_json::to_vec(&r)?;
+    // The reader gives up at 128 levels. The parent then makes the tree from the text itself.
+    if depth(&payload) >= 128 {
+        r.lifted = None;
+        payload = serde_json::to_vec(&r)?;
+    }
     Ok(write_frame(out, &payload)?)
 }
 
@@ -1087,5 +1111,25 @@ impl Pool {
             }
         });
         results.into_inner().unwrap().into_iter().map(|r| r.unwrap()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_answers_can_be_read() {
+        assert_eq!(depth(br#"{"a":["[[\"[",{"b":[]}],"c":[]}"#), 4);
+        let mut tree = crate::ir::Expr::Int("1".into());
+        for _ in 0..200 {
+            tree = crate::ir::Expr::Unary { op: "-".into(), value: Box::new(tree) };
+        }
+        let body = vec![crate::ir::Stmt::Return(Some(tree))];
+        let lifted = crate::clift::Lifted { returns: "int".into(), parameters: vec![], locals: vec![], body, raw: 0 };
+        let mut frame = Vec::new();
+        answer(&mut frame, Output { addr: 7, code: "text".into(), lifted: Some(lifted), ..Default::default() }).unwrap();
+        let back: Output = serde_json::from_slice(&read_frame(&mut &frame[..]).unwrap().unwrap()).unwrap();
+        assert_eq!((back.addr, back.code.as_str(), back.lifted.is_none()), (7, "text", true));
     }
 }
