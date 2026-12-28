@@ -26,6 +26,7 @@
 extern "C" {
 void *mi_malloc(size_t size);
 void mi_free(void *p);
+void bs_out_of_memory(void); // in limit.cc
 }
 #endif
 #ifdef _WIN32
@@ -51,7 +52,10 @@ extern "C" uint64_t bs_cpu_time(void)
 static void *obtain(size_t n)
 {
   void *p = mi_malloc(n);
-  if (p == nullptr) throw std::bad_alloc();
+  if (p == nullptr) {
+    bs_out_of_memory();
+    throw std::bad_alloc();
+  }
   return p;
 }
 void *operator new(size_t n) { return obtain(n); }
@@ -564,6 +568,10 @@ struct Session {
   std::map<uintb, FormatSpec> formatFns; // word address -> format-string variadic spec
   std::map<uintb, std::vector<Address>> tables; // jump tables of the last function, by position of the jump
   std::set<uintb> cut; // those that were shortened
+  std::map<uintb, int4> purges; // word address -> bytes of arguments the function removes, or -1
+  bool followPurges = false;
+  /// How often the current function was started again.
+  int4 rounds = 0;
   bool used = false;
   bool locate = false;              // report where in the program every line of the result comes from
   LineRecorder *recorder = nullptr; // belongs to the printer
@@ -577,7 +585,7 @@ struct Session {
   uintb bytes(const Address &a) const { return AddrSpace::addressToByte(a.getOffset(), a.getSpace()->getWordSize()); }
   Scope *global(void) const { return arch->symboltab->getGlobalScope(); }
 
-  std::map<uintb, string> fixups, declared; // by word address of the function
+  std::map<uintb, string> fixups, declared, conventions; // by word address of the function
   /// Replace what is known about a function by what was said about it.
   void renew(const Address &a)
   {
@@ -593,6 +601,8 @@ struct Session {
       int4 id = arch->pcodeinjectlib->getPayloadId(InjectPayload::CALLFIXUP_TYPE, x->second);
       if (id >= 0) fd->getFuncProto().setInjectId(id);
     }
+    auto c = conventions.find(a.getOffset());
+    if (c != conventions.end()) fd->getFuncProto().setModel(arch->getModel(c->second));
     auto d = declared.find(a.getOffset());
     if (d != declared.end()) {
       std::lock_guard<std::mutex> lock(parseCMutex);
@@ -791,6 +801,8 @@ Datatype *resolveType(MemoryArchitecture *arch, const string &raw, int depth = 0
   if (s == "ssize_t" || s == "ptrdiff_t") return tf->getBase(ptrSize >= 8 ? 8 : 4, TYPE_INT);
   if (s == "float" || s == "float4") return tf->getBase(4, TYPE_FLOAT);
   if (s == "double" || s == "float8") return tf->getBase(8, TYPE_FLOAT);
+  if (s == "float80" || s == "float10") return tf->getBase(10, TYPE_FLOAT);
+  if (s == "char16_t") return tf->getBase(2, TYPE_UINT);
   if (s == "wchar_t") return tf->getBase(2, TYPE_UINT);
   return tf->findByName(s);
 }
@@ -1199,6 +1211,64 @@ int bs_add_global(Session *s, uint64_t addr, const char *name, const char *type_
   });
 }
 
+/// The bytes of arguments that the x86 function at `addr` removes from the stack when it returns,
+/// or -1 if no return is found.
+static int4 purgeOf(Session *s, uintb addr)
+{
+  auto known = s->purges.find(addr);
+  if (known != s->purges.end()) return known->second;
+  const Translate *trans = s->arch->translate;
+  AddrSpace *spc = s->arch->getDefaultCodeSpace();
+  FlowScan scan;
+  std::set<uintb> seen;
+  std::vector<uintb> work{addr};
+  int4 res = -1;
+  while (!work.empty() && seen.size() < 2000 && res < 0) {
+    uintb pc = work.back();
+    work.pop_back();
+    while (seen.size() < 2000 && seen.insert(pc).second) {
+      int4 len;
+      scan.reset();
+      try {
+        len = trans->oneInstruction(scan, Address(spc, pc));
+      } catch (const UnimplError &e) {
+        len = e.instruction_length;
+      } catch (const LowlevelError &) {
+        break;
+      }
+      if (len <= 0) break;
+      if (scan.ret) {
+        uint1 b[3] = {0, 0, 0};
+        s->arch->image->loadFill(b, len < 3 ? len : 3, Address(spc, pc));
+        res = b[0] == 0xc2 ? b[1] | b[2] << 8 : 0;
+        break;
+      }
+      work.insert(work.end(), scan.cbranch.begin(), scan.cbranch.end());
+      work.insert(work.end(), scan.branch.begin(), scan.branch.end());
+      if (!scan.falls) break;
+      pc += len;
+    }
+  }
+  s->purges[addr] = res;
+  return res;
+}
+
+/// The calling convention of a function that has no declaration, by its name in the compiler
+/// specification.
+int bs_set_convention(Session *s, uint64_t addr, const char *name)
+{
+  return guard(s, [&] {
+    Funcdata *fd = s->global()->queryFunction(s->code(addr));
+    ProtoModel *model = s->arch->getModel(name);
+    if (fd == nullptr || model == nullptr) return;
+    fd->getFuncProto().setModel(model);
+    s->conventions[fd->getAddress().getOffset()] = name;
+  });
+}
+
+/// Look up how much of the stack each called function cleans up, in the function itself.
+void bs_follow_purges(Session *s) { s->followPurges = true; }
+
 int bs_declare(Session *s, const char *text)
 {
   return guard(s, [&] {
@@ -1220,6 +1290,7 @@ int bs_declare(Session *s, const char *text)
 /// `last`: where the function ends, or 0.
 /// `retry`: end the jump tables found by the previous call, for the same function, at the first
 /// entry outside of [addr, last).
+/// Returns 1 when something new about the called functions came up, and the call has to be repeated.
 /// `stub`: the address is expected to be an import stub, where a computed call is final too.
 int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uint64_t last, int retry, EmitFn emit, void *ctx)
 {
@@ -1230,6 +1301,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
   if (!s->used) s->global()->clearUnlocked();
   s->used = true;
   Funcdata *fd = nullptr;
+  bool again = false;
   int res = guard(s, [&] {
     Address entry = s->code(addr);
     fd = s->global()->queryFunction(entry);
@@ -1246,7 +1318,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     std::map<uintb, int4> seen;
     std::vector<uintb> work{entry.getOffset()};
     std::vector<uintb> tails, indirects;
-    std::set<uintb> jumps, forwards, checks;
+    std::set<uintb> jumps, forwards, checks, callees;
     bool plainReturn = false;
     uint64_t decisions = 0;
     bool anyBranch = false;
@@ -1298,6 +1370,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           stops = true;
         }
         for (uintb t : scan.calls) {
+          callees.insert(t);
           arch->lookups->asked.insert(Address(spc, t));
           auto f = s->functions.find(t);
           if (f != s->functions.end() && f->second) stops = true;
@@ -1385,6 +1458,25 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     if (stub) tails.push_back(indirects[0]);
     for (uintb t : tails) fd->getOverride().insertFlowOverride(Address(spc, t), "callreturn");
 
+    // Says what a callee removes from the stack, and whether that was unknown before.
+    auto followPurge = [&](const Address &a) {
+      int4 n = purgeOf(s, a.getOffset());
+      if (n < 0) return false;
+      Funcdata *callee = s->global()->queryFunction(a);
+      if (callee == nullptr) {
+        string name;
+        arch->nameFunction(a, name);
+        callee = s->global()->addFunction(a, name)->getFunction();
+      }
+      if (callee->getFuncProto().getExtraPop() == n + 4) return false;
+      callee->getFuncProto().setExtraPop(n + 4);
+      return true;
+    };
+    if (s->followPurges) {
+      callees.insert(forwards.begin(), forwards.end());
+      for (uintb t : callees) followPurge(Address(spc, t));
+    }
+
     if (!retry) s->cut.clear();
     else {
       uintb end = s->code(last).getOffset();
@@ -1425,6 +1517,20 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       arch->clearAnalysis(fd);
       act->reset(*fd);
       act->perform(*fd);
+    }
+
+    // The walk above does not see what is called behind a jump table. Start again with that, so
+    // that the result is the same whether or not another function has called it before.
+    if (s->followPurges && !retry) {
+      std::set<Address> called;
+      for (int4 i = 0; i < fd->numCalls(); ++i) {
+        const Address &t = fd->getCallSpecs(i)->getEntryAddress();
+        if (!t.isInvalid() && t.getSpace() == spc) called.insert(t);
+      }
+      for (const Address &t : called) again |= followPurge(t);
+      again = again && s->rounds < 8;
+      s->rounds = again ? s->rounds + 1 : 0;
+      if (again) return;
     }
 
     // Refine call-site prototypes for printf/scanf-family calls with constant format strings.
@@ -1606,7 +1712,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     }
     s->error = keep;
   });
-  return res;
+  if (res != 0) s->rounds = 0;
+  return res == 0 && again ? 1 : res;
 }
 
 } // extern "C"

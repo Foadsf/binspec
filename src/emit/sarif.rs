@@ -77,9 +77,7 @@ fn rule(id: &'static str, name: &'static str, desc: &str) -> SarifRule {
 }
 
 fn logical(name: &str, fqn: String, kind: &'static str) -> Vec<SarifLocation> {
-    vec![SarifLocation {
-        logical_locations: vec![SarifLogicalLocation { name: name.into(), fully_qualified_name: fqn, kind }],
-    }]
+    vec![SarifLocation { logical_locations: vec![SarifLogicalLocation { name: name.into(), fully_qualified_name: fqn, kind }] }]
 }
 
 pub fn render_model(m: &Model) -> String {
@@ -201,7 +199,10 @@ pub fn render_bottlenecks(r: &crate::profile::Report) -> String {
                     name: "binspec",
                     version: env!("CARGO_PKG_VERSION"),
                     information_uri: "https://github.com/Foadsf/binspec",
-                    rules: crate::bottlenecks::RULES.iter().map(|r| rule(r.id, r.name, &format!("May cost {}. Better: {}.", r.concern, r.advice))).collect(),
+                    rules: crate::bottlenecks::RULES
+                        .iter()
+                        .map(|r| rule(r.id, r.name, &format!("May cost {}. Better: {}.", r.concern, r.advice)))
+                        .collect(),
                 },
             },
             results,

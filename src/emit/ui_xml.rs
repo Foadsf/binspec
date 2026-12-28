@@ -12,12 +12,45 @@ fn esc_attr(s: &str) -> String {
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
             '\'' => o.push_str("&apos;"),
-            '\n' | '\r' | '\t' => o.push(' '),
+            // An XML reader would turn these into spaces if they were written as they are.
+            '\n' | '\r' | '\t' => {
+                let _ = write!(o, "&#{};", c as u32);
+            }
             c if c.is_control() => {}
             c => o.push(c),
         }
     }
     o
+}
+
+fn render_event(ev: &UiEvent, own: bool, pad: &str, o: &mut String) {
+    let _ = write!(o, "{pad}<event trigger=\"{}\"", esc_attr(&ev.trigger));
+    // The element around an event says which widget it belongs to.
+    if let Some(wid) = ev.widget_id.as_ref().filter(|_| !own) {
+        let _ = write!(o, " widget-id=\"{}\"", esc_attr(wid));
+    }
+    if let (Some(cid), false) = (&ev.command_id, own) {
+        let _ = write!(o, " command-id=\"{}\"", esc_attr(cid));
+    }
+    if let Some(h) = &ev.handler {
+        let _ = write!(o, " handler=\"{}\"", esc_attr(h));
+    }
+    if let Some(a) = ev.handler_address {
+        let _ = write!(o, " handler-address=\"{a:#x}\"");
+    }
+    if let (Some(cid), true) = (&ev.command_id, own) {
+        let _ = write!(o, " command-id=\"{}\"", esc_attr(cid));
+    }
+    if let Some(sf) = ev.source_function.as_ref().filter(|_| !own) {
+        let _ = write!(o, " source-function=\"{}\"", esc_attr(sf));
+    }
+    let _ = writeln!(o, "/>");
+}
+
+fn render_properties(properties: &std::collections::BTreeMap<String, String>, pad: &str, o: &mut String) {
+    for (k, v) in properties {
+        let _ = writeln!(o, "{pad}<property name=\"{}\" value=\"{}\"/>", esc_attr(k), esc_attr(v));
+    }
 }
 
 fn render_widget(w: &UiWidget, depth: usize, o: &mut String) {
@@ -49,18 +82,9 @@ fn render_widget(w: &UiWidget, depth: usize, o: &mut String) {
             esc_attr(&b.units)
         );
     }
-    for (k, v) in &w.properties {
-        let _ = writeln!(o, "{pad}  <property name=\"{}\" value=\"{}\"/>", esc_attr(k), esc_attr(v));
-    }
+    render_properties(&w.properties, &format!("{pad}  "), o);
     for ev in &w.events {
-        let _ = write!(o, "{pad}  <event trigger=\"{}\"", esc_attr(&ev.trigger));
-        if let Some(h) = &ev.handler {
-            let _ = write!(o, " handler=\"{}\"", esc_attr(h));
-        }
-        if let Some(cid) = &ev.command_id {
-            let _ = write!(o, " command-id=\"{}\"", esc_attr(cid));
-        }
-        let _ = writeln!(o, "/>");
+        render_event(ev, true, &format!("{pad}  "), o);
     }
     for ch in &w.children {
         render_widget(ch, depth + 1, o);
@@ -84,10 +108,14 @@ fn render_menu_item(item: &UiMenuItem, depth: usize, o: &mut String) {
     if let Some(h) = &item.handler {
         let _ = write!(o, " handler=\"{}\"", esc_attr(h));
     }
-    if item.children.is_empty() {
+    if let Some(a) = item.handler_address {
+        let _ = write!(o, " handler-address=\"{a:#x}\"");
+    }
+    if item.children.is_empty() && item.properties.is_empty() {
         let _ = writeln!(o, "/>");
     } else {
         let _ = writeln!(o, ">");
+        render_properties(&item.properties, &format!("{pad}  "), o);
         for ch in &item.children {
             render_menu_item(ch, depth + 1, o);
         }
@@ -108,13 +136,17 @@ pub fn render(m: &Model) -> String {
     };
     let _ = writeln!(
         o,
-        "<ui-spec version=\"1.0\" kind=\"{}\" binary-sha256=\"{}\" architecture=\"{}\" os=\"{}\" generator=\"{}\">",
+        "<ui-spec version=\"1.0\" kind=\"{}\" observability=\"{}\" binary-sha256=\"{}\" architecture=\"{}\" os=\"{}\" generator=\"{}\">",
         esc_attr(&ui.kind),
+        esc_attr(&ui.observability),
         esc_attr(&m.sha256),
         esc_attr(&m.architecture),
         esc_attr(&m.os),
         esc_attr(&m.generator)
     );
+    for note in &ui.observability_notes {
+        let _ = writeln!(o, "  <note>{}</note>", esc_attr(note));
+    }
     if !ui.frameworks.is_empty() {
         let _ = writeln!(o, "  <frameworks>");
         for fw in &ui.frameworks {
@@ -141,13 +173,11 @@ pub fn render(m: &Model) -> String {
     if !ui.menus.is_empty() {
         let _ = writeln!(o, "  <menus>");
         for menu in &ui.menus {
-            let _ = writeln!(
-                o,
-                "    <menu id=\"{}\" name=\"{}\" source=\"{}\">",
-                esc_attr(&menu.id),
-                esc_attr(&menu.name),
-                esc_attr(&menu.source)
-            );
+            let _ = write!(o, "    <menu id=\"{}\" name=\"{}\" source=\"{}\"", esc_attr(&menu.id), esc_attr(&menu.name), esc_attr(&menu.source));
+            if let Some(v) = &menu.view {
+                let _ = write!(o, " view=\"{}\"", esc_attr(v));
+            }
+            let _ = writeln!(o, ">");
             for item in &menu.items {
                 render_menu_item(item, 3, &mut o);
             }
@@ -187,6 +217,10 @@ pub fn render(m: &Model) -> String {
                     esc_attr(&b.units)
                 );
             }
+            render_properties(&v.properties, "      ", &mut o);
+            for ev in &v.events {
+                render_event(ev, true, "      ", &mut o);
+            }
             for w in &v.widgets {
                 render_widget(w, 3, &mut o);
             }
@@ -217,20 +251,7 @@ pub fn render(m: &Model) -> String {
     if !ui.events.is_empty() {
         let _ = writeln!(o, "  <events>");
         for ev in &ui.events {
-            let _ = write!(o, "    <event trigger=\"{}\"", esc_attr(&ev.trigger));
-            if let Some(wid) = &ev.widget_id {
-                let _ = write!(o, " widget-id=\"{}\"", esc_attr(wid));
-            }
-            if let Some(cid) = &ev.command_id {
-                let _ = write!(o, " command-id=\"{}\"", esc_attr(cid));
-            }
-            if let Some(h) = &ev.handler {
-                let _ = write!(o, " handler=\"{}\"", esc_attr(h));
-            }
-            if let Some(sf) = &ev.source_function {
-                let _ = write!(o, " source-function=\"{}\"", esc_attr(sf));
-            }
-            let _ = writeln!(o, "/>");
+            render_event(ev, false, "    ", &mut o);
         }
         let _ = writeln!(o, "  </events>");
     }

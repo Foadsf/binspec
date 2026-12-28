@@ -57,7 +57,11 @@ fn address(word: &str) -> Option<u64> {
         },
     };
     let ok = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
-    if ok { u64::from_str_radix(&digits, 16).ok() } else { None }
+    if ok {
+        u64::from_str_radix(&digits, 16).ok()
+    } else {
+        None
+    }
 }
 
 /// The number behind a plus sign: hexadecimal with `0x`, otherwise decimal.
@@ -221,7 +225,8 @@ pub fn read_trace(text: &str) -> Vec<Frame> {
             continue;
         }
         let Some(mut f) = read_line(line) else { continue };
-        let number = words(line).find(|w| !matches!(*w, "*" | "frame")).map(|w| w.trim_start_matches('#').trim_end_matches(':')).filter(|w| w.len() <= 3);
+        let number =
+            words(line).find(|w| !matches!(*w, "*" | "frame")).map(|w| w.trim_start_matches('#').trim_end_matches(':')).filter(|w| w.len() <= 3);
         innermost |= number.and_then(|n| n.parse::<u32>().ok()) == Some(0);
         f.returns = !innermost;
         innermost &= !f.certain;
@@ -356,7 +361,11 @@ impl<'a> Finder<'a> {
 
     fn offset(&self, far: u64) -> u64 {
         // For an ELF file with a fixed address, glibc and the sanitizers print the address itself.
-        if self.m.format == "ELF" && self.mapped(far) { far } else { self.base.wrapping_add(far) }
+        if self.m.format == "ELF" && self.mapped(far) {
+            far
+        } else {
+            self.base.wrapping_add(far)
+        }
     }
 
     pub(crate) fn named(&self, name: &str) -> Result<u64, String> {
@@ -408,7 +417,11 @@ impl<'a> Finder<'a> {
                     }
                     match self.named(name) {
                         Ok(a) => return Found::At(a.wrapping_add(far.unwrap_or(0)), far.is_some()),
-                        Err(_) if f.module.is_none() && (name.contains(['/', '\\']) || [".exe", ".dll", ".so", ".dylib", ".sys"].iter().any(|e| name.to_ascii_lowercase().contains(e))) => {
+                        Err(_)
+                            if f.module.is_none()
+                                && (name.contains(['/', '\\'])
+                                    || [".exe", ".dll", ".so", ".dylib", ".sys"].iter().any(|e| name.to_ascii_lowercase().contains(e))) =>
+                        {
                             return Found::Elsewhere(name.clone());
                         }
                         Err(e) if why.is_empty() => why = e,
@@ -427,7 +440,9 @@ impl<'a> Finder<'a> {
     /// The function with this instruction. Functions can share code; then it is the closest one
     /// that starts before it.
     pub(crate) fn function(&self, a: u64) -> Option<&'a Function> {
-        let closest = |inside: &dyn Fn(&Function) -> bool| self.m.functions.iter().filter(|f| inside(f)).max_by_key(|f| (f.address <= a, if f.address <= a { f.address } else { !f.address }));
+        let closest = |inside: &dyn Fn(&Function) -> bool| {
+            self.m.functions.iter().filter(|f| inside(f)).max_by_key(|f| (f.address <= a, if f.address <= a { f.address } else { !f.address }))
+        };
         closest(&|f| self.map(f.address).is_some_and(|c| c.ranges.iter().any(|r| a >= r.0 && a < r.1)))
             .or_else(|| closest(&|f| a >= f.address && a - f.address < f.size))
     }
@@ -648,7 +663,14 @@ mod tests {
 
     #[test]
     fn lines_that_only_look_like_it() {
-        for line in ["Thread 1 crashed with result:", "", "goroutine 1 [running]:", "\t/tmp/main.go:12 +0x1d", "1 + x", "Program terminated with signal SIGSEGV"] {
+        for line in [
+            "Thread 1 crashed with result:",
+            "",
+            "goroutine 1 [running]:",
+            "\t/tmp/main.go:12 +0x1d",
+            "1 + x",
+            "Program terminated with signal SIGSEGV",
+        ] {
             assert_eq!(read_line(line), None, "{line}");
         }
         // Where the kernel says that the program is mapped is not a distance from anything.

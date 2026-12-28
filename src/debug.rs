@@ -30,13 +30,13 @@ pub struct DebugFn {
     pub source: Option<String>,
     /// Return and parameter types in the decompiler's dialect; `None` when one does not fit.
     simple: Option<(String, Vec<String>)>,
+    /// Names for the decompiler, where its parameters are not the declared ones in their order.
+    #[serde(default)]
+    names: Option<Vec<String>>,
 }
 
 pub fn is_c_ident(s: &str) -> bool {
-    !s.is_empty()
-        && !s.as_bytes()[0].is_ascii_digit()
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !RESERVED.contains(&s)
+    !s.is_empty() && !s.as_bytes()[0].is_ascii_digit() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !RESERVED.contains(&s)
 }
 
 /// Sanitize a decompiler-dialect type against the set of composite types actually registered in Ghidra.
@@ -69,23 +69,47 @@ fn resolve_simple_type(t: &str, defined: &BTreeSet<String>) -> Option<String> {
 impl DebugFn {
     pub fn declaration(&self, addr: u64, _bits: u32, defined: &BTreeSet<String>) -> Option<String> {
         let (ret, params) = self.simple.as_ref()?;
+        let (convention, ret) = match ret.split_once(' ') {
+            Some((c, r)) if c.starts_with("__") => (format!("{c} "), r),
+            _ => (String::new(), ret.as_str()),
+        };
         let ret = resolve_simple_type(ret, defined)?;
         let mut used = BTreeSet::new();
         let mut args = Vec::with_capacity(params.len());
-        for (i, (t, v)) in params.iter().zip(&self.declared.parameters).enumerate() {
+        let declared = self.declared.parameters.iter().map(|v| v.name.as_str());
+        let names: Vec<&str> = self.names.as_ref().map_or_else(|| declared.collect(), |n| n.iter().map(String::as_str).collect());
+        for (i, (t, v)) in params.iter().zip(names).enumerate() {
             let t = resolve_simple_type(t, defined)?;
-            let name = if is_c_ident(&v.name) && used.insert(v.name.clone()) { v.name.clone() } else { format!("param_{}", i + 1) };
+            let name = if is_c_ident(v) && used.insert(v.to_string()) { v.to_string() } else { format!("param_{}", i + 1) };
             args.push(format!("{t} {name}"));
         }
         let args = if args.is_empty() { "void".to_string() } else { args.join(",") };
-        Some(format!("extern {ret} fn_{addr:x}({args});"))
+        Some(format!("extern {ret} {convention}fn_{addr:x}({args});"))
+    }
+
+    /// `places`: the result and the parameters in the order in which the calling convention
+    /// assigns registers and stack to them, in the decompiler's dialect.
+    pub fn with_places(declared: Declared, source: Option<String>, places: Option<(String, Vec<(String, String)>)>) -> Self {
+        let (simple, names) = match places {
+            Some((ret, list)) => {
+                let (types, names) = list.into_iter().unzip();
+                (Some((ret, types)), Some(names))
+            }
+            None => (None, None),
+        };
+        DebugFn { declared, source, simple, names }
+    }
+
+    /// Leaves out what is said about parameters in the compiler's own calling convention.
+    pub fn keep_named_convention(&mut self) {
+        self.simple = self.simple.take().filter(|s| s.0.starts_with("__"));
     }
 }
 
 const RESERVED: &[&str] = &[
-    "auto", "bool", "break", "case", "char", "code", "const", "continue", "default", "do", "double", "else", "enum", "extern",
-    "float", "for", "goto", "if", "inline", "int", "long", "register", "return", "short", "signed", "sizeof", "static",
-    "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "true", "false",
+    "auto", "bool", "break", "case", "char", "code", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for",
+    "goto", "if", "inline", "int", "long", "register", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+    "unsigned", "void", "volatile", "while", "true", "false",
 ];
 
 type R<'a> = EndianSlice<'a, RunTimeEndian>;
@@ -98,6 +122,10 @@ pub fn read(data: &[u8], p: &mut Program, o: &LoadOptions, pdb: Option<&str>, ds
     }
     let Some(inner) = crate::image::object_bytes(data, o) else { return Ok(info) };
     let Ok(f) = object::File::parse(inner) else { return Ok(info) };
+    if let Some(d) = &p.delphi {
+        info.functions = d.functions.clone();
+        info.types = d.types.clone();
+    }
     if let Some(path) = pdb {
         read_pdb(path, &f, p, &mut info).with_context(|| format!("cannot use '{path}'"))?;
     } else if let Ok(Some(cv)) = f.pdb_info() {
@@ -209,11 +237,9 @@ impl<'a> Names<'a, '_> {
     fn reference(&self, u: usize, e: &gimli::DebuggingInformationEntry<R<'a>>, at: gimli::DwAt) -> Option<DieRef> {
         match e.attr_value(at)? {
             AttributeValue::UnitRef(offset) => Some(DieRef { unit: u, offset }),
-            AttributeValue::DebugInfoRef(dio) => self
-                .units
-                .iter()
-                .enumerate()
-                .find_map(|(idx, unit)| dio.to_unit_offset(&unit.header).map(|offset| DieRef { unit: idx, offset })),
+            AttributeValue::DebugInfoRef(dio) => {
+                self.units.iter().enumerate().find_map(|(idx, unit)| dio.to_unit_offset(&unit.header).map(|offset| DieRef { unit: idx, offset }))
+            }
             _ => None,
         }
     }
@@ -320,7 +346,10 @@ fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
                 subs.push(e.offset());
             } else if is_record(e.tag()) && e.attr_value(gimli::DW_AT_name).is_some() && e.attr_value(gimli::DW_AT_declaration).is_none() {
                 records.push(e.offset());
-            } else if e.tag() == gimli::DW_TAG_variable && e.attr_value(gimli::DW_AT_location).is_some() && e.attr_value(gimli::DW_AT_declaration).is_none() {
+            } else if e.tag() == gimli::DW_TAG_variable
+                && e.attr_value(gimli::DW_AT_location).is_some()
+                && e.attr_value(gimli::DW_AT_declaration).is_none()
+            {
                 vars.push(e.offset());
             }
         }
@@ -637,6 +666,7 @@ fn function(n: &Names, r: DieRef) -> Option<(u64, Option<u64>, DebugFn)> {
             declared: Declared { name: name?, returns, parameters, locals, inlined: inlined.into_iter().collect() },
             source,
             simple,
+            names: None,
         },
     ))
 }
@@ -717,9 +747,7 @@ fn dwarf_global(n: &Names, r: DieRef) -> Option<(u64, DebugGlobal)> {
         return None;
     }
     let ty = n.ty(ty_ref, 0).0;
-    let size = ty_ref
-        .and_then(|tr| n.unit(tr.unit).entry(tr.offset).ok()?.attr_value(gimli::DW_AT_byte_size)?.udata_value())
-        .unwrap_or(0);
+    let size = ty_ref.and_then(|tr| n.unit(tr.unit).entry(tr.offset).ok()?.attr_value(gimli::DW_AT_byte_size)?.udata_value()).unwrap_or(0);
     Some((addr, DebugGlobal { name, ty, size }))
 }
 
@@ -864,11 +892,7 @@ fn pdb_fields(finder: &pdb2::TypeFinder<'_>, mut idx: pdb2::TypeIndex, bits: u32
         for entry in list.fields {
             match entry {
                 pdb2::TypeData::Member(m) => {
-                    fields.push(Field {
-                        name: m.name.to_string().into_owned(),
-                        ty: pdb_type(finder, m.field_type, bits, 0).0,
-                        offset: m.offset,
-                    });
+                    fields.push(Field { name: m.name.to_string().into_owned(), ty: pdb_type(finder, m.field_type, bits, 0).0, offset: m.offset });
                 }
                 pdb2::TypeData::Enumerate(ev) => {
                     values.push((ev.name.to_string().into_owned(), pdb_variant(ev.value)));
@@ -937,7 +961,7 @@ fn pdb_signature(
         parameters.push(Variable { name: pname, ty });
     }
     let simple = simple.zip(rs).map(|(p, r)| (r, p));
-    Some(DebugFn { declared: Declared { name, returns, parameters, locals, inlined }, source, simple })
+    Some(DebugFn { declared: Declared { name, returns, parameters, locals, inlined }, source, simple, names: None })
 }
 
 fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo) -> Result<()> {

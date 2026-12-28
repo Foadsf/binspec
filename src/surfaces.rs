@@ -63,18 +63,7 @@ const INTERPRETER_SYMS: &[(&str, &[&str])] = &[
             "PyGILState_Ensure",
         ],
     ),
-    (
-        "lua",
-        &[
-            "luaL_loadstring",
-            "luaL_dostring",
-            "lua_pcallk",
-            "lua_pcall",
-            "luaL_newstate",
-            "lua_newstate",
-            "luaJIT_setmode",
-        ],
-    ),
+    ("lua", &["luaL_loadstring", "luaL_dostring", "lua_pcallk", "lua_pcall", "luaL_newstate", "lua_newstate", "luaJIT_setmode"]),
     ("tcl", &["Tcl_Eval", "Tcl_EvalEx", "Tcl_EvalFile", "Tcl_CreateInterp", "Tcl_EvalObjEx"]),
     (
         "javascript",
@@ -196,9 +185,7 @@ fn scan_exit_codes(s: &str, out: &mut BTreeMap<i32, String>) {
             continue;
         }
         if let Ok(code) = lhs_t.parse::<i32>() {
-            if (0..=127).contains(&code)
-                && (s.contains("EXIT") || s.contains("exit") || s.contains("Exit") || s.contains("status"))
-            {
+            if (0..=127).contains(&code) && (s.contains("EXIT") || s.contains("exit") || s.contains("Exit") || s.contains("status")) {
                 out.entry(code).or_insert_with(|| rhs_t.to_string());
             }
         }
@@ -209,9 +196,7 @@ fn parse_static_url(s: &str) -> Option<(Option<String>, String)> {
     let scheme_pos = s.find("https://").or_else(|| s.find("http://")).or_else(|| s.find("wss://")).or_else(|| s.find("ws://"))?;
     let rest = &s[scheme_pos..];
     let after_scheme = rest.split_once("://")?.1;
-    let end = after_scheme
-        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}'))
-        .unwrap_or(after_scheme.len());
+    let end = after_scheme.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')).unwrap_or(after_scheme.len());
     let clean = &after_scheme[..end];
     if clean.len() < 4 || clean.contains("example.com") || clean.contains("w3.org") || clean.contains("schemas.") || clean.contains("xmlns") {
         return None;
@@ -231,17 +216,28 @@ fn parse_static_url(s: &str) -> Option<(Option<String>, String)> {
 fn lib_matches_interpreter(lib_base_low: &str) -> Option<&'static str> {
     if lib_base_low.starts_with("libpython") || (lib_base_low.starts_with("python") && lib_base_low.ends_with(".dll")) {
         Some("python")
-    } else if lib_base_low.contains("lua") && (lib_base_low.ends_with(".so") || lib_base_low.contains(".so.") || lib_base_low.ends_with(".dll") || lib_base_low.ends_with(".dylib")) {
+    } else if lib_base_low.contains("lua")
+        && (lib_base_low.ends_with(".so") || lib_base_low.contains(".so.") || lib_base_low.ends_with(".dll") || lib_base_low.ends_with(".dylib"))
+    {
         Some("lua")
     } else if lib_base_low.starts_with("libtcl") || lib_base_low.starts_with("tcl8") || lib_base_low.starts_with("tcl9") {
         Some("tcl")
-    } else if lib_base_low.contains("quickjs") || lib_base_low.contains("duktape") || lib_base_low.contains("libnode") || lib_base_low.contains("javascriptcore") || lib_base_low.contains("libv8") {
+    } else if lib_base_low.contains("quickjs")
+        || lib_base_low.contains("duktape")
+        || lib_base_low.contains("libnode")
+        || lib_base_low.contains("javascriptcore")
+        || lib_base_low.contains("libv8")
+    {
         Some("javascript")
     } else if lib_base_low.starts_with("libruby") || lib_base_low.starts_with("ruby") && lib_base_low.ends_with(".dll") {
         Some("ruby")
     } else if lib_base_low == "jvm.dll" || lib_base_low == "libjvm.so" || lib_base_low == "libjvm.dylib" {
         Some("jvm")
-    } else if lib_base_low.contains("coreclr") || lib_base_low.contains("hostfxr") || lib_base_low.contains("libmono") || lib_base_low.contains("monosgen") {
+    } else if lib_base_low.contains("coreclr")
+        || lib_base_low.contains("hostfxr")
+        || lib_base_low.contains("libmono")
+        || lib_base_low.contains("monosgen")
+    {
         Some("dotnet")
     } else {
         None
@@ -275,17 +271,11 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
     if crate::dotnet::is_dotnet_pe(data) {
         engines_map.entry("dotnet".into()).or_default().insert("CLR_METADATA_BSJB".into());
     }
-    let scripting_engines: Vec<ScriptingEngine> = engines_map
-        .into_iter()
-        .map(|(language, ev)| ScriptingEngine { language, evidence: ev.into_iter().collect() })
-        .collect();
+    let scripting_engines: Vec<ScriptingEngine> =
+        engines_map.into_iter().map(|(language, ev)| ScriptingEngine { language, evidence: ev.into_iter().collect() }).collect();
 
     // 2. Plugin loaders & plugin paths
-    let plugin_loaders: Vec<String> = PLUGIN_LOADERS
-        .iter()
-        .filter(|s| syms.contains(**s))
-        .map(|s| (*s).to_string())
-        .collect();
+    let plugin_loaders: Vec<String> = PLUGIN_LOADERS.iter().filter(|s| syms.contains(**s)).map(|s| (*s).to_string()).collect();
     let mut plugin_paths = BTreeSet::new();
 
     // 3. CLI flags, exit codes, IPC protocols, and static network endpoints
@@ -300,12 +290,11 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
     let windows = m.format.contains("PE") || m.os == "windows";
     let has_windows = matches!(subsys, Some("windows_gui" | "windows_ce_gui")) || links_to(&["user32", "win32u", "comctl32", "webview2"]);
     let has_network = !windows || has_windows || links_to(&["ws2_32", "wsock32", "winhttp", "wininet", "urlmon", "curl", "websocket"]);
-    let has_webview2_marker = windows && has_windows && strings.iter().any(|s| s.contains("WRY_WEBVIEW") || s.contains("Chrome_WidgetWin_0") || s.contains("WebView2Loader"));
+    let has_webview2_marker = windows
+        && has_windows
+        && strings.iter().any(|s| s.contains("WRY_WEBVIEW") || s.contains("Chrome_WidgetWin_0") || s.contains("WebView2Loader"));
     let has_http_api = syms.iter().any(|s| {
-        matches!(
-            s.as_str(),
-            "curl_easy_setopt" | "WinHttpOpen" | "InternetOpenA" | "InternetOpenW" | "SSL_connect" | "connect" | "send" | "fetch"
-        )
+        matches!(s.as_str(), "curl_easy_setopt" | "WinHttpOpen" | "InternetOpenA" | "InternetOpenW" | "SSL_connect" | "connect" | "send" | "fetch")
     });
 
     for s in &strings {
@@ -374,11 +363,7 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
         }
     }
 
-    let notable_flags: Vec<String> = cli_flags
-        .iter()
-        .filter(|f| NOTABLE_CLI_FLAGS.contains(&f.as_str()))
-        .cloned()
-        .collect();
+    let notable_flags: Vec<String> = cli_flags.iter().filter(|f| NOTABLE_CLI_FLAGS.contains(&f.as_str())).cloned().collect();
     let execution_aliases = bundle.map(|b| b.execution_aliases.clone()).unwrap_or_default();
     let cli_siblings = bundle.map(|b| b.cli_siblings.clone()).unwrap_or_default();
     let cli = if !cli_flags.is_empty() || !exit_codes.is_empty() || !execution_aliases.is_empty() || !cli_siblings.is_empty() {
@@ -394,10 +379,7 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
         None
     };
 
-    let ipc_protocols: Vec<IpcSurface> = ipc_set
-        .into_iter()
-        .map(|(protocol, evidence)| IpcSurface { protocol, evidence })
-        .collect();
+    let ipc_protocols: Vec<IpcSurface> = ipc_set.into_iter().map(|(protocol, evidence)| IpcSurface { protocol, evidence }).collect();
     let network_endpoints: Vec<NetworkEndpoint> = net_set
         .into_iter()
         .take(64)
@@ -414,7 +396,14 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
 
     // 4. Authoritative fabric & app model
     let app_model = bundle.and_then(|b| b.app_model.clone()).or_else(|| {
-        if has_webview2_marker {
+        let delphi = |name: &str| m.ui.as_ref().is_some_and(|ui| ui.frameworks.iter().any(|f| f.ends_with(name)));
+        if delphi(" VCL") {
+            Some("vcl".into())
+        } else if delphi(" FireMonkey") {
+            Some("firemonkey".into())
+        } else if delphi(" LCL") {
+            Some("lcl".into())
+        } else if has_webview2_marker {
             Some("chromium".into())
         } else if let Some(ui) = &m.ui {
             if ui.frameworks.iter().any(|f| f == "Electron") {
@@ -493,9 +482,11 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
         }
         Some(_) => "partial",
         None => {
-            if fabric == "gui" || is_packed || has_webview2_marker || matches!(app_model.as_deref(), Some("chromium" | "electron" | "winui3" | "uwp")) {
+            if fabric == "gui" || is_packed || has_webview2_marker || matches!(app_model.as_deref(), Some("chromium" | "electron" | "winui3" | "uwp"))
+            {
                 if obs_reasons.is_empty() && fabric == "gui" {
-                    obs_reasons.push("gui_subsystem_no_static_ui: GUI binary has no statically recovered widgets (runtime/GPU-drawn or packed)".into());
+                    obs_reasons
+                        .push("gui_subsystem_no_static_ui: GUI binary has no statically recovered widgets (runtime/GPU-drawn or packed)".into());
                 }
                 "opaque_runtime"
             } else {

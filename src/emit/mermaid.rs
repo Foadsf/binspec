@@ -26,7 +26,11 @@ fn text(s: &str) -> String {
 }
 
 fn clip(s: String) -> String {
-    if s.chars().count() <= 200 { s } else { s.chars().take(200).collect::<String>() + " ..." }
+    if s.chars().count() <= 200 {
+        s
+    } else {
+        s.chars().take(200).collect::<String>() + " ..."
+    }
 }
 
 fn control_flow(f: &Function, o: &mut String) {

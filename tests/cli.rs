@@ -75,13 +75,9 @@ fn every_platform_yields_the_same_facts() {
 
 #[test]
 fn output_does_not_depend_on_scheduling() {
-    for name in [
-        "sample.x86_64-windows-gnu",
-        "sample.mips-linux-gnueabi",
-        "sample.aarch64-macos",
-        "sample.riscv64-linux-gnu",
-        "unoptimised.x86_64-linux-gnu",
-    ] {
+    for name in
+        ["sample.x86_64-windows-gnu", "sample.mips-linux-gnueabi", "sample.aarch64-macos", "sample.riscv64-linux-gnu", "unoptimised.x86_64-linux-gnu"]
+    {
         for format in ["json", "sysml", "plantuml", "mermaid", "c"] {
             let one = text(&fixture(name), &["-f", format, "-j", "1"]);
             assert_eq!(one, text(&fixture(name), &["-f", format, "-j", "7"]), "{name} {format}");
@@ -93,10 +89,20 @@ fn output_does_not_depend_on_scheduling() {
 #[test]
 fn nothing_survives_in_a_worker() {
     for name in ["sample.x86_64-windows-gnu", "sample.arm-linux-gnueabihf"] {
-        let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture(name)).args(["-q", "-f", "json", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_binspec"))
+            .arg(fixture(name))
+            .args(["-q", "-f", "json", "-j", "2"])
+            .env("BINSPEC_CHECK", "1")
+            .output()
+            .unwrap();
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success() && !said.contains("not the same"), "{name}: {said}");
-        let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture(name)).args(["-q", "--where", "main", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_binspec"))
+            .arg(fixture(name))
+            .args(["-q", "--where", "main", "-j", "2"])
+            .env("BINSPEC_CHECK", "1")
+            .output()
+            .unwrap();
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(!said.contains("not the same"), "{name}, with places: {said}");
     }
@@ -206,7 +212,12 @@ fn wasm_module_is_lifted_natively() {
 #[test]
 fn any_file_is_accepted() {
     let elf = std::fs::read(fixture("sample.x86_64-linux-gnu")).unwrap();
-    let noise: Vec<u8> = (0..20_000u32).scan(1u32, |s, _| { *s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345); Some((*s >> 16) as u8) }).collect();
+    let noise: Vec<u8> = (0..20_000u32)
+        .scan(1u32, |s, _| {
+            *s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            Some((*s >> 16) as u8)
+        })
+        .collect();
     let mut broken = elf[..64].to_vec();
     broken.extend_from_slice(&noise);
     for (name, data) in [("empty", vec![]), ("one", vec![0x7f]), ("noise", noise), ("broken", broken), ("text", b"hello, world\n".to_vec())] {
@@ -359,7 +370,8 @@ fn cache_skip_runtime_formats_and_library_api() {
     // Raw machine code with two functions separated by padding discovered via --scan-prologues.
     // fn1: push rbp; mov rbp, rsp; mov eax, 1; pop rbp; ret; nop
     // fn2: endbr64; mov eax, 2; ret
-    let raw = temporary("raw_prologues", &[0x55, 0x48, 0x89, 0xe5, 0xb8, 1, 0, 0, 0, 0x5d, 0xc3, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 2, 0, 0, 0, 0xc3]);
+    let raw =
+        temporary("raw_prologues", &[0x55, 0x48, 0x89, 0xe5, 0xb8, 1, 0, 0, 0, 0x5d, 0xc3, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 2, 0, 0, 0, 0xc3]);
     let rm = json(&raw, &["--arch", "x86_64", "--base", "0x401000", "--scan-prologues"]);
     assert!(rm["functions"].as_array().unwrap().len() >= 2, "expected prologue scanner to find >=2 functions");
 
@@ -417,12 +429,7 @@ fn firmware_ihex_svd_dwarf_source_and_system_linking() {
     //   add eax, 1                       (83 c0 01)
     //   mov dword ptr [0x40020000], eax  (89 04 25 00 00 02 40)
     //   ret                              (c3)
-    let code: [u8; 18] = [
-        0x8b, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40,
-        0x83, 0xc0, 0x01,
-        0x89, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40,
-        0xc3,
-    ];
+    let code: [u8; 18] = [0x8b, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40, 0x83, 0xc0, 0x01, 0x89, 0x04, 0x25, 0x00, 0x00, 0x02, 0x40, 0xc3];
     let ihex_line = |rec_type: u8, addr: u16, payload: &[u8]| -> String {
         let mut bytes = vec![payload.len() as u8, (addr >> 8) as u8, addr as u8, rec_type];
         bytes.extend_from_slice(payload);
@@ -481,10 +488,21 @@ fn ui_ux_extraction_and_markup_dsl_emitters() {
     assert!(ui_xml.starts_with("<?xml version=\"1.0\"") && ui_xml.contains("<ui-spec") && ui_xml.contains("handler=\"on_apply\""), "{ui_xml}");
 
     let slint = text(&ui_file, &["-f", "slint"]);
-    assert!(slint.contains("export component ControlStudio inherits Window") && slint.contains("callback on-apply();") && slint.contains("root.on-apply()"), "{slint}");
+    assert!(
+        slint.contains("export component ControlStudio inherits Window")
+            && slint.contains("callback on-apply();")
+            && slint.contains("root.on-apply()"),
+        "{slint}"
+    );
 
     let qml = text(&ui_file, &["-f", "qml"]);
-    assert!(qml.contains("import QtQuick 2.15") && qml.contains("ApplicationWindow") && qml.contains("signal on_apply()") && qml.contains("onClicked: root.on_apply()"), "{qml}");
+    assert!(
+        qml.contains("import QtQuick 2.15")
+            && qml.contains("ApplicationWindow")
+            && qml.contains("signal on_apply()")
+            && qml.contains("onClicked: root.on_apply()"),
+        "{qml}"
+    );
 
     let sysml = text(&ui_file, &["-f", "sysml"]);
     assert!(sysml.contains("part def UserInterface") && sysml.contains("attribute uiKind : String = \"gui\";"), "{sysml}");
@@ -515,11 +533,7 @@ fn surfaces_bundle_redact_fusion_and_breaking_drift() {
         r#"<Package><Dependencies><PackageDependency Name="Microsoft.WindowsAppRuntime.1.5"/></Dependencies><Applications><Application EntryPoint="Windows.FullTrustApplication"><Extensions><uap5:AppExecutionAlias><desktop:ExecutionAlias Alias="studio.exe"/></uap5:AppExecutionAlias></Extensions></Application></Applications></Package>"#,
     )
     .unwrap();
-    std::fs::write(
-        bdir.join("main.qml"),
-        "import QtQuick 2.15\nApplicationWindow { title: \"Bundled QML\"; Button { text: \"Start\" } }",
-    )
-    .unwrap();
+    std::fs::write(bdir.join("main.qml"), "import QtQuick 2.15\nApplicationWindow { title: \"Bundled QML\"; Button { text: \"Start\" } }").unwrap();
 
     // 2. --ui-capture + --har + --redact-secrets fused cleanly into JSON, SysML, and HTML.
     let cap_file = bdir.join("capture.json");
@@ -535,14 +549,7 @@ fn surfaces_bundle_redact_fusion_and_breaking_drift() {
     )
     .unwrap();
 
-    let args = [
-        "--bundle",
-        "--redact-secrets",
-        "--ui-capture",
-        cap_file.to_str().unwrap(),
-        "--har",
-        har_file.to_str().unwrap(),
-    ];
+    let args = ["--bundle", "--redact-secrets", "--ui-capture", cap_file.to_str().unwrap(), "--har", har_file.to_str().unwrap()];
     let m = json(&app_bin, &args);
     let m_str = m.to_string();
     assert!(!m_str.contains("ghp_1234567890"), "secret leaked into JSON: {m_str}");
@@ -562,8 +569,10 @@ fn surfaces_bundle_redact_fusion_and_breaking_drift() {
     assert!(html.contains("tab-surfaces") && html.contains("Surfaces"), "{html}");
 
     // 3. --diff --fail-on-breaking exits 1 on breaking removal and 0 on identical inputs.
-    let v1 = temporary("drift_v1.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">OldView</property></object></interface>"#);
-    let v2 = temporary("drift_v2.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">NewView</property></object></interface>"#);
+    let v1 =
+        temporary("drift_v1.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">OldView</property></object></interface>"#);
+    let v2 =
+        temporary("drift_v2.ui", br#"<interface><object class="GtkWindow" id="w1"><property name="title">NewView</property></object></interface>"#);
     let fail_out = Command::new(env!("CARGO_BIN_EXE_binspec"))
         .args([v1.to_str().unwrap(), "--diff", v2.to_str().unwrap(), "--fail-on-breaking", "-q"])
         .output()
@@ -696,7 +705,11 @@ fn where_finds_functions_and_lines_with_dwarf() {
         ("0x10019b5", "insert", 0x65, 36),
         ("0x1001a27", "find", 0x27, 47),
     ]) {
-        assert_eq!((p["address"].as_str(), p["function"]["name"].as_str(), p["function"]["offset"].as_u64()), (Some(address), Some(name), Some(offset)), "{p}");
+        assert_eq!(
+            (p["address"].as_str(), p["function"]["name"].as_str(), p["function"]["offset"].as_u64()),
+            (Some(address), Some(name), Some(offset)),
+            "{p}"
+        );
         assert!(p["source"].as_str().unwrap().ends_with(&format!("sample.c:{line}")), "{p}");
         assert_eq!(p["function"]["callers"], serde_json::json!(["main"]), "{p}");
         assert_eq!(p["after_call"], false);
@@ -771,10 +784,16 @@ fn where_finds_the_call_in_stripped_programs() {
 #[test]
 fn where_understands_linux_traces_and_refuses_the_rest() {
     let f = temporary("prog", &std::fs::read(fixture("sample.x86_64-linux-gnu")).unwrap());
-    let trace = "Backtrace:\n./prog(+0x1d0a) [0x55d0c0001d0a]\n./prog(+0x1f2c) [0x55d0c0001f2c]\n/lib/libc.so.6(__libc_start_main+0xf3) [0x7f7a00000083]\n";
+    let trace =
+        "Backtrace:\n./prog(+0x1d0a) [0x55d0c0001d0a]\n./prog(+0x1f2c) [0x55d0c0001f2c]\n/lib/libc.so.6(__libc_start_main+0xf3) [0x7f7a00000083]\n";
     let one = with_input(&f, &["--where", "-", "-j", "1"], trace);
     let shown = String::from_utf8_lossy(&one.stdout).into_owned();
-    assert!(shown.contains("0x1001d0a fn_1001cf0 + 0x1a\n") && shown.contains("0x1001f2c main + 0x8c\n") && shown.contains("in another file, '/lib/libc.so.6'"), "{shown}");
+    assert!(
+        shown.contains("0x1001d0a fn_1001cf0 + 0x1a\n")
+            && shown.contains("0x1001f2c main + 0x8c\n")
+            && shown.contains("in another file, '/lib/libc.so.6'"),
+        "{shown}"
+    );
     assert_eq!(one.stdout, with_input(&f, &["--where", "-", "-j", "7"], trace).stdout);
 
     let refused = |args: &[&str], input: &str, why: &str| {
@@ -926,7 +945,10 @@ fn a_profile_shows_where_the_time_went() {
     let costs: Vec<_> = hot.iter().map(|f| (f["name"].as_str().unwrap(), f["own"].as_f64().unwrap(), f["total"].as_f64().unwrap())).collect();
     assert_eq!(costs, [("bad_sum", 20.0, 20.0), ("bad_append", 5.0, 75.0)]);
     let append = hot[1]["statements"].as_array().unwrap().iter().find(|s| s["text"].as_str().unwrap().contains("strcat(")).unwrap();
-    assert!(append["total"].as_f64().unwrap() >= 70.0 && append["loop_depth"] == 1 && append["source"].as_str().unwrap().ends_with("bottlenecks.c:50"), "{append}");
+    assert!(
+        append["total"].as_f64().unwrap() >= 70.0 && append["loop_depth"] == 1 && append["source"].as_str().unwrap().ends_with("bottlenecks.c:50"),
+        "{append}"
+    );
     // What costs most comes first, and what never ran is still there.
     let first = &r["findings"][0];
     assert_eq!((first["rule"].as_str(), first["function_total"].as_f64()), (Some("BSTIME003"), Some(75.0)), "{first}");

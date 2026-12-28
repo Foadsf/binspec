@@ -345,7 +345,11 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     }
     let inter = a.intersection(b).count() as f64;
     let union = (a.len() + b.len()) as f64 - inter;
-    if union == 0.0 { 0.0 } else { inter / union }
+    if union == 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
 }
 
 pub fn compare(a: &Model, b: &Model) -> Diff {
@@ -503,13 +507,8 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
     let mut used_b = vec![false; b.functions.len()];
     let mut pairs: Vec<(usize, usize)> = Vec::new();
 
-    let named_b: BTreeMap<&str, usize> = b
-        .functions
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| !is_synthetic(&f.name))
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
+    let named_b: BTreeMap<&str, usize> =
+        b.functions.iter().enumerate().filter(|(_, f)| !is_synthetic(&f.name)).map(|(i, f)| (f.name.as_str(), i)).collect();
     for (i, fa) in a.functions.iter().enumerate() {
         if !is_synthetic(&fa.name) {
             if let Some(&j) = named_b.get(fa.name.as_str()) {
@@ -581,13 +580,8 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
     }
 
     // Fallback: match remaining stripped functions by exact address.
-    let addr_b: BTreeMap<u64, usize> = b
-        .functions
-        .iter()
-        .enumerate()
-        .filter(|(j, f)| !used_b[*j] && is_synthetic(&f.name))
-        .map(|(j, f)| (f.address, j))
-        .collect();
+    let addr_b: BTreeMap<u64, usize> =
+        b.functions.iter().enumerate().filter(|(j, f)| !used_b[*j] && is_synthetic(&f.name)).map(|(j, f)| (f.address, j)).collect();
     for (i, fa) in a.functions.iter().enumerate() {
         if !used_a[i] && is_synthetic(&fa.name) {
             if let Some(&j) = addr_b.get(&fa.address) {
@@ -598,7 +592,9 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         }
     }
 
-    pairs.sort_by(|&(ia, _), &(ib, _)| (a.functions[ia].name.as_str(), a.functions[ia].address).cmp(&(a.functions[ib].name.as_str(), a.functions[ib].address)));
+    pairs.sort_by(|&(ia, _), &(ib, _)| {
+        (a.functions[ia].name.as_str(), a.functions[ia].address).cmp(&(a.functions[ib].name.as_str(), a.functions[ib].address))
+    });
 
     let mut functions = FunctionDiff::default();
     for (i, j) in pairs {
@@ -717,18 +713,8 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
     };
 
     let surface_diff = if a.surfaces.is_some() || b.surfaces.is_some() {
-        let fa: BTreeSet<String> = a
-            .surfaces
-            .iter()
-            .filter_map(|s| s.cli.as_ref())
-            .flat_map(|c| c.flags.iter().cloned())
-            .collect();
-        let fb: BTreeSet<String> = b
-            .surfaces
-            .iter()
-            .filter_map(|s| s.cli.as_ref())
-            .flat_map(|c| c.flags.iter().cloned())
-            .collect();
+        let fa: BTreeSet<String> = a.surfaces.iter().filter_map(|s| s.cli.as_ref()).flat_map(|c| c.flags.iter().cloned()).collect();
+        let fb: BTreeSet<String> = b.surfaces.iter().filter_map(|s| s.cli.as_ref()).flat_map(|c| c.flags.iter().cloned()).collect();
         let (cli_flags_added, cli_flags_removed) = diff_sets(&fa, &fb);
         let ia: BTreeSet<String> = a.surfaces.iter().flat_map(|s| s.ipc_protocols.iter().map(|i| i.protocol.clone())).collect();
         let ib: BTreeSet<String> = b.surfaces.iter().flat_map(|s| s.ipc_protocols.iter().map(|i| i.protocol.clone())).collect();
@@ -751,14 +737,7 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
             || !endpoints_added.is_empty()
             || !endpoints_removed.is_empty()
         {
-            Some(SurfaceDiff {
-                cli_flags_added,
-                cli_flags_removed,
-                ipc_added,
-                ipc_removed,
-                endpoints_added,
-                endpoints_removed,
-            })
+            Some(SurfaceDiff { cli_flags_added, cli_flags_removed, ipc_added, ipc_removed, endpoints_added, endpoints_removed })
         } else {
             None
         }
@@ -826,7 +805,11 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
             breaking_changes.push(BreakingChange { category: "ui_menu_removed", target: m.clone(), detail: "UI menu removed".into() });
         }
         for s in &u.shortcuts_removed {
-            breaking_changes.push(BreakingChange { category: "ui_shortcut_removed", target: s.clone(), detail: "UI keyboard shortcut removed".into() });
+            breaking_changes.push(BreakingChange {
+                category: "ui_shortcut_removed",
+                target: s.clone(),
+                detail: "UI keyboard shortcut removed".into(),
+            });
         }
     }
     if let Some(sd) = &surface_diff {
@@ -1075,12 +1058,7 @@ pub fn render_markdown(d: &Diff) -> String {
     if let Some(ui) = &d.ui {
         let _ = writeln!(o, "## UI / UX");
         if ui.kind_before != ui.kind_after {
-            let _ = writeln!(
-                o,
-                "- ~ Kind: `{}` -> `{}`",
-                ui.kind_before.as_deref().unwrap_or("none"),
-                ui.kind_after.as_deref().unwrap_or("none")
-            );
+            let _ = writeln!(o, "- ~ Kind: `{}` -> `{}`", ui.kind_before.as_deref().unwrap_or("none"), ui.kind_after.as_deref().unwrap_or("none"));
         }
         for v in &ui.views_added {
             let _ = writeln!(o, "- + View `{v}`");

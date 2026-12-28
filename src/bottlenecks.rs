@@ -190,10 +190,10 @@ fn pointer(e: &Expr) -> Option<&str> {
 fn written(name: Option<&str>) -> usize {
     match name {
         Some(
-            "strlen" | "wcslen" | "lstrlenA" | "lstrlenW" | "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "stricmp" | "strcoll" | "wcscmp" | "memcmp" | "bcmp" | "strchr"
-            | "strrchr" | "strstr" | "strspn" | "strcspn" | "strpbrk" | "memchr" | "wcschr" | "strdup" | "strndup" | "printf" | "fprintf" | "puts" | "fputs" | "fwrite" | "write"
-            | "send" | "putchar" | "fputc" | "putc" | "atoi" | "atol" | "atof" | "strtol" | "strtoul" | "strtod" | "toupper" | "tolower" | "free" | "strcat" | "strncat" | "wcscat"
-            | "lstrcatA" | "lstrcatW",
+            "strlen" | "wcslen" | "lstrlenA" | "lstrlenW" | "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "stricmp" | "strcoll" | "wcscmp"
+            | "memcmp" | "bcmp" | "strchr" | "strrchr" | "strstr" | "strspn" | "strcspn" | "strpbrk" | "memchr" | "wcschr" | "strdup" | "strndup"
+            | "printf" | "fprintf" | "puts" | "fputs" | "fwrite" | "write" | "send" | "putchar" | "fputc" | "putc" | "atoi" | "atol" | "atof"
+            | "strtol" | "strtoul" | "strtod" | "toupper" | "tolower" | "free" | "strcat" | "strncat" | "wcscat" | "lstrcatA" | "lstrcatW",
         ) => 0,
         Some("strcpy" | "strncpy" | "wcscpy" | "memcpy" | "memmove" | "memset" | "sprintf" | "snprintf" | "vsnprintf" | "fgets") => 1,
         _ => usize::MAX,
@@ -314,7 +314,9 @@ impl<'a> Checker<'a> {
                 (l, r) => l.or(r),
             },
             Expr::Call(c) => match &c.target {
-                Target::Primitive(n) if matches!(n.as_str(), "ABS" | "SQRT" | "CEIL" | "FLOOR" | "ROUND" | "TRUNC") => c.arguments.first().and_then(|a| self.float(a)),
+                Target::Primitive(n) if matches!(n.as_str(), "ABS" | "SQRT" | "CEIL" | "FLOOR" | "ROUND" | "TRUNC") => {
+                    c.arguments.first().and_then(|a| self.float(a))
+                }
                 _ => self.float_type(&self.types.of(e)),
             },
             _ => self.float_type(&self.types.of(e)),
@@ -394,14 +396,26 @@ impl<'a> Checker<'a> {
     }
 
     fn enter(&self, condition: &'a Expr, body: &'a [Stmt]) -> Loop<'a> {
-        let mut l = Loop { changed: BTreeSet::new(), outer: false, freed: BTreeSet::new(), filled: BTreeSet::new(), cleared: BTreeSet::new(), mentioned: BTreeSet::new() };
+        let mut l = Loop {
+            changed: BTreeSet::new(),
+            outer: false,
+            freed: BTreeSet::new(),
+            filled: BTreeSet::new(),
+            cleared: BTreeSet::new(),
+            mentioned: BTreeSet::new(),
+        };
         let mut on = |t: &'a Expr, v: &'a Expr| {
             if let (Expr::Deref(p) | Expr::Index { base: p, .. }, Some(0)) = (t, int_value(v)) {
                 l.cleared.extend(pointer(p));
             }
             // out = strcat(out, part) leaves `out` where it is.
             if let Expr::Call(c) = uncast(v) {
-                let same = matches!(self.library(c), Some("strcat" | "strncat" | "wcscat" | "lstrcatA" | "lstrcatW" | "strcpy" | "strncpy" | "wcscpy" | "memcpy" | "memmove" | "memset"));
+                let same = matches!(
+                    self.library(c),
+                    Some(
+                        "strcat" | "strncat" | "wcscat" | "lstrcatA" | "lstrcatW" | "strcpy" | "strncpy" | "wcscpy" | "memcpy" | "memmove" | "memset"
+                    )
+                );
                 if same && c.arguments.first().map(uncast) == Some(uncast(t)) {
                     return;
                 }
@@ -538,8 +552,8 @@ impl<'a> Checker<'a> {
             "strlen" | "wcslen" | "lstrlenA" | "lstrlenW" if fixed && !refilled => {
                 self.report("BSTIME001", format!("{name} reads the same text from its start in every round"));
             }
-            "sqrt" | "sqrtf" | "cbrt" | "sin" | "sinf" | "cos" | "cosf" | "tan" | "tanf" | "asin" | "acos" | "atan" | "atan2" | "exp" | "expf" | "exp2"
-            | "log" | "logf" | "log2" | "log10" | "pow" | "powf" | "hypot"
+            "sqrt" | "sqrtf" | "cbrt" | "sin" | "sinf" | "cos" | "cosf" | "tan" | "tanf" | "asin" | "acos" | "atan" | "atan2" | "exp" | "expf"
+            | "exp2" | "log" | "logf" | "log2" | "log10" | "pow" | "powf" | "hypot"
                 if fixed =>
             {
                 self.report("BSTIME002", format!("{name} is called with the same arguments in every round"));
@@ -600,7 +614,8 @@ impl<'a> Checker<'a> {
             if self.integer(from) && int_value(right).is_none_or(|v| v.abs() > 1) && self.integer(left) {
                 self.report("BSNUM003", "an integer division drops the fraction before the result becomes a floating-point number".into());
                 // Whole days or pages are often what is wanted.
-                if let (Some(f), Some(_)) = (self.found.last_mut().filter(|f| f.rule == "BSNUM003" && f.position == self.position), int_value(right)) {
+                if let (Some(f), Some(_)) = (self.found.last_mut().filter(|f| f.rule == "BSNUM003" && f.position == self.position), int_value(right))
+                {
                     f.severity = "note";
                 }
             }
@@ -617,7 +632,10 @@ impl<'a> Checker<'a> {
         let Expr::Cast { to, value } = e else { return };
         let ty = self.types.of(uncast(value));
         if self.float_type(to) == Some(32) && matches!(ty.as_str(), "int64_t" | "uint64_t") && int_value(value).is_none() {
-            self.report("BSNUM008", "a 64-bit integer becomes a 32-bit floating-point number, which is exact up to 16777216 only, and is then added or subtracted".into());
+            self.report(
+                "BSNUM008",
+                "a 64-bit integer becomes a 32-bit floating-point number, which is exact up to 16777216 only, and is then added or subtracted".into(),
+            );
         }
     }
 
@@ -629,7 +647,13 @@ impl<'a> Checker<'a> {
                 // The decompiler writes the x87 remainder as a division by hand.
                 let real = self.float(right);
                 if steady && innermost && !self.leaving && real != Some(80) && (real.is_some() || self.integer(right)) {
-                    self.report("BSTIME007", format!("divides by {} in every round, which stays the same; a division takes several times as long as a multiplication", simple(&Stmt::Return(Some(right.clone()))).trim_start_matches("return ")));
+                    self.report(
+                        "BSTIME007",
+                        format!(
+                            "divides by {} in every round, which stays the same; a division takes several times as long as a multiplication",
+                            simple(&Stmt::Return(Some(right.clone()))).trim_start_matches("return ")
+                        ),
+                    );
                 }
             }
             "*" if !address => {
@@ -637,7 +661,10 @@ impl<'a> Checker<'a> {
                     let units = int_value(b).is_some_and(|v| matches!(v, 60 | 100 | 180 | 360 | 1000 | 3600 | 10_000 | 1_000_000 | 1_000_000_000));
                     if let (true, Expr::Binary { op: "/", left: n, right: d }) = (units, self.origin(a)) {
                         if self.integer(n) && int_value(d).is_none_or(|d| int_value(b).is_some_and(|b| d != 0 && b % d != 0)) {
-                            self.report("BSNUM004", "an integer is divided first and multiplied afterwards, so the remainder is lost and the error multiplied".into());
+                            self.report(
+                                "BSNUM004",
+                                "an integer is divided first and multiplied afterwards, so the remainder is lost and the error multiplied".into(),
+                            );
                         }
                     }
                 }
@@ -771,7 +798,12 @@ pub fn find(m: &Model) -> Vec<Finding> {
         m.functions.iter().filter_map(|f| Some((f.name.as_str(), f.recognized.as_deref()?.strip_prefix("libc:")?))).collect();
     let mut out = Vec::new();
     for f in m.functions.iter().filter(|f| !f.body.is_empty()) {
-        let vars = f.globals.iter().chain(&f.locals).chain(&f.parameters).map(|v| (v.name.clone(), if v.ty == UNSIGNED { "uint32_t".into() } else { v.ty.clone() }));
+        let vars = f
+            .globals
+            .iter()
+            .chain(&f.locals)
+            .chain(&f.parameters)
+            .map(|v| (v.name.clone(), if v.ty == UNSIGNED { "uint32_t".into() } else { v.ty.clone() }));
         let types = Types { vars: vars.collect(), pointer: u64::from(m.bits / 8), sizes: &sizes, returns: &returns, fields: Some(&fields) };
         let mut values: BTreeMap<&str, Vec<&Expr>> = BTreeMap::new();
         assignments(&f.body, &mut |t, v| {
@@ -802,7 +834,8 @@ pub fn find(m: &Model) -> Vec<Finding> {
             Some((n, one))
         });
         let single = single.collect();
-        let mut c = Checker { f, types, known: &known, single, shared, loops: Vec::new(), leaving: false, position: 0, current: None, found: Vec::new() };
+        let mut c =
+            Checker { f, types, known: &known, single, shared, loops: Vec::new(), leaving: false, position: 0, current: None, found: Vec::new() };
         c.list(&f.body);
         let map = m.code_map.binary_search_by_key(&f.address, |c| c.function).ok().map(|i| &m.code_map[i]);
         for mut found in c.found {
@@ -833,7 +866,15 @@ mod tests {
         let mut m = crate::analyze::empty_model();
         m.bits = 64;
         for n in ["exp", "log", "cos", "sqrt"] {
-            m.imports.push(Import { library: None, name: n.into(), kind: "function", demangled: None, returns: Some("double".into()), parameters: Vec::new(), arity: None });
+            m.imports.push(Import {
+                library: None,
+                name: n.into(),
+                kind: "function",
+                demangled: None,
+                returns: Some("double".into()),
+                parameters: Vec::new(),
+                arity: None,
+            });
         }
         let f = serde_json::json!({"name": "f", "address": "0x1000", "size": 1, "instructions": 1, "cyclomatic_complexity": 1, "found_by": "symbol", "recovery": "complete", "returns": l.returns});
         let mut f: Function = serde_json::from_value(f).unwrap();
@@ -849,7 +890,10 @@ mod tests {
     #[test]
     fn work_that_a_loop_repeats() {
         let head = "void f(char *s,char *t,int8 n)";
-        assert_eq!(rules(head, " uint8 i;\n uint8 u;\n i = 0;\n while( true ) {\n  u = strlen(s);\n  if (u <= i) break;\n  s[i] = 'x';\n  i = i + 1;\n }"), ["BSTIME001"]);
+        assert_eq!(
+            rules(head, " uint8 i;\n uint8 u;\n i = 0;\n while( true ) {\n  u = strlen(s);\n  if (u <= i) break;\n  s[i] = 'x';\n  i = i + 1;\n }"),
+            ["BSTIME001"]
+        );
         // The text is another one in every round.
         assert_eq!(rules(head, " uint8 u;\n do {\n  u = strlen(s);\n  s = s + u + 1;\n } while (*s != '\\0');"), NONE);
         // It gets new contents every time.
@@ -875,7 +919,13 @@ mod tests {
         assert_eq!(rules(head, " void *p;\n do {\n  p = malloc(100);\n  use(p);\n  n = n + -1;\n } while (n != 0);"), NONE);
         assert_eq!(rules(head, " void *p;\n do {\n  p = malloc(n);\n  use(p);\n  free(p);\n  n = n + -1;\n } while (n != 0);"), NONE);
         // Given back only when something went wrong.
-        assert_eq!(rules(head, " void *p;\n do {\n  p = malloc(100);\n  if (n == 7) {\n   free(p);\n   return;\n  }\n  keep(p);\n  n = n + -1;\n } while (n != 0);"), NONE);
+        assert_eq!(
+            rules(
+                head,
+                " void *p;\n do {\n  p = malloc(100);\n  if (n == 7) {\n   free(p);\n   return;\n  }\n  keep(p);\n  n = n + -1;\n } while (n != 0);"
+            ),
+            NONE
+        );
     }
 
     #[test]
@@ -887,12 +937,20 @@ mod tests {
         // The last round is not every round.
         let last = "uint8 f(char *s,uint8 n)";
         assert_eq!(rules(last, " uint8 h;\n h = 0;\n while( true ) {\n  if (*s == '\\0') {\n   return h % n;\n  }\n  h = h * 31 + (uint8)(uint1)*s;\n  s = s + 1;\n }"), NONE);
-        assert_eq!(rules(last, " uint8 h;\n h = 0;\n do {\n  h = (h * 31 + (uint8)(uint1)*s) % n;\n  s = s + 1;\n } while (*s != '\\0');\n return h;"), ["BSTIME007"]);
+        assert_eq!(
+            rules(last, " uint8 h;\n h = 0;\n do {\n  h = (h * 31 + (uint8)(uint1)*s) % n;\n  s = s + 1;\n } while (*s != '\\0');\n return h;"),
+            ["BSTIME007"]
+        );
     }
 
     #[test]
     fn sums_that_lose_digits() {
-        let sum = |ty: &str| rules(&format!("{ty} f({ty} *v,int8 n)"), &format!(" {ty} s;\n s = 0.0;\n do {{\n  s = s + *v;\n  v = v + 1;\n  n = n + -1;\n }} while (n != 0);\n return s;"));
+        let sum = |ty: &str| {
+            rules(
+                &format!("{ty} f({ty} *v,int8 n)"),
+                &format!(" {ty} s;\n s = 0.0;\n do {{\n  s = s + *v;\n  v = v + 1;\n  n = n + -1;\n }} while (n != 0);\n return s;"),
+            )
+        };
         assert_eq!(sum("float4"), ["BSNUM001"]);
         assert_eq!(sum("float8"), NONE);
         let several = " float4 s;\n s = 0.0;\n do {\n  s = s + *v + v[1] + v[2];\n  v = v + 3;\n  n = n + -3;\n } while (n != 0);\n return s;";
@@ -900,7 +958,9 @@ mod tests {
         let part = " xunknown16 s;\n do {\n  s._0_4_ = s._0_4_ + *v;\n  v = v + 1;\n  n = n + -1;\n } while (n != 0);\n return s._0_4_;";
         assert_eq!(rules("xunknown4 f(float4 *v,int8 n)", part), ["BSNUM001"]);
         assert_eq!(rules("xunknown4 f(int4 *v,int8 n)", part), NONE);
-        let step = |by: &str| rules("float8 f(float8 end)", &format!(" float8 t;\n t = 0.0;\n do {{\n  use(t);\n  t = t + {by};\n }} while (t < end);\n return t;"));
+        let step = |by: &str| {
+            rules("float8 f(float8 end)", &format!(" float8 t;\n t = 0.0;\n do {{\n  use(t);\n  t = t + {by};\n }} while (t < end);\n return t;"))
+        };
         assert_eq!(step("0.1"), ["BSNUM002"]);
         assert_eq!(step("0.25"), NONE);
         assert_eq!(step("1.0"), NONE);
@@ -941,6 +1001,8 @@ mod tests {
     fn every_rule_is_complete() {
         let ids: BTreeSet<&str> = RULES.iter().map(|r| r.id).collect();
         assert_eq!(ids.len(), RULES.len());
-        assert!(RULES.iter().all(|r| matches!(r.severity, "warning" | "note") && r.id.starts_with(if r.concern == T { "BSTIME" } else { "BSNUM" }) && !r.advice.is_empty()));
+        assert!(RULES.iter().all(|r| matches!(r.severity, "warning" | "note")
+            && r.id.starts_with(if r.concern == T { "BSTIME" } else { "BSNUM" })
+            && !r.advice.is_empty()));
     }
 }

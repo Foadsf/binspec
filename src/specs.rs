@@ -134,7 +134,7 @@ impl Specs {
         let c = l.compilers.iter().find(|c| c.0 == compiler).context("unknown compiler specification")?;
         Ok(Loaded {
             pspec: self.file(&l.pspec)?,
-            cspec: self.file(&c.1)?,
+            cspec: if compiler == crate::delphi::COMPILER { crate::delphi::CSPEC.to_vec() } else { self.file(&c.1)? },
             sla: self.blob(&format!("sla:{}", l.sla))?,
             truncate: l.truncate.clone(),
         })

@@ -37,7 +37,11 @@ fn sha256_constants() -> Vec<u32> {
             let (mut lo, mut hi) = (0u128, 1u128 << 35);
             while hi - lo > 1 {
                 let mid = (lo + hi) / 2;
-                if mid * mid * mid <= p << 96 { lo = mid } else { hi = mid }
+                if mid * mid * mid <= p << 96 {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
             }
             lo as u32
         })

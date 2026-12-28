@@ -59,7 +59,11 @@ pub struct Samples {
 
 fn hexadecimal(s: &str) -> Option<u64> {
     let s = s.strip_prefix("0x").unwrap_or(s);
-    if s.is_empty() || s.starts_with('+') { None } else { u64::from_str_radix(s, 16).ok() }
+    if s.is_empty() || s.starts_with('+') {
+        None
+    } else {
+        u64::from_str_radix(s, 16).ok()
+    }
 }
 
 /// `prog 12/13 [001] 100.5: PERF_RECORD_MMAP2 12/13: [0x5000(0x1000) @ 0x2000 08:01 3 4]: r-xp /bin/prog`
@@ -71,7 +75,13 @@ fn mapping(line: &str) -> Option<Mapping> {
     let (size, rest) = rest.split_once(')')?;
     let offset = rest.trim_start().strip_prefix('@')?.split_whitespace().next()?.trim_end_matches(']');
     let module = rest.split_once("]: ")?.1.split_once(' ')?.1.trim();
-    Some(Mapping { process, start: hexadecimal(start)?, size: hexadecimal(size)?, offset: hexadecimal(offset).unwrap_or(0), module: module.to_string() })
+    Some(Mapping {
+        process,
+        start: hexadecimal(start)?,
+        size: hexadecimal(size)?,
+        offset: hexadecimal(offset).unwrap_or(0),
+        module: module.to_string(),
+    })
 }
 
 /// The first line of a sample: `prog  1234 [000]  5678.123456:     250000 cycles:u: `, and what
@@ -252,7 +262,10 @@ pub struct HotStatement {
 /// What an address turned out to be.
 #[derive(Clone)]
 enum Place {
-    Here { function: u64, statement: Option<u32> },
+    Here {
+        function: u64,
+        statement: Option<u32>,
+    },
     /// In this file, but in no known function.
     Unknown,
     Elsewhere(String),
@@ -279,7 +292,8 @@ impl Resolver<'_> {
             return Err(short.trim_matches(['[', ']']).to_string());
         }
         let around = |m: &&Mapping| s.address >= m.start && s.address - m.start < m.size && m.module == s.module;
-        let mapped = self.mappings.iter().filter(around).filter(|m| m.process == s.process).next_back().or_else(|| self.mappings.iter().rfind(|m| around(m)));
+        let mapped =
+            self.mappings.iter().filter(around).filter(|m| m.process == s.process).next_back().or_else(|| self.mappings.iter().rfind(|m| around(m)));
         Ok(s.offset
             .and_then(|o| self.from_file(o))
             .or_else(|| mapped.and_then(|m| self.from_file(s.address - m.start + m.offset)))
@@ -401,7 +415,9 @@ fn measure(m: &Model, file: &File, mut samples: Samples) -> Result<(Measured, Co
         out.notes.push("the profile was recorded without callers, so the time in libraries cannot be assigned to the places that call them, and what calls much can look cheap".into());
     }
     if percent(unknown, costs.all) >= 5.0 {
-        out.notes.push("some samples could not be placed; record with 'perf script --show-mmap-events', which tells where the program was in memory".into());
+        out.notes.push(
+            "some samples could not be placed; record with 'perf script --show-mmap-events', which tells where the program was in memory".into(),
+        );
     }
     if lost > 0 {
         out.notes.push(format!("{} % of the cost has no usable address or name", percent(lost, costs.all)));
@@ -480,14 +496,21 @@ pub fn report(m: &Model, file: &File, samples: Option<Samples>) -> Result<Report
     // What was measured to be expensive comes first; then warnings, then what is in more loops.
     out.findings.sort_by(|a, b| {
         let cost = |f: &Finding| (f.statement_total.unwrap_or(0.0), f.function_total.unwrap_or(0.0));
-        cost(b).partial_cmp(&cost(a)).unwrap().then_with(|| (a.severity == "note", b.loop_depth, a.address, a.rule).cmp(&(b.severity == "note", a.loop_depth, b.address, b.rule)))
+        cost(b)
+            .partial_cmp(&cost(a))
+            .unwrap()
+            .then_with(|| (a.severity == "note", b.loop_depth, a.address, a.rule).cmp(&(b.severity == "note", a.loop_depth, b.address, b.rule)))
     });
     Ok(out)
 }
 
 fn short(text: &str) -> String {
     const SHOWN: usize = 110;
-    if text.chars().count() <= SHOWN { text.into() } else { text.chars().take(SHOWN - 3).collect::<String>() + "..." }
+    if text.chars().count() <= SHOWN {
+        text.into()
+    } else {
+        text.chars().take(SHOWN - 3).collect::<String>() + "..."
+    }
 }
 
 /// The report as text. It shows the largest parts; `-f json` has everything.
@@ -497,7 +520,11 @@ pub fn render(r: &Report) -> String {
     const FINDINGS: usize = 25;
     let mut o = String::new();
     if let Some(p) = &r.measured {
-        let _ = writeln!(o, "Measured: {} samples of {}. {:.1} % of the cost is in this program's own code, {:.1} % with what it calls.", p.samples, p.event, p.own, p.total);
+        let _ = writeln!(
+            o,
+            "Measured: {} samples of {}. {:.1} % of the cost is in this program's own code, {:.1} % with what it calls.",
+            p.samples, p.event, p.own, p.total
+        );
         if !p.elsewhere.is_empty() {
             let names: Vec<String> = p.elsewhere.iter().take(5).map(|e| format!("{} {:.1} %", e.name, e.own)).collect();
             let _ = writeln!(o, "Elsewhere: {}", names.join(", "));
@@ -541,7 +568,12 @@ pub fn render(r: &Report) -> String {
             let _ = writeln!(o, "  and {} more, see -f json", all.len() - FINDINGS);
         }
     }
-    let _ = writeln!(o, "Checked {} functions{}.", r.checked, if r.not_checked > 0 { format!("; {} could not be read", r.not_checked) } else { String::new() });
+    let _ = writeln!(
+        o,
+        "Checked {} functions{}.",
+        r.checked,
+        if r.not_checked > 0 { format!("; {} could not be read", r.not_checked) } else { String::new() }
+    );
     o
 }
 
@@ -573,8 +605,14 @@ mod tests {
             \tffffffff81000000 do_syscall_64+0x5 ([kernel.kallsyms])\n";
         let s = read(text).unwrap();
         assert_eq!(s.mappings, [Mapping { process: Some(1234), start: 0x55d0c0001000, size: 0x2000, offset: 0x1000, module: "/tmp/my prog".into() }]);
-        assert_eq!(s.samples.iter().map(|s| (event_name(&s.event), s.weight, s.stack.len())).collect::<Vec<_>>(), [("cycles", 250000, 3), ("cycles", 100, 1)]);
-        assert_eq!(stack(&s.samples[0])[0], (Some("std::vector<int, std::allocator<int> >::at(unsigned long) const"), 0x55d0c0001139, "/tmp/my prog"));
+        assert_eq!(
+            s.samples.iter().map(|s| (event_name(&s.event), s.weight, s.stack.len())).collect::<Vec<_>>(),
+            [("cycles", 250000, 3), ("cycles", 100, 1)]
+        );
+        assert_eq!(
+            stack(&s.samples[0])[0],
+            (Some("std::vector<int, std::allocator<int> >::at(unsigned long) const"), 0x55d0c0001139, "/tmp/my prog")
+        );
         assert_eq!(stack(&s.samples[0])[1], (None, 0x55d0c0001200, "/tmp/my prog"));
         assert_eq!(stack(&s.samples[1])[0].2, "[kernel.kallsyms]");
         // Without callers everything is on one line.

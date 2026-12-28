@@ -23,6 +23,17 @@ fn de_hex<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     }
 }
 
+fn hex_opt<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(v) => hex(v, s),
+        None => s.serialize_none(),
+    }
+}
+
+fn de_hex_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    de_hex(d).map(Some)
+}
+
 fn hex_list<S: Serializer>(v: &[u64], s: S) -> Result<S::Ok, S::Error> {
     s.collect_seq(v.iter().map(|a| format!("{a:#x}")))
 }
@@ -83,6 +94,9 @@ fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> 
         "dotnet" => "dotnet",
         "vtable" => "vtable",
         "prologue" => "prologue",
+        "rtti" => "rtti",
+        "call_scan" => "call_scan",
+        "relocation" => "relocation",
         "-" => "-",
         "+" => "+",
         "!" => "!",
@@ -155,7 +169,7 @@ pub struct Model {
     pub globals: Vec<GlobalVariable>,
     #[serde(default)]
     pub functions: Vec<Function>,
-    /// Recovered C++ virtual method tables (Itanium `_ZTV*` / MSVC `??_7*`).
+    /// Recovered virtual method tables: C++ (Itanium `_ZTV*` / MSVC `??_7*`), JVM and Delphi classes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vtables: Vec<Vtable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -247,6 +261,21 @@ pub struct Vtable {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bases: Vec<String>,
     pub methods: Vec<String>,
+    /// Delphi unit that declares the class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_size: Option<u64>,
+    /// Methods the class describes by name in its run-time type information.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_methods: Vec<NamedMethod>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct NamedMethod {
+    pub name: String,
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
+    pub address: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -368,12 +397,28 @@ pub struct Declared {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Stmt {
-    Assign { target: Expr, value: Expr },
+    Assign {
+        target: Expr,
+        value: Expr,
+    },
     Call(Call),
-    If { condition: Expr, then: Vec<Stmt>, otherwise: Vec<Stmt> },
-    While { condition: Expr, body: Vec<Stmt> },
-    DoWhile { body: Vec<Stmt>, condition: Expr },
-    Switch { value: Expr, cases: Vec<Case> },
+    If {
+        condition: Expr,
+        then: Vec<Stmt>,
+        otherwise: Vec<Stmt>,
+    },
+    While {
+        condition: Expr,
+        body: Vec<Stmt>,
+    },
+    DoWhile {
+        body: Vec<Stmt>,
+        condition: Expr,
+    },
+    Switch {
+        value: Expr,
+        cases: Vec<Case>,
+    },
     Return(Option<Expr>),
     Break,
     Continue,
@@ -423,19 +468,49 @@ pub enum Expr {
     Real(String),
     Text(String),
     Bool(bool),
-    Unary { #[serde(deserialize_with = "de_static")] op: StaticStr, value: Box<Expr> },
-    Binary { #[serde(deserialize_with = "de_static")] op: StaticStr, left: Box<Expr>, right: Box<Expr> },
+    Unary {
+        #[serde(deserialize_with = "de_static")]
+        op: StaticStr,
+        value: Box<Expr>,
+    },
+    Binary {
+        #[serde(deserialize_with = "de_static")]
+        op: StaticStr,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     Call(Box<Call>),
     Deref(Box<Expr>),
     AddressOf(Box<Expr>),
-    Index { base: Box<Expr>, index: Box<Expr> },
-    Field { base: Box<Expr>, field: String, arrow: bool },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        field: String,
+        arrow: bool,
+    },
     /// Bytes `offset .. offset + size` of a wider value.
-    Part { base: Box<Expr>, offset: u32, size: u32 },
-    Cast { to: String, value: Box<Expr> },
-    Choose { condition: Box<Expr>, then: Box<Expr>, otherwise: Box<Expr> },
+    Part {
+        base: Box<Expr>,
+        offset: u32,
+        size: u32,
+    },
+    Cast {
+        to: String,
+        value: Box<Expr>,
+    },
+    Choose {
+        condition: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
     /// Statements that run before the value is taken (C's comma operator).
-    After { first: Vec<Stmt>, value: Box<Expr> },
+    After {
+        first: Vec<Stmt>,
+        value: Box<Expr>,
+    },
     Raw(String),
 }
 
@@ -493,7 +568,7 @@ pub struct UiModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fabric: Option<String>,
     /// Application UI model: "win32", "winui3", "uwp", "packaged-win32", "wpf", "winforms",
-    /// "electron", "chromium", "gtk", "qt", "apple", "android", etc.
+    /// "electron", "chromium", "gtk", "qt", "vcl", "firemonkey", "lcl", "apple", "android", etc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -513,6 +588,14 @@ pub struct UiModel {
     /// Stable structural landmarks (CSS/DOM selectors or view anchors) recovered from HTML/WebView/HAR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landmarks: Vec<String>,
+}
+
+impl UiModel {
+    /// Is this the menu bar of the view it belongs to, and not a menu that opens on demand?
+    pub fn is_main_menu(&self, menu: &UiMenu) -> bool {
+        let view = self.views.iter().find(|v| menu.view.as_ref() == Some(&v.id));
+        view.is_none_or(|v| v.properties.get("Menu").is_some_and(|n| n.eq_ignore_ascii_case(&menu.name)))
+    }
 }
 
 /// Application-wide interface and automation surface inventory (inspired by appsurface/surfacekit/har2api).
@@ -703,14 +786,19 @@ pub struct UiView {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// "window", "dialog", "screen", "panel", "page", "popup", or "overlay"
+    /// "window", "dialog", "screen", "panel", "page", "popup", "overlay", or "data_module"
     pub kind: String,
-    /// Extraction provenance: "pe_resource", "embedded_xml", "embedded_qml", "embedded_html", "imperative_ir", "tui_ncurses", "tui_ansi"
+    /// Extraction provenance: "pe_resource", "delphi_dfm", "embedded_xml", "embedded_qml", "embedded_html", "imperative_ir", "tui_ncurses", "tui_ansi"
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framework: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_function: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub properties: std::collections::BTreeMap<String, String>,
+    /// Events of the view itself, such as its creation or closing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<UiEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<UiRect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -723,7 +811,7 @@ pub struct UiWidget {
     /// Semantic role: "window", "dialog", "panel", "group", "box", "grid", "button", "checkbox",
     /// "radio", "text_input", "textarea", "label", "list", "table", "tree", "combo", "slider",
     /// "progress", "tab", "menu", "menu_item", "separator", "toolbar", "status_bar", "canvas",
-    /// "image", "link", "scrollbar", "custom"
+    /// "image", "link", "scrollbar", "custom", or "component" for one that is not visible
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framework_class: Option<String>,
@@ -746,6 +834,9 @@ pub struct UiMenu {
     pub id: String,
     pub name: String,
     pub source: String,
+    /// The view the menu belongs to, by its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<UiMenuItem>,
 }
@@ -759,6 +850,11 @@ pub struct UiMenuItem {
     pub shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "hex_opt", deserialize_with = "de_hex_opt")]
+    pub handler_address: Option<u64>,
+    /// State and appearance, where it differs from the default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub properties: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub separator: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -787,6 +883,8 @@ pub struct UiEvent {
     pub command_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "hex_opt", deserialize_with = "de_hex_opt")]
+    pub handler_address: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_function: Option<String>,
 }

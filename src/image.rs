@@ -6,8 +6,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use object::read::macho::{MachHeader, MachOFile};
 use object::read::pe::{ImageNtHeaders, PeFile};
 use object::{
-    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable,
-    RelocationFlags, RelocationKind, RelocationTarget, SectionKind, SymbolKind, SymbolSection,
+    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationKind,
+    RelocationTarget, SectionKind, SymbolKind, SymbolSection,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -95,6 +95,9 @@ pub struct Program {
     /// Second entry points of functions, for callers that already share the callee's globals.
     pub aliases: BTreeMap<u64, u64>,
     pub notes: Vec<String>,
+    /// Data within code sections, as ranges in ascending order that do not overlap.
+    pub data: Vec<(u64, u64)>,
+    pub delphi: Option<crate::delphi::Delphi>,
     /// Name -> indices in `imports` for O(1) amortized deduplication during loading.
     pub import_index: HashMap<String, Vec<usize>>,
 }
@@ -122,7 +125,12 @@ impl Program {
     }
 
     pub fn is_code(&self, a: u64) -> bool {
-        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.data.len() as u64) && !self.in_data_section(a)
+        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.data.len() as u64) && !self.in_data_section(a) && !self.is_embedded_data(a)
+    }
+
+    fn is_embedded_data(&self, a: u64) -> bool {
+        let i = self.data.partition_point(|d| d.0 <= a);
+        i > 0 && a < self.data[i - 1].1
     }
 
     fn sections_at(&self, a: u64) -> impl Iterator<Item = &Section> {
@@ -135,9 +143,7 @@ impl Program {
     pub fn is_table(&self, a: u64) -> bool {
         a >= 0x1000
             && self.kind != "raw_code"
-            && self
-                .sections_at(a)
-                .any(|s| matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const"))
+            && self.sections_at(a).any(|s| matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const"))
             && !self.is_writable(a)
     }
 
@@ -405,11 +411,9 @@ fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<P
     let l = &specs.languages[&id];
     let (format, segments, fw_entries) = match crate::firmware::parse_container(data) {
         Some(fw) => (fw.format.to_string(), fw.segments, fw.entries),
-        None => (
-            "raw".to_string(),
-            vec![Segment { addr: o.base, size: data.len() as u64, data: data.to_vec(), write: false, exec: true }],
-            Vec::new(),
-        ),
+        None => {
+            ("raw".to_string(), vec![Segment { addr: o.base, size: data.len() as u64, data: data.to_vec(), write: false, exec: true }], Vec::new())
+        }
     };
     let primary_base = segments.first().map_or(o.base, |s| s.addr);
     let mut p = Program {
@@ -671,6 +675,10 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
         BinaryFormat::Pe => {
             pdata(f, &mut p);
             go_pclntab(f, &mut p);
+            crate::delphi::read(&mut p);
+            if p.delphi.is_some() {
+                pe_relocated_code(f, &mut p);
+            }
         }
         BinaryFormat::MachO => {
             eh_frame(f, &mut p);
@@ -732,7 +740,11 @@ fn conventions(p: &mut Program) {
             for g in p.segments.iter_mut().filter(|g| g.exec) {
                 let word = |b: &[u8]| {
                     let b: [u8; 4] = b.try_into().unwrap();
-                    if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+                    if big {
+                        u32::from_be_bytes(b)
+                    } else {
+                        u32::from_le_bytes(b)
+                    }
                 };
                 for o in (4..g.data.len() & !3).step_by(4) {
                     let (call, load) = (word(&g.data[o - 4..o]), word(&g.data[o..o + 4]));
@@ -869,7 +881,11 @@ fn os_name(f: &object::File, data: &[u8]) -> String {
                 object::File::Pe64(x) => pe_subsystem(x.nt_headers()),
                 _ => 0,
             };
-            if (10..=13).contains(&sub) { "uefi" } else { "windows" }
+            if (10..=13).contains(&sub) {
+                "uefi"
+            } else {
+                "windows"
+            }
         }
         BinaryFormat::Coff => "windows",
         BinaryFormat::MachO => "darwin",
@@ -902,10 +918,10 @@ fn pe_subsystem<P: ImageNtHeaders>(h: &P) -> u16 {
 
 fn section_perms(s: &object::Section) -> (bool, bool) {
     let exec = s.kind() == SectionKind::Text;
-    let write = matches!(
-        s.kind(),
-        SectionKind::Data | SectionKind::UninitializedData | SectionKind::Tls | SectionKind::UninitializedTls
-    );
+    // Delphi does not say that its `.bss` holds data, only that it can be written.
+    let writable = matches!(s.flags(), object::SectionFlags::Coff { characteristics } if characteristics.0 & object::pe::IMAGE_SCN_MEM_WRITE.0 != 0);
+    let write = matches!(s.kind(), SectionKind::Data | SectionKind::UninitializedData | SectionKind::Tls | SectionKind::UninitializedTls)
+        || writable && s.kind() == SectionKind::Unknown;
     (write, exec)
 }
 
@@ -928,10 +944,7 @@ fn layout_sections(f: &object::File, p: &mut Program) -> BTreeMap<usize, u64> {
     let mut next = if p.bits <= 16 { 0x100 } else { 0x10_0000u64 };
     for s in f.sections() {
         use SectionKind::*;
-        let loaded = matches!(
-            s.kind(),
-            Text | Data | ReadOnlyData | ReadOnlyDataWithRel | ReadOnlyString | UninitializedData
-        );
+        let loaded = matches!(s.kind(), Text | Data | ReadOnlyData | ReadOnlyDataWithRel | ReadOnlyString | UninitializedData);
         if !loaded || s.size() == 0 {
             continue;
         }
@@ -962,12 +975,7 @@ fn import(p: &mut Program, library: Option<String>, name: String) -> usize {
     idx
 }
 
-fn relocate_object(
-    f: &object::File,
-    p: &mut Program,
-    bases: &BTreeMap<usize, u64>,
-    clean: &dyn Fn(&str) -> String,
-) {
+fn relocate_object(f: &object::File, p: &mut Program, bases: &BTreeMap<usize, u64>, clean: &dyn Fn(&str) -> String) {
     // Slots for undefined symbols and GOT entries, in one synthetic segment.
     let undefined: BTreeMap<object::SymbolIndex, (String, bool)> = f
         .symbols()
@@ -1061,9 +1069,7 @@ fn relocate_object(
 
 fn elf_type(r: &object::Relocation) -> u32 {
     match r.flags() {
-        RelocationFlags::Elf { r_type, .. } => {
-            r_type.0
-        }
+        RelocationFlags::Elf { r_type, .. } => r_type.0,
         _ => u32::MAX,
     }
 }
@@ -1238,8 +1244,7 @@ fn eh_frame(f: &object::File, p: &mut Program) {
         }
     }
     // The linker describes the whole PLT with one entry; its stubs are found through calls.
-    let plt: Vec<(u64, u64)> =
-        p.sections.iter().filter(|s| s.name.starts_with(".plt") || s.name == ".iplt").map(|s| (s.addr, s.size)).collect();
+    let plt: Vec<(u64, u64)> = p.sections.iter().filter(|s| s.name.starts_with(".plt") || s.name == ".iplt").map(|s| (s.addr, s.size)).collect();
     for (a, n) in found {
         if a != 0 && !plt.iter().any(|&(b, m)| a >= b && a - b < m) {
             p.seed(a, None, Some(n), "unwind_table");
@@ -1305,17 +1310,43 @@ fn pdata(f: &object::File, p: &mut Program) {
             let word2 = p.read(at + 4, 4).unwrap_or(0);
             let unit = if p.arch == "aarch64" { 4u64 } else { 2u64 };
             let flag = word2 & 3;
-            let len = if flag != 0 {
-                ((word2 >> 2) & 0x7ff) * unit
-            } else {
-                p.read(base + word2, 4).map_or(0, |hdr| (hdr & 0x3ffff) * unit)
-            };
+            let len = if flag != 0 { ((word2 >> 2) & 0x7ff) * unit } else { p.read(base + word2, 4).map_or(0, |hdr| (hdr & 0x3ffff) * unit) };
             if len > 0 {
                 size = Some(len);
             }
         }
         p.seed(base + begin, None, size, "unwind_table");
     }
+}
+
+/// Places in the code that the loader would relocate a pointer to: callbacks and method tables.
+fn pe_relocated_code(f: &object::File, p: &mut Program) {
+    let Some(s) = f.section_by_name(".reloc") else { return };
+    let Ok(d) = s.data() else { return };
+    let base = f.relative_address_base();
+    let word = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let mut found = BTreeMap::new();
+    let mut o = 0;
+    while let (Some(page), Some(size)) = (word(o), word(o + 4)) {
+        if size < 8 {
+            break;
+        }
+        let end = o.saturating_add(size as usize).min(d.len());
+        for e in d[o + 8..end.max(o + 8)].chunks_exact(2) {
+            let e = u16::from_le_bytes([e[0], e[1]]);
+            let n = match e >> 12 {
+                3 => 4,
+                10 => 8,
+                _ => continue,
+            };
+            let at = base + page as u64 + (e & 0xfff) as u64;
+            found.extend(p.read(at, n).map(|a| (at, a)));
+        }
+        o = end;
+    }
+    let branches = crate::delphi::case_branches(p, &found);
+    found.retain(|_, a| !branches.contains(a) && crate::delphi::begins_function(p, *a));
+    p.pointers.extend(found.into_values());
 }
 
 /// Parse Mach-O compact `__unwind_info` section (version 1) for function starts and lengths.
@@ -1462,7 +1493,13 @@ pub(crate) fn parse_gopclntab(buf: &[u8], big: bool, text_fallback: u64) -> Vec<
     if ptr_size != 4 && ptr_size != 8 {
         return Vec::new();
     }
-    let ptr_at = |o: usize| -> Option<u64> { if ptr_size == 8 { u64_at(o) } else { u32_at(o).map(u64::from) } };
+    let ptr_at = |o: usize| -> Option<u64> {
+        if ptr_size == 8 {
+            u64_at(o)
+        } else {
+            u32_at(o).map(u64::from)
+        }
+    };
     let cstr_at = |o: usize| -> Option<String> {
         let tail = buf.get(o..)?;
         let n = tail.iter().take(512).position(|&c| c == 0)?;
@@ -1751,7 +1788,7 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes()); // personality_cnt
         buf.extend_from_slice(&28u32.to_le_bytes()); // index_section_offset
         buf.extend_from_slice(&3u32.to_le_bytes()); // index_count
-        // First-level index entries:
+                                                    // First-level index entries:
         buf.extend_from_slice(&0x1000u32.to_le_bytes());
         buf.extend_from_slice(&64u32.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());

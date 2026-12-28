@@ -161,10 +161,7 @@ fn decode_axml_string_pool(chunk: &[u8]) -> Vec<String> {
                 p += 1;
                 b1 as usize
             };
-            let s = chunk
-                .get(p..p.saturating_add(byte_len).min(chunk.len()))
-                .map(|sl| String::from_utf8_lossy(sl).to_string())
-                .unwrap_or_default();
+            let s = chunk.get(p..p.saturating_add(byte_len).min(chunk.len())).map(|sl| String::from_utf8_lossy(sl).to_string()).unwrap_or_default();
             strings.push(s);
         } else {
             let Some(u1) = r16le(chunk, p) else {
@@ -312,6 +309,7 @@ pub fn decode_axml(data: &[u8], view_name: &str) -> Option<UiView> {
                             command_id: None,
                             handler: Some(h),
                             source_function: None,
+                            handler_address: None,
                         });
                     }
                     stack.push(UiWidget {
@@ -359,6 +357,8 @@ pub fn decode_axml(data: &[u8], view_name: &str) -> Option<UiView> {
         source: "android_axml".into(),
         framework: Some("Android".into()),
         builder_function: None,
+        properties: Default::default(),
+        events: Vec::new(),
         bounds: None,
         widgets: roots,
     })
@@ -584,6 +584,8 @@ pub fn decode_nib_archive(b: &[u8], idx: usize) -> Option<UiView> {
         source: "apple_nib".into(),
         framework: Some(fw.into()),
         builder_function: None,
+        properties: Default::default(),
+        events: Vec::new(),
         bounds: None,
         widgets,
     })
@@ -677,6 +679,8 @@ fn extract_xbf_and_baml(data: &[u8], out: &mut ContainerUiResult) {
                 source: "winui_xbf".into(),
                 framework: Some("WinUI/XBF".into()),
                 builder_function: None,
+                properties: Default::default(),
+                events: Vec::new(),
                 bounds: None,
                 widgets,
             });
@@ -816,7 +820,7 @@ mod tests {
         nib.extend_from_slice(&2u32.to_le_bytes()); // class_count (42..46)
         nib.extend_from_slice(&64u32.to_le_bytes()); // class_off (46..50)
         nib.extend_from_slice(b"Settings\0Save\0"); // 14 bytes -> offset 64
-        // class 0: NSWindow (len 8, extra 0)
+                                                    // class 0: NSWindow (len 8, extra 0)
         nib.push(0x80 | 9); // "NSWindow\0"
         nib.push(0x80 | 0);
         nib.extend_from_slice(b"NSWindow\0");

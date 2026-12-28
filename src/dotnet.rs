@@ -200,12 +200,20 @@ fn decode_method_sig(blob: &[u8], off: usize) -> (Vec<Variable>, String) {
 }
 
 fn idx_size(rows: u32) -> usize {
-    if rows < 65536 { 2 } else { 4 }
+    if rows < 65536 {
+        2
+    } else {
+        4
+    }
 }
 
 fn coded_idx_size(counts: &[u32], tag_bits: u32) -> usize {
     let max_rows = counts.iter().copied().max().unwrap_or(0);
-    if max_rows < (1u32 << (16 - tag_bits)) { 2 } else { 4 }
+    if max_rows < (1u32 << (16 - tag_bits)) {
+        2
+    } else {
+        4
+    }
 }
 
 fn read_idx(b: &[u8], pos: &mut usize, sz: usize) -> Option<u32> {
@@ -322,12 +330,7 @@ pub fn lift_if_dotnet(data: &[u8], m: &mut Model, max_functions: usize, interfac
                     let _ext = read_idx(tables, &mut tp, tdef_or_ref_sz);
                     let fl = read_idx(tables, &mut tp, field_idx_sz).unwrap_or(1);
                     let ml = read_idx(tables, &mut tp, method_idx_sz).unwrap_or(1);
-                    type_defs.push(TdRow {
-                        name: read_cstr(strings, ni),
-                        ns: read_cstr(strings, nsi),
-                        field_list: fl,
-                        method_list: ml,
-                    });
+                    type_defs.push(TdRow { name: read_cstr(strings, ni), ns: read_cstr(strings, nsi), field_list: fl, method_list: ml });
                 }
             }
             4 => {
@@ -348,12 +351,7 @@ pub fn lift_if_dotnet(data: &[u8], m: &mut Model, max_functions: usize, interfac
                     let ni = read_idx(tables, &mut tp, str_idx).unwrap_or(0) as usize;
                     let sig = read_idx(tables, &mut tp, blob_idx).unwrap_or(0) as usize;
                     let _pl = read_idx(tables, &mut tp, param_idx_sz);
-                    method_rows.push(MethodRow {
-                        rva,
-                        flags,
-                        name: read_cstr(strings, ni),
-                        sig_off: sig,
-                    });
+                    method_rows.push(MethodRow { rva, flags, name: read_cstr(strings, ni), sig_off: sig });
                 }
             }
             8 => {
@@ -410,31 +408,19 @@ pub fn lift_if_dotnet(data: &[u8], m: &mut Model, max_functions: usize, interfac
     for (ti, td) in type_defs.iter().enumerate() {
         let full_td = if td.ns.is_empty() { td.name.clone() } else { format!("{}.{}", td.ns, td.name) };
         let m_start = td.method_list.saturating_sub(1) as usize;
-        let m_end = type_defs
-            .get(ti + 1)
-            .map(|n| n.method_list.saturating_sub(1) as usize)
-            .unwrap_or(method_rows.len());
+        let m_end = type_defs.get(ti + 1).map(|n| n.method_list.saturating_sub(1) as usize).unwrap_or(method_rows.len());
         for mi in m_start..m_end.min(method_rows.len()) {
             method_owner.insert(mi, full_td.clone());
         }
 
         let f_start = td.field_list.saturating_sub(1) as usize;
-        let f_end = type_defs
-            .get(ti + 1)
-            .map(|n| n.field_list.saturating_sub(1) as usize)
-            .unwrap_or(field_rows.len());
+        let f_end = type_defs.get(ti + 1).map(|n| n.field_list.saturating_sub(1) as usize).unwrap_or(field_rows.len());
         let mut tfields = Vec::new();
         for (idx, fi) in (f_start..f_end.min(field_rows.len())).enumerate() {
             tfields.push(Field { name: field_rows[fi].name.clone(), ty: "int64_t".into(), offset: (idx as u64) * 8 });
         }
         if full_td != "<Module>" {
-            m.types.push(TypeDef {
-                name: full_td,
-                kind: "struct",
-                size: (tfields.len() as u64).max(1) * 8,
-                fields: tfields,
-                values: Vec::new(),
-            });
+            m.types.push(TypeDef { name: full_td, kind: "struct", size: (tfields.len() as u64).max(1) * 8, fields: tfields, values: Vec::new() });
         }
     }
 
@@ -469,12 +455,7 @@ pub fn lift_if_dotnet(data: &[u8], m: &mut Model, max_functions: usize, interfac
         };
 
         if is_public {
-            m.exports.push(Export {
-                name: full_name.clone(),
-                address: addr,
-                kind: "function",
-                function: Some(full_name.clone()),
-            });
+            m.exports.push(Export { name: full_name.clone(), address: addr, kind: "function", function: Some(full_name.clone()) });
         }
         m.functions.push(Function {
             name: full_name,
@@ -506,7 +487,8 @@ pub fn lift_if_dotnet(data: &[u8], m: &mut Model, max_functions: usize, interfac
     }
 
     for tr in type_refs.iter().take(256) {
-        if !m.libraries.iter().any(|l| l == tr) && (tr.starts_with("System.Windows") || tr.starts_with("Avalonia") || tr.starts_with("Microsoft.UI")) {
+        if !m.libraries.iter().any(|l| l == tr) && (tr.starts_with("System.Windows") || tr.starts_with("Avalonia") || tr.starts_with("Microsoft.UI"))
+        {
             m.libraries.push(tr.clone());
         }
     }
@@ -833,14 +815,7 @@ fn lift_cil(
         };
     }
 
-    (
-        stmts,
-        calls.into_iter().collect(),
-        uses.into_iter().collect(),
-        fstrings.into_iter().collect(),
-        branches + 1,
-        insns as u64,
-    )
+    (stmts, calls.into_iter().collect(), uses.into_iter().collect(), fstrings.into_iter().collect(), branches + 1, insns as u64)
 }
 
 #[cfg(test)]
@@ -862,7 +837,7 @@ mod tests {
         let opt = 0x98;
         pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
         pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // 16 data directories
-        // Data Directory #14 (CLR header) at opt + 112 + 14*8
+                                                                        // Data Directory #14 (CLR header) at opt + 112 + 14*8
         let dd14 = opt + 112 + 14 * 8;
         pe[dd14..dd14 + 4].copy_from_slice(&0x2000u32.to_le_bytes());
         pe[dd14 + 4..dd14 + 8].copy_from_slice(&72u32.to_le_bytes());
@@ -909,7 +884,7 @@ mod tests {
         s_tilde.extend_from_slice(&0u64.to_le_bytes()); // sorted
         s_tilde.extend_from_slice(&1u32.to_le_bytes()); // TypeDef rows=1
         s_tilde.extend_from_slice(&1u32.to_le_bytes()); // MethodDef rows=1
-        // TypeDef row 1: flags(4)=0, name(2)=1("Calc"), ns(2)=6("Demo"), extends(2)=0, fieldList(2)=1, methodList(2)=1
+                                                        // TypeDef row 1: flags(4)=0, name(2)=1("Calc"), ns(2)=6("Demo"), extends(2)=0, fieldList(2)=1, methodList(2)=1
         s_tilde.extend_from_slice(&0u32.to_le_bytes());
         s_tilde.extend_from_slice(&1u16.to_le_bytes());
         s_tilde.extend_from_slice(&6u16.to_le_bytes());

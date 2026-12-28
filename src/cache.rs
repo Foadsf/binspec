@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 pub fn default_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("TEMP"))
-            .map(|d| PathBuf::from(d).join("binspec").join("cache"))
+        std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("TEMP")).map(|d| PathBuf::from(d).join("binspec").join("cache"))
     }
     #[cfg(not(windows))]
     {

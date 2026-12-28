@@ -76,9 +76,7 @@ fn expr_at(e: &Expr, min: u8) -> String {
         Expr::Index { base, index } => (20, format!("{}[{}]", expr_at(base, 12), expr(index))),
         Expr::Field { base, field, arrow } => (20, format!("{}{}{field}", expr_at(base, 12), if *arrow { "->" } else { "." })),
         Expr::Part { base, offset, size } => (20, format!("bytes({}, {offset}, {size})", expr(base))),
-        Expr::Choose { condition, then, otherwise } => {
-            (0, format!("{} ? {} : {}", expr_at(condition, 1), expr(then), expr(otherwise)))
-        }
+        Expr::Choose { condition, then, otherwise } => (0, format!("{} ? {} : {}", expr_at(condition, 1), expr(then), expr(otherwise))),
         Expr::After { first, value } => {
             let mut s: Vec<String> = first.iter().map(simple).collect();
             s.push(expr(value));
@@ -86,7 +84,11 @@ fn expr_at(e: &Expr, min: u8) -> String {
         }
         Expr::Raw(t) => (20, t.clone()),
     };
-    if level < min { format!("({text})") } else { text }
+    if level < min {
+        format!("({text})")
+    } else {
+        text
+    }
 }
 
 /// A statement without nested blocks, on one line and without a semicolon.

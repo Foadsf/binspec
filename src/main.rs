@@ -393,13 +393,11 @@ fn run() -> Result<()> {
         };
         let mut model = analyze::analyze(&data, &options)?;
         if let Some(cap_path) = cli.ui_capture.as_deref() {
-            let cap_txt = std::fs::read_to_string(cap_path)
-                .with_context(|| format!("cannot read --ui-capture '{}'", cap_path.display()))?;
+            let cap_txt = std::fs::read_to_string(cap_path).with_context(|| format!("cannot read --ui-capture '{}'", cap_path.display()))?;
             capture::merge_ui_capture(&mut model, &cap_txt)?;
         }
         if let Some(har_path) = cli.har.as_deref() {
-            let har_txt = std::fs::read_to_string(har_path)
-                .with_context(|| format!("cannot read --har '{}'", har_path.display()))?;
+            let har_txt = std::fs::read_to_string(har_path).with_context(|| format!("cannot read --har '{}'", har_path.display()))?;
             capture::merge_har(&mut model, &har_txt)?;
         }
         if cli.redact_secrets {

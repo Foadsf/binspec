@@ -46,11 +46,8 @@ pub fn render(m: &Model) -> String {
         };
         let border = if f.entry_point { "#0c7a6b" } else { "#2f5d8a" };
         let peripheries = if f.entry_point || f.exported { 2 } else { 1 };
-        let _ = writeln!(
-            o,
-            "    {id} [label=\"{}\", shape=box, fillcolor=\"{fill}\", color=\"{border}\", peripheries={peripheries}];",
-            escape(&label)
-        );
+        let _ =
+            writeln!(o, "    {id} [label=\"{}\", shape=box, fillcolor=\"{fill}\", color=\"{border}\", peripheries={peripheries}];", escape(&label));
         fn_ids.insert(f.name.as_str(), id);
     }
 
@@ -181,7 +178,15 @@ mod tests {
             strings: Vec::new(),
             body: Vec::new(),
         });
-        m.vtables.push(Vtable { class: "Shape".into(), address: 0x4000, bases: Vec::new(), methods: vec!["main".into()] });
+        m.vtables.push(Vtable {
+            class: "Shape".into(),
+            address: 0x4000,
+            bases: Vec::new(),
+            methods: vec!["main".into()],
+            unit: None,
+            instance_size: None,
+            named_methods: Vec::new(),
+        });
         let out = render(&m);
         assert!(out.starts_with("// ELF executable (x86_64)"));
         assert!(out.contains("digraph binspec {"));

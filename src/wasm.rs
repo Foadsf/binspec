@@ -358,11 +358,7 @@ impl<'a> Lifter<'a> {
                 r.pos -= 1;
                 let idx = r.i32()?;
                 if idx >= 0 {
-                    Ok(self
-                        .types
-                        .get(idx as usize)
-                        .map(|t| t.results.iter().map(|v| v.c99()).collect())
-                        .unwrap_or_default())
+                    Ok(self.types.get(idx as usize).map(|t| t.results.iter().map(|v| v.c99()).collect()).unwrap_or_default())
                 } else {
                     Ok(Vec::new())
                 }
@@ -407,11 +403,7 @@ impl<'a> Lifter<'a> {
         let _align = r.u32()?;
         let offset = r.u32()?;
         let base = self.pop();
-        let addr = if offset == 0 {
-            base
-        } else {
-            Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) }
-        };
+        let addr = if offset == 0 { base } else { Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) } };
         self.stack.push(Expr::Deref(Box::new(Expr::Cast { to: format!("{ty} *"), value: Box::new(addr) })));
         Ok(())
     }
@@ -421,15 +413,8 @@ impl<'a> Lifter<'a> {
         let offset = r.u32()?;
         let val = self.pop();
         let base = self.pop();
-        let addr = if offset == 0 {
-            base
-        } else {
-            Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) }
-        };
-        self.emit(Stmt::Assign {
-            target: Expr::Deref(Box::new(Expr::Cast { to: format!("{ty} *"), value: Box::new(addr) })),
-            value: val,
-        });
+        let addr = if offset == 0 { base } else { Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) } };
+        self.emit(Stmt::Assign { target: Expr::Deref(Box::new(Expr::Cast { to: format!("{ty} *"), value: Box::new(addr) })), value: val });
         Ok(())
     }
 
@@ -487,14 +472,28 @@ impl<'a> Lifter<'a> {
                         let rtys = self.block_results(&mut r)?;
                         let rvars = rtys.into_iter().map(|t| self.fresh_temp(t)).collect();
                         let label = self.fresh_label("blk");
-                        self.frames.push(Frame { kind: FrameKind::Block, label, stmts: Vec::new(), stack_base: self.stack.len(), result_vars: rvars, branched: false });
+                        self.frames.push(Frame {
+                            kind: FrameKind::Block,
+                            label,
+                            stmts: Vec::new(),
+                            stack_base: self.stack.len(),
+                            result_vars: rvars,
+                            branched: false,
+                        });
                     }
                     0x03 => {
                         let rtys = self.block_results(&mut r)?;
                         let rvars = rtys.into_iter().map(|t| self.fresh_temp(t)).collect();
                         let label = self.fresh_label("loop");
                         self.decisions += 1;
-                        self.frames.push(Frame { kind: FrameKind::Loop, label, stmts: Vec::new(), stack_base: self.stack.len(), result_vars: rvars, branched: false });
+                        self.frames.push(Frame {
+                            kind: FrameKind::Loop,
+                            label,
+                            stmts: Vec::new(),
+                            stack_base: self.stack.len(),
+                            result_vars: rvars,
+                            branched: false,
+                        });
                     }
                     0x04 => {
                         let rtys = self.block_results(&mut r)?;
@@ -887,7 +886,8 @@ impl<'a> Lifter<'a> {
                     }
                     0xc1 => {
                         let v = self.pop();
-                        self.stack.push(Expr::Cast { to: "int32_t".into(), value: Box::new(Expr::Cast { to: "int16_t".into(), value: Box::new(v) }) });
+                        self.stack
+                            .push(Expr::Cast { to: "int32_t".into(), value: Box::new(Expr::Cast { to: "int16_t".into(), value: Box::new(v) }) });
                     }
                     0xc2 => {
                         let v = self.pop();
@@ -895,11 +895,13 @@ impl<'a> Lifter<'a> {
                     }
                     0xc3 => {
                         let v = self.pop();
-                        self.stack.push(Expr::Cast { to: "int64_t".into(), value: Box::new(Expr::Cast { to: "int16_t".into(), value: Box::new(v) }) });
+                        self.stack
+                            .push(Expr::Cast { to: "int64_t".into(), value: Box::new(Expr::Cast { to: "int16_t".into(), value: Box::new(v) }) });
                     }
                     0xc4 => {
                         let v = self.pop();
-                        self.stack.push(Expr::Cast { to: "int64_t".into(), value: Box::new(Expr::Cast { to: "int32_t".into(), value: Box::new(v) }) });
+                        self.stack
+                            .push(Expr::Cast { to: "int64_t".into(), value: Box::new(Expr::Cast { to: "int32_t".into(), value: Box::new(v) }) });
                     }
                     0xfc => {
                         let sub = r.u32()?;
@@ -971,10 +973,7 @@ impl<'a> Lifter<'a> {
                                     93 => "v128_load64_zero",
                                     _ => "v128_load_ext",
                                 };
-                                self.stack.push(Expr::Call(Box::new(Call {
-                                    target: Target::Primitive(name.into()),
-                                    arguments: vec![addr],
-                                })));
+                                self.stack.push(Expr::Call(Box::new(Call { target: Target::Primitive(name.into()), arguments: vec![addr] })));
                             }
                             // v128.store (memarg: align, offset)
                             11 => {
@@ -987,10 +986,7 @@ impl<'a> Lifter<'a> {
                                 } else {
                                     Expr::Binary { op: "+", left: Box::new(base), right: Box::new(Expr::Int(offset.to_string())) }
                                 };
-                                self.emit(Stmt::Call(Call {
-                                    target: Target::Primitive("v128_store".into()),
-                                    arguments: vec![addr, val],
-                                }));
+                                self.emit(Stmt::Call(Call { target: Target::Primitive("v128_store".into()), arguments: vec![addr, val] }));
                             }
                             // v128.const (16-byte literal)
                             12 => {
@@ -1078,16 +1074,7 @@ impl<'a> Lifter<'a> {
                                 })));
                             }
                             // Unary 0-immediate SIMD ops (splats, not, any_true, abs/neg/bitmask/conversions)
-                            15..=20
-                            | 77
-                            | 83
-                            | 94..=106
-                            | 124..=132
-                            | 160..=164
-                            | 192..=196
-                            | 224..=228
-                            | 236..=239
-                            | 248..=255 => {
+                            15..=20 | 77 | 83 | 94..=106 | 124..=132 | 160..=164 | 192..=196 | 224..=228 | 236..=239 | 248..=255 => {
                                 let name = match sub {
                                     15 => "i8x16_splat",
                                     16 => "i16x8_splat",
@@ -1393,11 +1380,7 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
     }
     for (i, &tidx) in func_type_indices.iter().enumerate() {
         let fidx = (imported_fn_count + i) as u32;
-        let raw_name = export_fn_names
-            .get(&fidx)
-            .or_else(|| name_fns.get(&fidx))
-            .cloned()
-            .unwrap_or_else(|| format!("fn_{fidx:x}"));
+        let raw_name = export_fn_names.get(&fidx).or_else(|| name_fns.get(&fidx)).cloned().unwrap_or_else(|| format!("fn_{fidx:x}"));
         let mut unique = raw_name;
         while !used_names.insert(unique.clone()) {
             unique = format!("{unique}_{fidx:x}");
@@ -1411,11 +1394,7 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
     m.globals.clear();
     for (i, g) in globals.iter().enumerate() {
         let gidx = (imported_global_count + i) as u32;
-        let name = exports
-            .iter()
-            .find(|e| e.kind == 3 && e.index == gidx)
-            .map(|e| e.name.clone())
-            .unwrap_or_else(|| format!("global_{gidx}"));
+        let name = exports.iter().find(|e| e.kind == 3 && e.index == gidx).map(|e| e.name.clone()).unwrap_or_else(|| format!("global_{gidx}"));
         global_names.push(name.clone());
         let initial = g.init.filter(|&v| v != 0).map(|v| match g.ty {
             ValType::I32 => format!("{:08x}", (v as u32).swap_bytes()),
@@ -1526,11 +1505,7 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
             parameters,
             declared: None,
             locals: if o.interface_only { Vec::new() } else { locals },
-            globals: if o.interface_only {
-                Vec::new()
-            } else {
-                lifter.globals_used.into_iter().map(|(name, ty)| Variable { name, ty }).collect()
-            },
+            globals: if o.interface_only { Vec::new() } else { lifter.globals_used.into_iter().map(|(name, ty)| Variable { name, ty }).collect() },
             calls: lifter.calls.into_iter().collect(),
             uses: lifter.uses.into_iter().collect(),
             calls_through_pointers: lifter.indirect,
@@ -1756,9 +1731,7 @@ mod tests {
         wasm.extend_from_slice(&[1, 11, 2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 2, 0x7f, 0x7f]);
         wasm.extend_from_slice(&[3, 3, 2, 0, 0]);
         wasm.extend_from_slice(&[
-            7, 23, 2,
-            8, b's', b'i', b'm', b'd', b'_', b'a', b'd', b'd', 0, 0,
-            8, b'p', b'a', b'i', b'r', b'_', b's', b'u', b'm', 0, 1,
+            7, 23, 2, 8, b's', b'i', b'm', b'd', b'_', b'a', b'd', b'd', 0, 0, 8, b'p', b'a', b'i', b'r', b'_', b's', b'u', b'm', 0, 1,
         ]);
         // body 0: 0 locals; v128.const (16 bytes); local.get 0; i32x4.splat (0xfd 17); i32x4.add (0xfd 174 = 0xae 0x01); extract_lane 0 (0xfd 27 0); end
         let mut b0 = vec![0u8, 0xfd, 12];

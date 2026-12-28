@@ -58,6 +58,9 @@ extern "C" {
         n: usize,
     ) -> c_int;
     fn bs_declare(s: *mut c_void, text: *const c_char) -> c_int;
+    fn bs_set_convention(s: *mut c_void, addr: u64, name: *const c_char) -> c_int;
+    fn bs_limit_memory(more: u64, code: c_int);
+    fn bs_follow_purges(s: *mut c_void);
     fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, retry: c_int, emit: EmitFn, ctx: *mut c_void) -> c_int;
 }
 
@@ -185,9 +188,7 @@ impl Engine {
         let lang = p.language.as_deref().context("no processor specification")?;
         let l = specs.load(lang, &p.compiler)?;
         let id = CString::new(format!("{lang}:{}", p.compiler))?;
-        let s = unsafe {
-            bs_new(id.as_ptr(), l.pspec.as_ptr(), l.pspec.len(), l.cspec.as_ptr(), l.cspec.len(), l.sla.as_ptr(), l.sla.len())
-        };
+        let s = unsafe { bs_new(id.as_ptr(), l.pspec.as_ptr(), l.pspec.len(), l.cspec.as_ptr(), l.cspec.len(), l.sla.as_ptr(), l.sla.len()) };
         let mut e = Engine {
             s,
             arm: lang.starts_with("ARM:"),
@@ -232,6 +233,11 @@ impl Engine {
                 }
             }
         }
+        // The system's functions do not follow the convention of the program's own.
+        let delphi = p.compiler == crate::delphi::COMPILER;
+        if delphi {
+            unsafe { bs_follow_purges(s) };
+        }
         for i in &p.imports {
             if unsafe { bs_address_ok(s, i.addr) } == 0 {
                 continue;
@@ -246,13 +252,18 @@ impl Engine {
                 }
                 e.check(unsafe { bs_add_import_slot(s, slot, i.addr) })?;
             }
+            if !i.is_data && delphi {
+                e.check(unsafe { bs_set_convention(s, i.addr, c"__stdcall".as_ptr()) })?;
+            }
             if !i.is_data {
                 if let Some(d) = prototype(p, &i.name, i.addr) {
                     // A prototype is a hint; the program is analysed without it if it does not fit.
                     let _ = e.check(unsafe { bs_declare(s, CString::new(d)?.as_ptr()) });
                 }
                 if let Some((sig, idx, is_scanf)) = crate::libc::format_spec(&i.name) {
-                    let _ = e.check(unsafe { bs_add_format_fn(s, i.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, e.windows as c_int, e.bits as c_int) });
+                    let _ = e.check(unsafe {
+                        bs_add_format_fn(s, i.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, e.windows as c_int, e.bits as c_int)
+                    });
                 }
             }
         }
@@ -279,7 +290,9 @@ impl Engine {
         let records: Vec<&crate::ir::TypeDef> = debug
             .types
             .iter()
-            .filter(|t| matches!(t.kind, "struct" | "union") && t.size > 0 && t.size <= 0x100000 && !t.fields.is_empty() && crate::debug::is_c_ident(&t.name))
+            .filter(|t| {
+                matches!(t.kind, "struct" | "union") && t.size > 0 && t.size <= 0x100000 && !t.fields.is_empty() && crate::debug::is_c_ident(&t.name)
+            })
             .collect();
         let mut stubs_added = Vec::new();
         for t in &records {
@@ -292,7 +305,8 @@ impl Engine {
         }
         // Order records so embedded value-field dependencies are populated before enclosing records.
         let mut remaining: Vec<&crate::ir::TypeDef> = stubs_added;
-        for _ in 0..8 {
+        let names: std::collections::BTreeSet<&str> = records.iter().map(|r| r.name.as_str()).collect();
+        for _ in 0..64 {
             if remaining.is_empty() {
                 break;
             }
@@ -312,7 +326,7 @@ impl Engine {
                         .next()
                         .unwrap_or("")
                         .trim();
-                    base != t.name && !defined_types.contains(base) && records.iter().any(|r| r.name == base)
+                    base != t.name && !defined_types.contains(base) && names.contains(base)
                 });
                 if pending_dep {
                     next_round.push(t);
@@ -332,7 +346,19 @@ impl Engine {
                     }
                     let nptrs: Vec<*const c_char> = fnames.iter().map(|c| c.as_ptr()).collect();
                     let tptrs: Vec<*const c_char> = ftypes.iter().map(|c| c.as_ptr()).collect();
-                    if unsafe { bs_set_record_fields(s, cname.as_ptr(), is_union, t.size as u32, nptrs.as_ptr(), tptrs.as_ptr(), foffsets.as_ptr(), nptrs.len()) } == 0 {
+                    if unsafe {
+                        bs_set_record_fields(
+                            s,
+                            cname.as_ptr(),
+                            is_union,
+                            t.size as u32,
+                            nptrs.as_ptr(),
+                            tptrs.as_ptr(),
+                            foffsets.as_ptr(),
+                            nptrs.len(),
+                        )
+                    } == 0
+                    {
                         defined_types.insert(t.name.clone());
                         progressed = true;
                     }
@@ -356,7 +382,18 @@ impl Engine {
                         }
                         let nptrs: Vec<*const c_char> = fnames.iter().map(|c| c.as_ptr()).collect();
                         let tptrs: Vec<*const c_char> = ftypes.iter().map(|c| c.as_ptr()).collect();
-                        let _ = unsafe { bs_set_record_fields(s, cname.as_ptr(), is_union, t.size as u32, nptrs.as_ptr(), tptrs.as_ptr(), foffsets.as_ptr(), nptrs.len()) };
+                        let _ = unsafe {
+                            bs_set_record_fields(
+                                s,
+                                cname.as_ptr(),
+                                is_union,
+                                t.size as u32,
+                                nptrs.as_ptr(),
+                                tptrs.as_ptr(),
+                                foffsets.as_ptr(),
+                                nptrs.len(),
+                            )
+                        };
                     }
                 }
                 break;
@@ -406,7 +443,9 @@ impl Engine {
             let _ = self.check(unsafe { bs_declare(self.s, d.as_ptr()) });
         }
         if let Some((sig, idx, is_scanf)) = k.like.and_then(|i| self.formats[i]) {
-            let _ = self.check(unsafe { bs_add_format_fn(self.s, k.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, self.windows as c_int, self.bits as c_int) });
+            let _ = self.check(unsafe {
+                bs_add_format_fn(self.s, k.addr, CString::new(sig)?.as_ptr(), idx, is_scanf as c_int, self.windows as c_int, self.bits as c_int)
+            });
         }
         if let Some(d) = &k.declare {
             let _ = self.check(unsafe { bs_declare(self.s, CString::new(d.as_str())?.as_ptr()) });
@@ -447,9 +486,19 @@ impl Engine {
 
     fn attempt(&self, addr: u64, max_insns: u32, stub: bool, last: u64, retry: bool) -> Output {
         let mut out = Output { addr, ..Default::default() };
-        let r = unsafe { bs_decompile(self.s, addr, max_insns, stub as c_int, last, retry as c_int, collect, &mut out as *mut Output as *mut c_void) };
+        // It is repeated as long as it finds calls whose use of the stack it did not know.
+        let r = loop {
+            let r = unsafe {
+                bs_decompile(self.s, addr, max_insns, stub as c_int, last, retry as c_int, collect, &mut out as *mut Output as *mut c_void)
+            };
+            if r != 1 {
+                break r;
+            }
+            out = Output { addr, ..Default::default() };
+        };
         if let Err(e) = self.check(r) {
-            out = Output { addr, error: Some(e.to_string()), instructions: out.instructions, end: out.end, lookups: out.lookups, ..Default::default() };
+            out =
+                Output { addr, error: Some(e.to_string()), instructions: out.instructions, end: out.end, lookups: out.lookups, ..Default::default() };
         }
         out.warnings.sort();
         out.warnings.dedup();
@@ -544,7 +593,13 @@ fn write_snapshot(p: &Program, debug: &DebugInfo) -> Result<PathBuf> {
         imports: p
             .imports
             .iter()
-            .map(|i| crate::image::Import { library: i.library.clone(), name: i.name.clone(), is_data: i.is_data, slots: i.slots.clone(), addr: i.addr })
+            .map(|i| crate::image::Import {
+                library: i.library.clone(),
+                name: i.name.clone(),
+                is_data: i.is_data,
+                slots: i.slots.clone(),
+                addr: i.addr,
+            })
             .collect(),
         seeds: p.seeds.clone(),
         thumb: p.thumb.clone(),
@@ -635,6 +690,10 @@ enum Request {
     Stub(u64),
 }
 
+/// What a worker may allocate for the functions it reads, in bytes, and how it ends beyond that.
+const MEMORY: u64 = 2 << 30;
+const OUT_OF_MEMORY: c_int = 86;
+
 /// Entry point of a worker process.
 pub fn worker_main() -> Result<()> {
     // Deeply nested code makes the decompiler recurse deeply.
@@ -699,6 +758,7 @@ fn worker_loop() -> Result<()> {
         }
     }
     let engine = engine?;
+    unsafe { bs_limit_memory(MEMORY, OUT_OF_MEMORY) };
     let mut told = 0;
     let now = || unsafe { bs_cpu_time() };
     while let Some(frame) = read_frame(&mut input)? {
@@ -723,22 +783,38 @@ fn worker_loop() -> Result<()> {
     Ok(())
 }
 
-fn answer(out: &mut impl Write, r: Output) -> Result<()> {
-    let payload = serde_json::to_vec(&r)?;
+/// How deeply the lists and objects of a JSON text are nested.
+fn depth(json: &[u8]) -> usize {
+    let (mut now, mut most, mut quoted, mut escaped) = (0usize, 0, false, false);
+    for &b in json {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => {
+                now += 1;
+                most = most.max(now);
+            }
+            b']' | b'}' if !quoted => now -= 1,
+            _ => {}
+        }
+    }
+    most
+}
+
+fn answer(out: &mut impl Write, mut r: Output) -> Result<()> {
+    let mut payload = serde_json::to_vec(&r)?;
+    // The reader gives up at 128 levels. The parent then makes the tree from the text itself.
+    if depth(&payload) >= 128 {
+        r.lifted = None;
+        payload = serde_json::to_vec(&r)?;
+    }
     Ok(write_frame(out, &payload)?)
 }
 
 enum WorkerTransport {
-    Subprocess {
-        child: Child,
-        stdin: BufWriter<ChildStdin>,
-        frames: Receiver<Vec<u8>>,
-    },
-    InProcess {
-        tx: Option<Sender<Request>>,
-        rx: Receiver<Output>,
-        handle: Option<JoinHandle<()>>,
-    },
+    Subprocess { child: Child, stdin: BufWriter<ChildStdin>, frames: Receiver<Vec<u8>> },
+    InProcess { tx: Option<Sender<Request>>, rx: Receiver<Output>, handle: Option<JoinHandle<()>> },
 }
 
 struct Worker {
@@ -788,7 +864,11 @@ impl Worker {
             }
         });
         write_frame(&mut stdin, &serde_json::to_vec(job)?)?;
-        let w = Worker { transport: WorkerTransport::Subprocess { child, stdin, frames }, told: 0, past: std::env::var_os("BINSPEC_CHECK").map(|_| Default::default()) };
+        let w = Worker {
+            transport: WorkerTransport::Subprocess { child, stdin, frames },
+            told: 0,
+            past: std::env::var_os("BINSPEC_CHECK").map(|_| Default::default()),
+        };
         let WorkerTransport::Subprocess { frames, .. } = &w.transport else { unreachable!() };
         match frames.recv_timeout(Duration::from_secs(300)) {
             Ok(b) if b == b"ready" => Ok(w),
@@ -864,11 +944,9 @@ impl Worker {
             })
             .context("cannot start in-process decompiler thread")?;
         match ready_rx.recv_timeout(Duration::from_secs(300)) {
-            Ok(Ok(())) => Ok(Worker {
-                transport: WorkerTransport::InProcess { tx: Some(req_tx), rx: res_rx, handle: Some(handle) },
-                told: 0,
-                past: None,
-            }),
+            Ok(Ok(())) => {
+                Ok(Worker { transport: WorkerTransport::InProcess { tx: Some(req_tx), rx: res_rx, handle: Some(handle) }, told: 0, past: None })
+            }
             Ok(Err(e)) => bail!("{e}"),
             Err(_) => bail!("the decompiler did not start"),
         }
@@ -896,8 +974,10 @@ impl Worker {
 
     fn ask(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
         let crash = "the decompiler crashed on this function";
+        // A worker that replaces another one is first told everything, which is not this function's fault.
+        let limit = limit.saturating_add(Duration::from_millis(delta.len() as u64));
         match &mut self.transport {
-            WorkerTransport::Subprocess { stdin, frames, .. } => {
+            WorkerTransport::Subprocess { stdin, frames, child } => {
                 if !delta.is_empty() {
                     let payload = serde_json::to_vec(&Request::Know(delta.to_vec())).map_err(|_| crash)?;
                     write_frame(stdin, &payload).map_err(|_| crash)?;
@@ -909,6 +989,9 @@ impl Worker {
                 match frames.recv_timeout(limit) {
                     Ok(b) => serde_json::from_slice(&b).map_err(|_| "unreadable decompiler answer"),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("time limit reached (raise it with --timeout)"),
+                    Err(_) if child.wait().is_ok_and(|s| s.code() == Some(OUT_OF_MEMORY)) => {
+                        Err("the decompiler needed too much memory for this function")
+                    }
                     Err(_) => Err(crash),
                 }
             }
@@ -952,14 +1035,25 @@ fn check(job: &Job, facts: &[Known], read: &[u64], out: &Output, limit: Duration
         }
         w.ask(out.addr, false, delta, limit).ok()
     };
-    let same = |o: &Option<Output>| o.as_ref().is_none_or(|o| (&o.code, &o.globals, &o.warnings, &o.ranges, &o.lines) == (&out.code, &out.globals, &out.warnings, &out.ranges, &out.lines));
+    let same = |o: &Option<Output>| {
+        o.as_ref().is_none_or(|o| {
+            (&o.code, &o.globals, &o.warnings, &o.ranges, &o.lines) == (&out.code, &out.globals, &out.warnings, &out.ranges, &out.lines)
+        })
+    };
     let fresh = again(&[]);
     if same(&fresh) {
         return;
     }
     let fresh = fresh.unwrap_or_default();
     let change = out.code.lines().zip(fresh.code.lines()).find(|(a, b)| a != b);
-    eprintln!("not the same: fn_{:x} after {} others with {} facts: {change:?} {:?} {:?}", out.addr, read.len(), facts.len(), out.warnings, fresh.warnings);
+    eprintln!(
+        "not the same: fn_{:x} after {} others with {} facts: {change:?} {:?} {:?}",
+        out.addr,
+        read.len(),
+        facts.len(),
+        out.warnings,
+        fresh.warnings
+    );
     if !same(&again(read)) {
         eprintln!("  nor when the others are read again with the same facts");
         return;
@@ -1193,5 +1287,25 @@ impl Pool {
             }
         });
         results.into_inner().unwrap().into_iter().map(|r| r.unwrap()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_answers_can_be_read() {
+        assert_eq!(depth(br#"{"a":["[[\"[",{"b":[]}],"c":[]}"#), 4);
+        let mut tree = crate::ir::Expr::Int("1".into());
+        for _ in 0..200 {
+            tree = crate::ir::Expr::Unary { op: "-".into(), value: Box::new(tree) };
+        }
+        let body = vec![crate::ir::Stmt::Return(Some(tree))];
+        let lifted = crate::clift::Lifted { returns: "int".into(), parameters: vec![], locals: vec![], body, raw: 0 };
+        let mut frame = Vec::new();
+        answer(&mut frame, Output { addr: 7, code: "text".into(), lifted: Some(lifted), ..Default::default() }).unwrap();
+        let back: Output = serde_json::from_slice(&read_frame(&mut &frame[..]).unwrap().unwrap()).unwrap();
+        assert_eq!((back.addr, back.code.as_str(), back.lifted.is_none()), (7, "text", true));
     }
 }

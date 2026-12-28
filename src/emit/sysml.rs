@@ -25,8 +25,25 @@ verification verify via view viewpoint when while xor ";
 
 /// Names every action or part inherits, or that the document uses for itself.
 const TAKEN: &[&str] = &[
-    "result", "start", "done", "self", "that", "this", "Program", "Section", "System", "Machine", "Types", "Integer", "Real",
-    "Boolean", "String", "Natural", "Rational", "ScalarValue", "ScalarValues",
+    "result",
+    "start",
+    "done",
+    "self",
+    "that",
+    "this",
+    "Program",
+    "Section",
+    "System",
+    "Machine",
+    "Types",
+    "Integer",
+    "Real",
+    "Boolean",
+    "String",
+    "Natural",
+    "Rational",
+    "ScalarValue",
+    "ScalarValues",
 ];
 
 /// Features and functions of the standard library. Actions inherit or can see them, so equal names in the
@@ -240,7 +257,11 @@ fn as_number(t: Text) -> Text {
 }
 
 fn wrap(t: &Text) -> String {
-    if t.2 { t.0.clone() } else { format!("({})", t.0) }
+    if t.2 {
+        t.0.clone()
+    } else {
+        format!("({})", t.0)
+    }
 }
 
 impl Body<'_, '_, '_> {
@@ -327,7 +348,11 @@ impl Body<'_, '_, '_> {
             _ => {
                 let t = self.integer(e);
                 let widening = self.types.size(ty).is_none_or(|dst| dst > self.size(Some(self.types.of(e))));
-                if widening && !self.fits(e) { self.settle(e, t).0 } else { t.0 }
+                if widening && !self.fits(e) {
+                    self.settle(e, t).0
+                } else {
+                    t.0
+                }
             }
         }
     }
@@ -344,7 +369,11 @@ impl Body<'_, '_, '_> {
             }
         }
         let i = self.integer(index);
-        if size == 1 { i } else { (format!("{} * {size}", wrap(&i)), i.1, false) }
+        if size == 1 {
+            i
+        } else {
+            (format!("{} * {size}", wrap(&i)), i.1, false)
+        }
     }
 
     /// Address of something that is stored in memory.
@@ -356,19 +385,31 @@ impl Body<'_, '_, '_> {
                 let b = if lower::is_array(&ty) { (self.address(base), Kind::Pointer, false) } else { self.integer(base) };
                 let size = self.size(lower::pointee(&ty));
                 let i = self.scaled(index, size);
-                if i.0 == "0" { b.0 } else { format!("{} + {}", wrap_sum(&b), wrap(&i)) }
+                if i.0 == "0" {
+                    b.0
+                } else {
+                    format!("{} + {}", wrap_sum(&b), wrap(&i))
+                }
             }
             Expr::Field { base, field, arrow } => {
                 let b = if *arrow { self.integer(base) } else { (self.address(base), Kind::Pointer, false) };
                 if let Some((_, off)) = self.types.field_info(base, field, *arrow) {
-                    if off == 0 { b.0 } else { format!("{} + {off}", wrap_sum(&b)) }
+                    if off == 0 {
+                        b.0
+                    } else {
+                        format!("{} + {off}", wrap_sum(&b))
+                    }
                 } else {
                     format!("{} + fieldOffset({})", wrap_sum(&b), string(field))
                 }
             }
             Expr::Part { base, offset, .. } => {
                 let b = self.address(base);
-                if *offset == 0 { b } else { format!("{} + {offset}", wrap_sum(&(b, Kind::Pointer, false))) }
+                if *offset == 0 {
+                    b
+                } else {
+                    format!("{} + {offset}", wrap_sum(&(b, Kind::Pointer, false)))
+                }
             }
             Expr::Cast { value, .. } => self.address(value),
             Expr::Var(n) | Expr::Global(n) | Expr::Function(n) => format!("addressOf({})", string(n)),
@@ -397,7 +438,8 @@ impl Body<'_, '_, '_> {
             Expr::Var(n) | Expr::Global(n) => {
                 let ty = self.types.of(e);
                 if lower::is_array(&ty) {
-                    return (format!("addressOf({})", string(n)), Kind::Pointer, true); // arrays decay
+                    return (format!("addressOf({})", string(n)), Kind::Pointer, true);
+                    // arrays decay
                 }
                 (self.name(n), self.types.kind(&ty), true)
             }
@@ -409,7 +451,11 @@ impl Body<'_, '_, '_> {
                     "NAN" => "notANumber()".to_string(),
                     t => t.strip_suffix('.').map_or(t.to_string(), |t| format!("{t}.0")),
                 };
-                if r.starts_with('-') { (format!("-{t}"), Kind::Real, false) } else { (t, Kind::Real, true) }
+                if r.starts_with('-') {
+                    (format!("-{t}"), Kind::Real, false)
+                } else {
+                    (t, Kind::Real, true)
+                }
             }
             Expr::Text(t) => (format!("literal({})", string(t)), Kind::Pointer, true),
             Expr::Bool(b) => (b.to_string(), Kind::Bool, true),
@@ -853,7 +899,11 @@ impl Body<'_, '_, '_> {
 
 /// Parentheses are not needed for sums that start with a sum.
 fn wrap_sum(t: &Text) -> String {
-    if t.0.contains(" ? ") { wrap(t) } else { t.0.clone() }
+    if t.0.contains(" ? ") {
+        wrap(t)
+    } else {
+        t.0.clone()
+    }
 }
 
 impl<'a> Emitter<'a> {
@@ -921,7 +971,11 @@ impl<'a> Emitter<'a> {
         self.types.insert(ty.to_string());
         let q = quote(ty);
         // A function or variable of the program would hide a type of the same name.
-        if self.names.contains_key(ty) || TAKEN.contains(&ty) { format!("Types::{q}") } else { q }
+        if self.names.contains_key(ty) || TAKEN.contains(&ty) {
+            format!("Types::{q}")
+        } else {
+            q
+        }
     }
 
     fn import_action(&self, i: &Import) -> Action {
@@ -942,7 +996,8 @@ impl<'a> Emitter<'a> {
         Action {
             parameters,
             optional_from: if i.returns.is_some() { fixed } else { 0 },
-            returns: Some(i.returns.clone().unwrap_or_else(|| "unknown".into())).filter(|r| r != "void" || self.seen.get(&i.name).is_some_and(|s| s.1)),
+            returns: Some(i.returns.clone().unwrap_or_else(|| "unknown".into()))
+                .filter(|r| r != "void" || self.seen.get(&i.name).is_some_and(|s| s.1)),
             doc,
         }
     }
@@ -1050,7 +1105,8 @@ impl<'a> Emitter<'a> {
     }
 
     fn body(&mut self, f: &Function, pre: Option<LoweredBody>, mut local: Names, pad: &str, o: &mut String) {
-        let (sizes, returns, fields) = (std::sync::Arc::clone(&self.sizes), std::sync::Arc::clone(&self.returns), std::sync::Arc::clone(&self.fields));
+        let (sizes, returns, fields) =
+            (std::sync::Arc::clone(&self.sizes), std::sync::Arc::clone(&self.returns), std::sync::Arc::clone(&self.fields));
         let lowered = pre.unwrap_or_else(|| lower_body(f, (self.m.bits as u64 / 8).max(1), &sizes, &returns, &fields));
         let types = Types { vars: lowered.vars, pointer: (self.m.bits as u64 / 8).max(1), sizes: &sizes, returns: &returns, fields: Some(&fields) };
         for v in f.locals.iter().chain(&lowered.temps) {
@@ -1092,11 +1148,7 @@ fn lower_body(
     let mut types = Types { vars, pointer, sizes, returns, fields: Some(fields) };
     let (temps, stmts) = lower::purify(&f.body, &mut types);
     let nested = lower::nest_returns(stmts.clone());
-    let graph = if lower::is_structured(&nested, true) && lower::depth(&nested) <= 12 {
-        None
-    } else {
-        Some(lower::graph(&stmts))
-    };
+    let graph = if lower::is_structured(&nested, true) && lower::depth(&nested) <= 12 { None } else { Some(lower::graph(&stmts)) };
     LoweredBody { vars: types.vars, temps, nested, graph }
 }
 
@@ -1148,8 +1200,10 @@ pub fn render(m: &Model) -> String {
     for g in &m.globals {
         let shape = g.ty.find('[').filter(|_| lower::is_array(&g.ty));
         let t = e.ty(shape.map_or(&g.ty[..], |i| g.ty[..i].trim_end()));
-        let (count, value) = if shape.is_some() { (" [*] ordered nonunique", None) } else { ("", g.initial.as_deref().and_then(|b| initial(b, &g.ty, m))) };
-        let about = format!("at address {}", g.address) + &g.initial.as_ref().filter(|_| value.is_none()).map_or(String::new(), |b| format!(", initial bytes {b}"));
+        let (count, value) =
+            if shape.is_some() { (" [*] ordered nonunique", None) } else { ("", g.initial.as_deref().and_then(|b| initial(b, &g.ty, m))) };
+        let about = format!("at address {}", g.address)
+            + &g.initial.as_ref().filter(|_| value.is_none()).map_or(String::new(), |b| format!(", initial bytes {b}"));
         let value = value.map_or(String::new(), |v| format!(" := {v}"));
         let _ = writeln!(program, "        attribute {} : {t}{count}{value} {{ doc /* {about} */ }}", e.names[&g.name]);
     }
@@ -1183,10 +1237,7 @@ pub fn render(m: &Model) -> String {
                     .chunks(chunk)
                     .map(|slice| {
                         s.spawn(move || {
-                            slice
-                                .iter()
-                                .map(|f| (!f.body.is_empty()).then(|| lower_body(f, pointer, sizes, returns, fields)))
-                                .collect::<Vec<_>>()
+                            slice.iter().map(|f| (!f.body.is_empty()).then(|| lower_body(f, pointer, sizes, returns, fields))).collect::<Vec<_>>()
                         })
                     })
                     .collect();
@@ -1351,7 +1402,13 @@ pub fn render(m: &Model) -> String {
                 let shape = f.ty.find('[').filter(|_| lower::is_array(&f.ty));
                 let ty = quote(shape.map_or(&f.ty[..], |i| f.ty[..i].trim_end()));
                 let count = if shape.is_some() { " [*] ordered nonunique" } else { "" };
-                let _ = writeln!(o, "            attribute {} : Types::{ty}{count} {{ doc /* {} at offset {} */ }}", n.add(&f.name), comment(&f.ty), f.offset);
+                let _ = writeln!(
+                    o,
+                    "            attribute {} : Types::{ty}{count} {{ doc /* {} at offset {} */ }}",
+                    n.add(&f.name),
+                    comment(&f.ty),
+                    f.offset
+                );
             }
             let _ = writeln!(o, "        }}");
         }
@@ -1461,7 +1518,7 @@ pub fn render(m: &Model) -> String {
 }
 
 fn emit_sysml_widget(w: &UiWidget, names: &mut Names, pad: &str, o: &mut String, depth: usize) {
-    if depth > 8 {
+    if depth > 64 {
         return;
     }
     let wname = names.add(&format!("w_{}", w.id));
@@ -1477,6 +1534,13 @@ fn emit_sysml_widget(w: &UiWidget, names: &mut Names, pad: &str, o: &mut String,
     if let Some(rid) = &w.resource_id {
         let _ = writeln!(o, "{inner}attribute resourceId : String = {};", string(rid));
     }
+    if let Some(class) = &w.framework_class {
+        let _ = writeln!(o, "{inner}attribute frameworkClass : String = {};", string(class));
+    }
+    let lines: Vec<String> = w.properties.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+    if !lines.is_empty() {
+        let _ = writeln!(o, "{inner}attribute properties : String = {};", string(&lines.join("; ")));
+    }
     for ev in &w.events {
         if let Some(h) = &ev.handler {
             doc(o, &inner, &[format!("Event {} -> {}.", ev.trigger, h)]);
@@ -1485,12 +1549,32 @@ fn emit_sysml_widget(w: &UiWidget, names: &mut Names, pad: &str, o: &mut String,
     if !w.children.is_empty() {
         let mut child_names = Names::default();
         child_names.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
-        child_names.used.extend(["role", "label", "resourceId"].map(String::from));
+        child_names.used.extend(["role", "label", "resourceId", "frameworkClass", "properties"].map(String::from));
         for ch in &w.children {
             emit_sysml_widget(ch, &mut child_names, &inner, o, depth + 1);
         }
     }
     let _ = writeln!(o, "{pad}}}");
+}
+
+fn emit_sysml_menu_items(items: &[UiMenuItem], names: &mut Names, pad: &str, o: &mut String) {
+    for it in items.iter().filter(|i| !i.separator) {
+        let name = names.add(&format!("item_{}", it.command_id.as_deref().and_then(|c| c.rsplit('.').next()).unwrap_or(&it.label)));
+        let inner = format!("{pad}    ");
+        let _ = writeln!(o, "{pad}part {name} {{");
+        if let Some(h) = &it.handler {
+            doc(o, &inner, &[format!("Event click -> {h}.")]);
+        }
+        let _ = writeln!(o, "{inner}attribute label : String = {};", string(&it.label));
+        if let Some(k) = &it.shortcut {
+            let _ = writeln!(o, "{inner}attribute shortcut : String = {};", string(k));
+        }
+        let mut below = Names::default();
+        below.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        below.used.extend(["label", "shortcut"].map(String::from));
+        emit_sysml_menu_items(&it.children, &mut below, &inner, o);
+        let _ = writeln!(o, "{pad}}}");
+    }
 }
 
 fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
@@ -1525,6 +1609,14 @@ fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
         if let Some(bf) = &v.builder_function {
             vdoc.push(format!("Builder function: {bf}."));
         }
+        for ev in &v.events {
+            if let Some(h) = &ev.handler {
+                vdoc.push(format!("Event {} -> {h}.", ev.trigger));
+            }
+        }
+        if let Some(b) = v.bounds.as_ref().filter(|_| v.source == "delphi_dfm") {
+            vdoc.push(format!("Size: {}x{} {}.", b.width, b.height, b.units));
+        }
         doc(o, "            ", &vdoc);
         let _ = writeln!(o, "            attribute viewKind : String = {};", string(&v.kind));
         if let Some(t) = &v.title {
@@ -1543,6 +1635,9 @@ fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
         let labels: Vec<String> = menu.items.iter().filter(|i| !i.separator).map(|i| i.label.clone()).collect();
         let _ = writeln!(o, "        part {mname} {{");
         doc(o, "            ", &[format!("Menu '{}' ({}): {}.", menu.name, menu.source, labels.join(", "))]);
+        let mut inames = Names::default();
+        inames.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        emit_sysml_menu_items(&menu.items, &mut inames, "            ", o);
         let _ = writeln!(o, "        }}");
     }
     if !ui.shortcuts.is_empty() {
@@ -1610,11 +1705,8 @@ fn emit_sysml_surfaces(s: &AppSurfaces, o: &mut String) {
             let _ = writeln!(o, "            attribute notableFlags : String = {};", string(&cli.notable_flags.join(", ")));
         }
         if !cli.flags.is_empty() {
-            let _ = writeln!(
-                o,
-                "            attribute flags : String = {};",
-                string(&cli.flags.iter().take(48).cloned().collect::<Vec<_>>().join(", "))
-            );
+            let _ =
+                writeln!(o, "            attribute flags : String = {};", string(&cli.flags.iter().take(48).cloned().collect::<Vec<_>>().join(", ")));
         }
         if !cli.execution_aliases.is_empty() {
             let _ = writeln!(o, "            attribute executionAliases : String = {};", string(&cli.execution_aliases.join(", ")));
