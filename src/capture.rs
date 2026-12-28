@@ -370,25 +370,36 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
         }
     }
 
-    let ui = ensure_ui(m, fabric);
-    if let Some(fw) = framework {
-        if !ui.frameworks.contains(&fw) {
-            ui.frameworks.push(fw);
-        }
-    }
-    ui.views.extend(new_views);
-    ui.menus.extend(new_menus);
-    ui.shortcuts.extend(new_shortcuts);
-    ui.landmarks.extend(new_landmarks);
-    ui.landmarks.sort();
-    ui.landmarks.dedup();
-    ui.observability = "observed".into();
+    let has_captured_ui = !new_views.is_empty()
+        || !new_menus.is_empty()
+        || !new_shortcuts.is_empty()
+        || !new_landmarks.is_empty();
 
-    let surf = ensure_surfaces(m);
-    surf.ui_observability = "observed".into();
-    surf.bundle_artifacts.push("live_ui_capture.json".into());
-    surf.bundle_artifacts.sort();
-    surf.bundle_artifacts.dedup();
+    if has_captured_ui {
+        let ui = ensure_ui(m, fabric);
+        if let Some(fw) = framework {
+            if !ui.frameworks.contains(&fw) {
+                ui.frameworks.push(fw);
+            }
+        }
+        ui.views.extend(new_views);
+        ui.menus.extend(new_menus);
+        ui.shortcuts.extend(new_shortcuts);
+        ui.landmarks.extend(new_landmarks);
+        ui.landmarks.sort();
+        ui.landmarks.dedup();
+        ui.observability = "observed".into();
+
+        let surf = ensure_surfaces(m);
+        surf.ui_observability = "observed".into();
+        surf.bundle_artifacts.push("live_ui_capture.json".into());
+        surf.bundle_artifacts.sort();
+        surf.bundle_artifacts.dedup();
+    } else if let Some(surf) = m.surfaces.as_mut() {
+        surf.bundle_artifacts.push("live_ui_capture.json".into());
+        surf.bundle_artifacts.sort();
+        surf.bundle_artifacts.dedup();
+    }
     Ok(())
 }
 
@@ -660,5 +671,12 @@ mod tests {
         assert_eq!(ep.response_shape.as_deref(), Some("{id: int, ok: bool}"));
         assert!(m.ui.as_ref().unwrap().landmarks.contains(&"main#dash".to_string()));
         assert!(m.ui.as_ref().unwrap().views.iter().any(|v| v.source == "har_html"));
+    }
+
+    #[test]
+    fn empty_ui_capture_does_not_claim_observed() {
+        let mut m = crate::analyze::empty_model();
+        merge_ui_capture(&mut m, r#"{"schema": 2, "query": "demo", "findings": []}"#).unwrap();
+        assert!(m.ui.is_none());
     }
 }
