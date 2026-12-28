@@ -1,5 +1,17 @@
 Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user interface and UX flows, and algorithms as SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, interactive HTML, SysML v2 JSON-API, UI-XML, Slint, Qt QML, JSON or C-like pseudocode, link multi-binary systems with `--link`, compare two binaries semantically with `--diff`, or connect AI agents over stdio MCP (`--mcp`). Each file below is the complete program: download the one for your computer and run it.
 
+### Fixes and speed in v0.8.1
+
+This version was made by running binspec on its own executables. It is a recommended update for everybody who uses v0.8.0.
+
+- **A crash of the whole analysis is fixed**: it happened on any program with a text that ends in `Bearer ` or a similar prefix.
+- **The output no longer depends on the number of workers or on the cache**: `-j 1` and `-j 4` could give different specifications for the same file, and so could `--cache-dir`. Ten programs now give the same output with 1, 4 and 7 workers.
+- **Fewer false findings**: search patterns inside a program are no longer reported as its own user interface, protocols, ciphers or credentials. Ciphers are recognised by their complete tables; short constants are marked as a hint only. An empty `--ui-capture` no longer counts as an observed user interface.
+- **Jump tables**: code behind them now counts in the instructions and the complexity of a function, and a case that jumps to another function no longer pulls that function in.
+- **Parameters**: functions that save all argument registers are no longer declared with 6 to 15 parameters. On the Linux executable of binspec, compared with its debug information (4,643 C++ functions), the exact parameter count rose from 74.9 % to 83.1 %, and wrong counts fell from 10.6 % to 1.9 %; the rest differ by one hidden parameter.
+- **Speed**: about 30 to 50 % less processor time on the same files. The 13,000 functions of the Linux executable take 34 to 39 minutes on four cores instead of 56 or more. A few functions of more than 60 KB still take most of that time.
+- **`--stats`** reports where the time went: phases, repeated readings and the slowest functions.
+- The licence list is complete again.
 ### Highlights in v0.8.0
 
 - **Native pure-Rust JVM (`.class`/`.jar`) and .NET PE/CLR (`BSJB` / CIL) bytecode lifters**: parses Java class constant pools, inheritance, fields, method descriptors, and JVM bytecode (`.class` and `.jar`), and parses ECMA-335 `.NET` PE CLI headers, `#~`/`#Strings`/`#US`/`#Blob` streams, `TypeDef`/`Field`/`MethodDef` tables, and Tiny/Fat CIL method bodies directly into `ir::Model` (SysML v2, PlantUML, Mermaid, DOT, HTML, C pseudocode, JSON) with zero external runtimes.
@@ -40,6 +52,6 @@ $ chmod +x binspec-linux-x86_64
 $ ./binspec-linux-x86_64 PROGRAM -o program.sysml
 ```
 
-Every Windows, Linux and FreeBSD file passed the same test on its own system and processor (Linux other than x86 in emulation): five programs analysed, and the output identical to the reference byte for byte. The macOS file is cross-built and signed on Linux, where its structure, libraries and signature are checked; the [mac-check](https://github.com/Foadsf/binspec/actions/workflows/mac-check.yml) workflow runs the same test on real Macs. The executables are not signed by a paid certificate, so Windows SmartScreen or macOS Gatekeeper may ask; for macOS, `xattr -d com.apple.quarantine binspec-macos-universal` settles it. `SHA256SUMS` has the checksums.
+Every Windows, Linux and FreeBSD file passed the same test on its own system and processor (Linux other than x86 in emulation): five programs analysed, and the output identical to the reference byte for byte. The macOS file is cross-built and signed on Linux, where its structure, libraries and signature are checked; the [mac-check](https://github.com/Foadsf/binspec/actions/workflows/mac-check.yml) workflow can run the same test on real Macs, but it has not been run for this version. The executables are not signed by a paid certificate, so Windows SmartScreen or macOS Gatekeeper may ask; for macOS, `xattr -d com.apple.quarantine binspec-macos-universal` settles it. `SHA256SUMS` has the checksums.
 
 The [README](https://github.com/Foadsf/binspec#how-far-to-trust-it) says what the tool cannot recover.
