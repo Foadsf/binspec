@@ -6,7 +6,7 @@ use crate::engine::{Job, Known, Output, Pool};
 use crate::image::{self, Loaded, Program};
 use crate::ir::*;
 use crate::specs::Specs;
-use crate::{blob, libc};
+use crate::{blob, libc, stats};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
@@ -64,12 +64,15 @@ pub fn empty_model() -> Model {
         security: None,
         protocols: None,
         data: None,
+        code_map: Vec::new(),
     }
 }
 
 pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
     let specs = Specs::open()?;
+    let t = stats::phase("read file");
     let loaded = if o.data_only { Loaded::Data } else { image::load(data, &specs, &o.job.options())? };
+    drop(t);
     let mut m = Model { sha256: o.job.sha256.clone(), size: data.len() as u64, ..empty_model() };
     let bundle = if o.bundle && !o.job.path.is_empty() { Some(crate::ui::bundle::scan_bundle(std::path::Path::new(&o.job.path))) } else { None };
 
@@ -132,7 +135,9 @@ fn program(
     m: &mut Model,
     bundle: Option<&crate::ui::bundle::BundleScanResult>,
 ) -> Result<()> {
+    let t = stats::phase("read debug information");
     let mut info = debug::read(data, &mut p, &o.job.options(), o.job.pdb.as_deref(), o.job.dsym.as_deref(), Some(&o.job.path))?;
+    drop(t);
     if let Some(svd_path) = o.job.svd.as_deref() {
         let xml = std::fs::read_to_string(svd_path).map_err(|e| anyhow::anyhow!("cannot read SVD '{svd_path}': {e}"))?;
         let regs = crate::firmware::parse_svd(&xml)?;
@@ -214,6 +219,7 @@ fn program(
         m.diagnostics.push(format!("no processor specification for {}: functions are not analysed", p.arch));
     }
     let _ = specs;
+    let t = stats::phase("assemble model");
     assemble(&p, &info, o, d, m, &vtable_slots);
     if p.delphi.is_some() && !o.only.is_empty() {
         keep_used_types(m);
@@ -222,10 +228,19 @@ fn program(
         filter_runtime_functions(m);
     }
     refine_callgraph_signatures(m);
+    drop(t);
+    let t = stats::phase("user interface");
     m.ui = crate::ui::extract_with_bundle(data, m, bundle);
+    drop(t);
+    let t = stats::phase("surfaces");
     m.surfaces = crate::surfaces::discover(data, m, bundle);
+    drop(t);
+    let t = stats::phase("security");
     m.security = crate::security::audit(data, m);
+    drop(t);
+    let t = stats::phase("protocols");
     m.protocols = crate::protocols::extract(data);
+    drop(t);
     Ok(())
 }
 
@@ -409,6 +424,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
     };
 
+    let t = stats::phase("import stubs");
     // Import stubs first: callers need to know which of them never return.
     let mut candidates = stub_candidates(p);
     candidates.extend(&p.stubs);
@@ -432,6 +448,8 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     }));
     d.known.extend(d.thunks.keys());
 
+    drop(t);
+    let t = stats::phase("decompile");
     let wanted: Option<BTreeSet<u64>> = (!o.only.is_empty()).then(|| {
         let by_name = |n: &str| p.seeds.iter().filter(|s| s.1.name.as_deref() == Some(n)).map(|s| *s.0).collect::<Vec<_>>();
         o.only
@@ -469,15 +487,27 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         // waiting for the slowest function in a batch. Fixed-point tracking of noreturn callees
         // and jump targets keeps the final IR independent of worker completion order.
         let mut completed_count = 0usize;
-        let mut applied_nr: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-        let mut applied_jumps: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        // Who depends on a function that does not return, or on a jump target being a function,
+        // and when the workers were told. A reading that is older than such a fact is repeated.
+        #[derive(Default)]
+        struct Dependence {
+            told: BTreeMap<u64, usize>,
+            readers: BTreeMap<u64, BTreeSet<u64>>,
+        }
+        impl Dependence {
+            fn outdated(&self, on: u64, knew: usize) -> bool {
+                self.told.get(&on).is_some_and(|&at| at >= knew)
+            }
+        }
+        let (mut ends, mut starts) = (Dependence::default(), Dependence::default());
         let run_stream = |pool: &mut Pool,
                           d: &mut Discovery,
                           initial: Vec<u64>,
                           check_entries: bool,
                           completed_count: &mut usize,
-                          applied_nr: &mut BTreeMap<u64, BTreeSet<u64>>,
-                          applied_jumps: &mut BTreeMap<u64, BTreeSet<u64>>| {
+                          ends: &mut Dependence,
+                          starts: &mut Dependence| {
+            let mut facts = pool.facts();
             let mut queued: BTreeSet<u64> = initial.iter().copied().collect();
             pool.run_streaming(initial, |out| {
                 queued.remove(&out.addr);
@@ -524,106 +554,37 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                         more.push(a);
                     }
                 }
-                // Check whether `addr` itself missed a noreturn callee or jump target discovered while it was in flight.
-                if let Some(f) = d.done.get(&addr) {
-                    let cur_nr: BTreeSet<u64> = f.out.calls.iter().map(|c| c.0).filter(|c| d.noreturn.contains(c)).collect();
-                    let cur_jp: BTreeSet<u64> = f.out.jumps.iter().copied().filter(|j| d.known.contains(j) && *j != addr).collect();
-                    let nr_changed = applied_nr.get(&addr).is_none_or(|prev| prev != &cur_nr) && !cur_nr.is_empty();
-                    let jp_changed = applied_jumps.get(&addr).is_none_or(|prev| prev != &cur_jp) && !cur_jp.is_empty();
-                    if nr_changed || jp_changed {
-                        applied_nr.insert(addr, cur_nr);
-                        applied_jumps.insert(addr, cur_jp);
-                        if queued.insert(addr) {
-                            more.push(addr);
-                        }
-                    }
+                for (i, k) in new_known.iter().enumerate() {
+                    let at = if k.noreturn { &mut ends.told } else { &mut starts.told };
+                    at.entry(k.addr).or_insert(facts + i);
                 }
-                if !now_noreturn.is_empty() || !fresh.is_empty() {
-                    for f in d.done.values() {
-                        let a = f.out.addr;
-                        let again = f.out.calls.iter().any(|c| now_noreturn.contains(&c.0)) || f.out.jumps.iter().any(|j| fresh.contains_key(j));
-                        if again {
-                            let cur_nr: BTreeSet<u64> = f.out.calls.iter().map(|c| c.0).filter(|c| d.noreturn.contains(c)).collect();
-                            let cur_jp: BTreeSet<u64> = f.out.jumps.iter().copied().filter(|j| d.known.contains(j) && *j != a).collect();
-                            // One that a worker reads just now does not know this yet, and is
-                            // compared with what it was told when it comes back.
-                            if queued.insert(a) {
-                                applied_nr.insert(a, cur_nr);
-                                applied_jumps.insert(a, cur_jp);
-                                more.push(a);
-                            }
-                        }
-                    }
-                }
+                facts += new_known.len();
+                let f = &d.done[&addr];
+                let named: Vec<u64> = f.out.lookups.iter().copied().chain(code_pointers(Some(f), p)).filter(|j| *j != addr).collect();
+                f.out.lookups.iter().for_each(|a| _ = ends.readers.entry(*a).or_default().insert(addr));
+                named.iter().for_each(|a| _ = starts.readers.entry(*a).or_default().insert(addr));
+                // Readings that were made without a fact that came up since, this one included.
+                let late = f.out.lookups.iter().any(|a| ends.outdated(*a, f.out.knew)) || named.iter().any(|a| starts.outdated(*a, f.out.knew));
+                let mut again: BTreeSet<u64> = late.then_some(addr).into_iter().collect();
+                let older = |a: &&u64| d.done.get(a).is_some_and(|f| f.out.knew < facts);
+                again.extend(now_noreturn.iter().filter_map(|a| ends.readers.get(a)).flatten().filter(older));
+                again.extend(fresh.keys().filter_map(|a| starts.readers.get(a)).flatten().filter(older));
+                more.extend(again.into_iter().filter(|a| queued.insert(*a)));
                 (more, new_known)
             });
         };
 
         let initial_all: Vec<u64> = std::mem::take(&mut pending).into_iter().collect();
-        let fn_ctx_digest = o.fn_cache_dir.as_ref().map(|_| {
-            let mut buf = String::new();
-            for imp in &p.imports {
-                buf.push_str(&format!("{}:{:#x};", imp.name, imp.addr));
-            }
-            for (&a, (nm, sz)) in &p.objects {
-                buf.push_str(&format!("g:{a:#x}:{nm}:{sz};"));
-            }
-            crate::sha256(buf.as_bytes())
-        });
-        let fn_bytes = |a: u64| -> Option<&[u8]> {
-            let sz = p.seeds.get(&a).and_then(|s| s.size)? as usize;
-            if sz == 0 || sz > 256 * 1024 {
-                return None;
-            }
-            let seg = p.segment_at(a)?;
-            let rel = (a - seg.addr) as usize;
-            seg.data.get(rel..rel.checked_add(sz)?)
-        };
-        let mut initial = Vec::with_capacity(initial_all.len());
-        let mut cache_hits = 0usize;
-        if let (Some(cdir), Some(ctx_d)) = (&o.fn_cache_dir, &fn_ctx_digest) {
-            let lang = p.language.as_deref().unwrap_or(&p.arch);
-            for a in initial_all {
-                let sig = info.functions.get(&a).map(|df| format!("{}:{:?}", df.declared.returns, df.declared.parameters));
-                let hit = fn_bytes(a)
-                    .map(|cb| crate::cache::fn_digest(lang, &p.compiler, a, cb, ctx_d, sig.as_deref()))
-                    .and_then(|k| crate::cache::get_fn(cdir, &k));
-                if let Some(mut out) = hit {
-                    // Only reuse cached output if all of its direct callees are already known seeds
-                    let callees_known = out.calls.iter().all(|(t, _)| {
-                        let t = p.aliases.get(t).copied().unwrap_or(*t);
-                        d.known.contains(&t) || externals.contains_key(&t)
-                    });
-                    if callees_known && out.error.is_none() && !out.noreturn && out.jumps.is_empty() {
-                        let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
-                        d.done.insert(a, Found { out, lifted });
-                        cache_hits += 1;
-                        continue;
-                    }
-                }
-                initial.push(a);
-            }
-        } else {
-            initial = initial_all;
+        // Everything a reading depends on apart from what the analysis itself finds out, which is
+        // the same every time. A finished reading can then be used again as it is.
+        if let Some(dir) = &o.fn_cache_dir {
+            let mut job = o.job.clone();
+            (job.path, job.pdb, job.dsym, job.svd, job.snapshot, job.measure) = (String::new(), None, None, None, None, false);
+            let context = crate::sha256(&serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), &job, &p.language, &p.compiler, info))?);
+            pool.use_cache(dir.clone(), context);
         }
-        if !initial.is_empty() {
-            run_stream(&mut pool, d, initial, true, &mut completed_count, &mut applied_nr, &mut applied_jumps);
-        }
-        // Persist newly decompiled functions into the per-function incremental cache.
-        if let (Some(cdir), Some(ctx_d)) = (&o.fn_cache_dir, &fn_ctx_digest) {
-            let lang = p.language.as_deref().unwrap_or(&p.arch);
-            for (&a, found) in &d.done {
-                if found.out.error.is_none() {
-                    if let Some(cb) = fn_bytes(a) {
-                        let sig = info.functions.get(&a).map(|df| format!("{}:{:?}", df.declared.returns, df.declared.parameters));
-                        let k = crate::cache::fn_digest(lang, &p.compiler, a, cb, ctx_d, sig.as_deref());
-                        let _ = crate::cache::put_fn(cdir, &k, &found.out);
-                    }
-                }
-            }
-            if cache_hits > 0 {
-                m.diagnostics.push(format!("reused {cache_hits}/{} functions from incremental function cache", d.done.len()));
-            }
+        if !initial_all.is_empty() {
+            run_stream(&mut pool, d, initial_all, true, &mut completed_count, &mut ends, &mut starts);
         }
         // One pass for weak code pointers (callbacks, vtables) after direct reachability finishes.
         let mut covered: Vec<(u64, u64)> = Vec::new();
@@ -642,17 +603,15 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
         let weak_fresh: Vec<u64> = weak.into_iter().filter(|a| !d.known.contains(a) && !inside(*a)).collect();
         if !weak_fresh.is_empty() {
+            starts.told.extend(weak_fresh.iter().enumerate().map(|(i, a)| (*a, pool.facts() + i)));
             pool.tell(weak_fresh.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
             d.known.extend(&weak_fresh);
-            let weak_set: BTreeSet<u64> = weak_fresh.iter().copied().collect();
-            let mut init_more = weak_fresh;
-            for f in d.done.values() {
-                if f.out.jumps.iter().any(|j| weak_set.contains(j)) {
-                    init_more.push(f.out.addr);
-                }
-            }
-            run_stream(&mut pool, d, init_more, false, &mut completed_count, &mut applied_nr, &mut applied_jumps);
+            let mut init_more: BTreeSet<u64> = weak_fresh.iter().filter_map(|a| starts.readers.get(a)).flatten().copied().collect();
+            init_more.extend(weak_fresh);
+            let init_more: Vec<u64> = init_more.into_iter().collect();
+            run_stream(&mut pool, d, init_more, false, &mut completed_count, &mut ends, &mut starts);
         }
+        pool.store(d.done.values().map(|f| &f.out));
     } else {
         // Bounded wave discovery when `--function` or `--max-functions` constrains the subset.
         for _ in 0..64 {
@@ -732,7 +691,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             d.known.extend(fresh.keys());
             // Functions that were read with outdated knowledge are read again.
             for f in d.done.values() {
-                let again = f.out.calls.iter().any(|c| now_noreturn.contains(&c.0)) || f.out.jumps.iter().any(|j| fresh.contains_key(j));
+                let again = f.out.lookups.iter().any(|a| now_noreturn.contains(a) || fresh.contains_key(a));
                 if again {
                     pending.insert(f.out.addr);
                 }
@@ -755,7 +714,10 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             }
         }
     }
+    drop(t);
+    let t = stats::phase("repair signatures");
     repair_signatures(&mut pool, info, p, d);
+    drop(t);
     if show {
         eprint!("\r                              \r");
     }
@@ -809,9 +771,16 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
     let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
     // Functions that were too much for the decompiler with the new declarations.
     let mut failed: BTreeSet<u64> = BTreeSet::new();
+    // The same for calls that passed too much, with the number of parameters they were read against.
+    let mut trimmed: BTreeSet<(u64, u64, usize)> = BTreeSet::new();
+    // Reading a very large function takes as long as reading hundreds of others. These wait until
+    // nothing changes among the rest, and are then read once with everything that was learned.
+    const LARGE: u64 = 2000;
+    let mut postponed: BTreeSet<u64> = BTreeSet::new();
     // From the bottom of the call graph upwards, one level per round.
-    for _ in 0..12 {
-        let mut sites: BTreeMap<u64, Vec<(u64, u64, usize)>> = BTreeMap::new();
+    for round in 0..16 {
+        // By callee: caller, address called, arguments, and how many come before the leftover ones.
+        let mut sites: BTreeMap<u64, Vec<(u64, u64, usize, usize)>> = BTreeMap::new();
         let mut used: BTreeSet<u64> = BTreeSet::new();
         for (&caller, f) in &d.done {
             let Some(l) = &f.lifted else { continue };
@@ -819,6 +788,17 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 let Target::Function(n) = &c.target else { return None };
                 let at = function_address(n)?;
                 Some((at, d.thunks.get(&at).copied().unwrap_or(at)))
+            };
+            let mut changed = BTreeSet::new();
+            assigned(&l.body, &mut changed);
+            // The caller's own parameter in the same position, never touched: a register that nobody
+            // loaded for this call looks exactly like that.
+            let leftover = |i: usize, e: &Expr| {
+                let mut e = e;
+                while let Expr::Cast { value, .. } = e {
+                    e = value;
+                }
+                matches!(e, Expr::Var(n) if l.parameters.get(i).is_some_and(|p| p.name == *n) && !changed.contains(n.as_str()))
             };
             walk_ref(
                 &l.body,
@@ -829,17 +809,54 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 },
                 &mut |c| {
                     if let Some((at, callee)) = resolve(c) {
-                        sites.entry(callee).or_default().push((caller, at, c.arguments.len()));
+                        let own = c.arguments.iter().enumerate().rposition(|(i, a)| !leftover(i, a)).map_or(0, |i| i + 1);
+                        sites.entry(callee).or_default().push((caller, at, c.arguments.len(), own));
                     }
                 },
             );
         }
+        // A function with variable arguments saves all argument registers, whether the caller set
+        // them or not (on x86-64 the register AL tells). Holding its callers to that list would make
+        // them, and everything that calls them, take and pass six and more parameters.
+        // The same goes for code that saves all registers, as exception handling does: it reads every
+        // argument register, and not one caller has put anything into the last of them.
+        let registers = match p.arch.as_str() {
+            "x86_64" if p.format != "PE" && p.format != "COFF" => 6,
+            "aarch64" => 8,
+            _ => usize::MAX,
+        };
+        let saves_registers = |callee: u64| {
+            d.done.get(&callee).and_then(|f| f.lifted.as_ref()).is_some_and(|l| {
+                l.parameters.len() >= 14
+                    || l.locals.iter().any(|v| v.name == "in_AL")
+                    || l.parameters.len() >= registers && sites.get(&callee).is_some_and(|calls| calls.iter().all(|c| c.3 < registers))
+            })
+        };
         let short = |callee: u64| -> Vec<u64> {
+            if saves_registers(callee) {
+                return Vec::new();
+            }
             let Some(l) = d.done.get(&callee).and_then(|f| f.lifted.as_ref()).filter(|_| !info.functions.contains_key(&callee)) else {
                 return Vec::new();
             };
             let calls = sites.get(&callee).into_iter().flatten();
             calls.filter(|c| c.2 < l.parameters.len() && c.0 != callee && !tried.contains(&(c.0, callee))).map(|c| c.0).collect()
+        };
+        // Calls that pass on registers which the callee, whose code is completely known, never reads.
+        let long = |callee: u64| -> Vec<u64> {
+            let Some(f) = d.done.get(&callee).filter(|f| {
+                f.out.error.is_none()
+                    && !info.functions.contains_key(&callee)
+                    && !f.out.warnings.iter().any(|w| PARTIAL.iter().any(|p| w.contains(p)))
+            }) else {
+                return Vec::new();
+            };
+            let Some(n) = f.lifted.as_ref().map(|l| l.parameters.len()) else { return Vec::new() };
+            let calls = sites.get(&callee).into_iter().flatten();
+            calls
+                .filter(|c| c.2 > n && c.3 <= n && c.0 != callee && !info.functions.contains_key(&c.0) && !trimmed.contains(&(c.0, callee, n)))
+                .map(|c| c.0)
+                .collect()
         };
         // A function that is nothing but a jump may get there through a register.
         let ends = |f: &Found| -> Vec<u64> {
@@ -850,7 +867,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             }
         };
         // The parameters of these are not final: arguments they only pass on are still missing.
-        let open: BTreeSet<u64> = d.done.keys().flat_map(|&a| short(a)).collect();
+        let open: BTreeSet<u64> = d.done.keys().flat_map(|&a| short(a).into_iter().chain(long(a))).collect();
         let result = |f: &Found| -> Option<String> {
             let types: BTreeSet<String> = ends(f)
                 .iter()
@@ -866,20 +883,20 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 .collect();
             (types.len() == 1).then(|| types.into_iter().next()).flatten().filter(|t| !t.is_empty())
         };
-        let mut asked = Vec::new();
+        let (mut asked, mut cut) = (Vec::new(), Vec::new());
         let mut declare = Vec::new();
         let mut again: BTreeSet<u64> = BTreeSet::new();
-        for (callee, f) in d.done.iter().filter(|(a, _)| !info.functions.contains_key(a) && !open.contains(a)) {
-            let calls: &[(u64, u64, usize)] = sites.get(callee).map_or(&[], |v| v);
+        for (callee, f) in d.done.iter().filter(|(a, _)| !info.functions.contains_key(a) && !open.contains(a) && !saves_registers(**a)) {
+            let calls: &[(u64, u64, usize, usize)] = sites.get(callee).map_or(&[], |v| v);
             let (Some(l), Some(header)) = (&f.lifted, header(&f.out.code, *callee)) else { continue };
             let returns = (l.returns == "void" && !f.out.noreturn)
                 .then(|| if ends(f).is_empty() { used.contains(callee).then(|| format!("xunknown{}", (p.bits / 8).max(1))) } else { result(f) })
                 .flatten();
-            let short = short(*callee);
-            if returns.is_none() && short.is_empty() {
+            let (short, long) = (short(*callee), long(*callee));
+            if returns.is_none() && short.is_empty() && long.is_empty() {
                 continue;
             }
-            let most = calls.iter().map(|c| c.2).max().unwrap_or(0);
+            let most = calls.iter().map(|c| c.2.min(c.3.max(l.parameters.len()))).max().unwrap_or(0);
             if l.parameters.is_empty() && most > 0 {
                 continue;
             }
@@ -894,6 +911,8 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             };
             asked.extend(short.iter().map(|c| (*c, *callee)));
             again.extend(short);
+            cut.extend(long.iter().map(|c| (*c, *callee, l.parameters.len())));
+            again.extend(long);
             // Delphi passes small values in a part of a register and leaves the rest as it is.
             let widen = p.compiler != crate::delphi::COMPILER;
             let header = wide_parameters(&header, most > l.parameters.len(), widen);
@@ -903,10 +922,16 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 declare.push(Known { addr: at, noreturn: d.noreturn.contains(&at), thumb: None, like: None, declare: Some(text) });
             }
         }
+        postponed.extend(again.iter().copied().filter(|a| d.done.get(a).is_some_and(|f| f.out.instructions > LARGE)));
+        again.retain(|a| !postponed.contains(a));
+        if again.is_empty() || round == 15 {
+            again.append(&mut postponed);
+        }
         if again.is_empty() {
             return;
         }
         tried.extend(asked);
+        trimmed.extend(cut);
         pool.tell(declare.into_iter());
         let again: Vec<u64> = again.into_iter().filter(|a| !failed.contains(a)).collect();
         for mut out in pool.run(&again, false, &|_| ()) {
@@ -918,6 +943,22 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
                 d.done.insert(out.addr, Found { out, lifted });
             }
+        }
+    }
+}
+
+/// Variables that some statement gives a new value, or whose address is taken.
+fn assigned<'a>(body: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
+    for s in body {
+        match s {
+            Stmt::Assign { target: Expr::Var(n), .. } => _ = out.insert(n),
+            Stmt::If { then, otherwise, .. } => {
+                assigned(then, out);
+                assigned(otherwise, out);
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => assigned(body, out),
+            Stmt::Switch { cases, .. } => cases.iter().for_each(|c| assigned(&c.body, out)),
+            _ => {}
         }
     }
 }
@@ -1694,6 +1735,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         globals: BTreeMap<String, BTreeMap<String, usize>>,
         tables: BTreeSet<u64>,
         addresses: BTreeMap<String, u64>,
+        map: Option<CodeMap>,
     }
     let build_one = |a: u64, f: Found| -> AssembledFn {
         let mut out = f.out;
@@ -1722,6 +1764,14 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             }
         }
         strip_register_inits(&mut body, &p.registers);
+        let map = o.job.locate.then(|| {
+            let line = clift::take_lines(&mut body);
+            let mut statements: Vec<(u64, u32)> =
+                out.lines.iter().filter_map(|(l, at)| Some((*line.get(l)?, at))).flat_map(|(n, at)| at.iter().map(move |a| (*a, n))).collect();
+            statements.sort_unstable();
+            statements.dedup();
+            CodeMap { function: a, ranges: std::mem::take(&mut out.ranges), statements }
+        });
         let vars: BTreeSet<&str> = parameters.iter().chain(&locals).map(|v: &Variable| v.name.as_str()).collect();
         let (mut calls, mut uses, mut strings) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut touched = BTreeSet::new();
@@ -1835,7 +1885,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             body: if o.interface_only { Vec::new() } else { body },
         };
         func.recognized = classify_static_pattern(&func).map(String::from);
-        AssembledFn { func, arity: local_arity, globals: local_globals, tables: local_tables, addresses: local_addresses }
+        AssembledFn { func, arity: local_arity, globals: local_globals, tables: local_tables, addresses: local_addresses, map }
     };
 
     let items: Vec<(u64, Found)> = addrs.into_iter().map(|a| (a, d.done.remove(&a).unwrap())).collect();
@@ -1861,6 +1911,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     };
     for part in assembled {
         m.functions.push(part.func);
+        m.code_map.extend(part.map);
         for (k, v) in part.arity {
             let e = arity.entry(k).or_default();
             *e = (*e).max(v);

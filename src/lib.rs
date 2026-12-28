@@ -6,6 +6,7 @@
 
 pub mod analyze;
 pub mod blob;
+pub mod bottlenecks;
 pub mod cache;
 pub mod capture;
 pub mod clift;
@@ -22,14 +23,17 @@ pub mod jvm;
 pub mod libc;
 pub mod lower;
 pub mod mcp;
+pub mod profile;
 pub mod protocols;
 pub mod redact;
 pub mod security;
 pub mod specs;
+pub mod stats;
 pub mod surfaces;
 pub mod system;
 pub mod ui;
 pub mod wasm;
+pub mod whereis;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -70,6 +74,8 @@ pub fn analyze_file(path: &Path) -> Result<ir::Model> {
             member: None,
             scan_prologues: false,
             max_insns: 100_000,
+            measure: false,
+            locate: false,
         },
         jobs: 1,
         timeout: Duration::from_secs(120),

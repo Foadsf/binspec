@@ -1,10 +1,14 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, capture, diff, emit, engine, ir, mcp, parse_number, redact, sha256, specs, system};
+use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, profile, redact, sha256, specs, stats, system, whereis};
 use clap::{Parser, ValueEnum};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+
+#[cfg(not(target_vendor = "apple"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Turn any binary into a deterministic specification of its architecture and algorithms.
 ///
@@ -113,6 +117,24 @@ struct Cli {
     #[arg(long)]
     redact_secrets: bool,
 
+    /// Tell what is at an address: 0x140026cf3, program.exe+0x26cf3, +0x26cf3 or main+0x1a.
+    /// With "-", read a stack trace from standard input; can be repeated
+    #[arg(long = "where", value_name = "ADDRESS", conflicts_with_all = ["output_dir", "diff", "links"])]
+    places: Vec<String>,
+
+    /// Look for code that wastes time or loses precision, instead of writing a specification
+    #[arg(long, conflicts_with_all = ["output_dir", "diff", "links", "places", "data"])]
+    bottlenecks: bool,
+
+    /// Like --bottlenecks, and show where the time went according to a profiler: the output of
+    /// 'perf script', folded stacks, or addresses with a count; "-" reads standard input
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["output_dir", "diff", "links", "places", "data"])]
+    profile: Option<PathBuf>,
+
+    /// Where the program started in memory, for --where and --profile with addresses of a running process
+    #[arg(long, value_name = "ADDRESS", value_parser = parse_number)]
+    loaded_at: Option<u64>,
+
     /// Fuse a live appsurface/surfacekit UI capture JSON snapshot into the extracted UI/UX model
     #[arg(long, value_name = "FILE")]
     ui_capture: Option<PathBuf>,
@@ -148,6 +170,10 @@ struct Cli {
     /// Do not show progress
     #[arg(short, long)]
     quiet: bool,
+
+    /// Report on standard error where the time went
+    #[arg(long)]
+    stats: bool,
 
     /// List the supported processors
     #[arg(long)]
@@ -251,6 +277,49 @@ fn run() -> Result<()> {
     if cli.mcp {
         return mcp::serve_stdio();
     }
+    let started = std::time::Instant::now();
+    if cli.stats {
+        stats::enable();
+    }
+    let done = |r: Result<()>| {
+        if let Some(text) = stats::report(started.elapsed()) {
+            eprint!("{text}");
+        }
+        r
+    };
+    let mut frames = Vec::new();
+    for place in &cli.places {
+        if place == "-" {
+            let mut trace = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut trace).context("cannot read the stack trace from standard input")?;
+            frames.extend(whereis::read_trace(&String::from_utf8_lossy(&trace)));
+        } else {
+            frames.push(whereis::read_place(place).map_err(|e| anyhow::anyhow!("--where: {e}"))?);
+        }
+    }
+    if frames.is_empty() && !cli.places.is_empty() {
+        anyhow::bail!("standard input has no line with an address of a stack frame");
+    }
+    if cli.loaded_at.is_some() && cli.places.is_empty() && cli.profile.is_none() {
+        anyhow::bail!("--loaded-at needs --where or --profile");
+    }
+    let samples = match cli.profile.as_deref() {
+        None => None,
+        Some(p) => {
+            let mut raw = Vec::new();
+            if p == Path::new("-") {
+                std::io::stdin().lock().read_to_end(&mut raw).context("cannot read the profile from standard input")?;
+            } else {
+                raw = std::fs::read(p).with_context(|| format!("cannot read '{}'", p.display()))?;
+            }
+            Some(profile::read(&String::from_utf8_lossy(&raw)).with_context(|| format!("cannot use the profile '{}'", p.display()))?)
+        }
+    };
+    let bottlenecks = cli.bottlenecks || samples.is_some();
+    if bottlenecks && cli.detail == Detail::Interface {
+        anyhow::bail!("--detail interface leaves out the algorithms, which --bottlenecks and --profile are about");
+    }
+    let locate = !cli.places.is_empty() || bottlenecks;
     let path = cli.binary.unwrap();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     let jobs = cli.jobs.unwrap_or(cores).max(1);
@@ -283,6 +352,7 @@ fn run() -> Result<()> {
                 redact_secrets: cli.redact_secrets,
                 ui_capture_sha256: cli.ui_capture.as_deref().and_then(cache::file_sha256),
                 har_sha256: cli.har.as_deref().and_then(cache::file_sha256),
+                locate,
             }
             .digest()
         });
@@ -307,6 +377,8 @@ fn run() -> Result<()> {
                 member: cli.member.clone(),
                 scan_prologues: cli.scan_prologues,
                 max_insns: cli.max_instructions,
+                measure: cli.stats,
+                locate,
             },
             jobs,
             timeout,
@@ -340,6 +412,42 @@ fn run() -> Result<()> {
         Ok(model)
     };
     let model = build_model(&path, cli.pdb.as_deref(), cli.dsym.as_deref())?;
+    if locate {
+        let data = std::fs::read(&path).with_context(|| format!("cannot read '{}'", path.display()))?;
+        let file = whereis::File {
+            data: &data,
+            path: &text(&path)?,
+            options: image::LoadOptions {
+                arch: cli.arch.as_deref(),
+                base: cli.base,
+                entries: &cli.entries,
+                slice: cli.slice.as_deref(),
+                member: cli.member.as_deref(),
+                scan_prologues: cli.scan_prologues,
+            },
+            pdb: cli.pdb.as_deref().and_then(Path::to_str),
+            dsym: cli.dsym.as_deref().and_then(Path::to_str),
+            loaded_at: cli.loaded_at,
+        };
+        let out = if bottlenecks {
+            let report = profile::report(&model, &file, samples)?;
+            match cli.format {
+                Format::Json => serde_json::to_string_pretty(&report)? + "\n",
+                Format::Sarif => emit::sarif::render_bottlenecks(&report),
+                _ => profile::render(&report),
+            }
+        } else {
+            let places = whereis::find(&model, &file, &frames)?;
+            match cli.format {
+                Format::Json => serde_json::to_string_pretty(&places)? + "\n",
+                _ => whereis::render(&places),
+            }
+        };
+        return done(match cli.output {
+            Some(p) => write_file(&p, &out),
+            None => print(&out),
+        });
+    }
     if !cli.links.is_empty() {
         let mut owned_models: Vec<(String, ir::Model)> = Vec::with_capacity(1 + cli.links.len());
         let primary_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("primary").to_string();
@@ -416,13 +524,16 @@ fn run() -> Result<()> {
             write_file(&dir.join(format!("{stem}.slint")), &render(&model, Format::Slint)?)?;
             write_file(&dir.join(format!("{stem}.qml")), &render(&model, Format::Qml)?)?;
         }
-        return Ok(());
+        return done(Ok(()));
     }
-    let out = render(&model, cli.format)?;
-    match cli.output {
+    let out = {
+        let _t = stats::phase("write output");
+        render(&model, cli.format)?
+    };
+    done(match cli.output {
         Some(p) => write_file(&p, &out),
         None => print(&out),
-    }
+    })
 }
 
 fn main() -> ExitCode {

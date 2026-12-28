@@ -32,6 +32,8 @@ ghidra = root / "vendor/ghidra"
 add("Ghidra decompiler and processor specifications 12.2, https://github.com/NationalSecurityAgency/ghidra (Apache-2.0)", (ghidra / "LICENSE").read_text("utf-8") + "\n\n" + (ghidra / "NOTICE").read_text("utf-8"))
 zlib = (ghidra / "zlib/zlib.h").read_text("utf-8")
 add("zlib, https://zlib.net (Zlib)", zlib[zlib.index("/*") + 2 : zlib.index("*/")])
+allocator = next(pathlib.Path(p["manifest_path"]).parent for p in meta["packages"] if p["name"] == "libmimalloc-sys")
+add("mimalloc, https://github.com/microsoft/mimalloc (MIT)", sorted(allocator.glob("c_src/**/LICENSE"))[0].read_text("utf-8"))
 missing = []
 for i in sorted(seen, key=lambda i: (packages[i]["name"], packages[i]["version"])):
     p = packages[i]

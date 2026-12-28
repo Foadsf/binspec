@@ -416,7 +416,7 @@ fn extract_embedded_zlib_markup(data: &[u8], out: &mut ContainerUiResult) {
     }
     // Look for Qt RCC `qCompress` framing (`u32be uncomp_len` in 32..=512 KiB immediately followed
     // by a valid zlib header `0x78 0x9c`/`0x78 0xda`/`0x78 0x01`) or standalone `qres` magic.
-    if let Some(qpos) = data.windows(4).position(|w| w == b"qres") {
+    if let Some(qpos) = memchr::memmem::find(data, b"qres") {
         if qpos > 0 {
             extract_qres_container(&data[qpos..], out);
         }
@@ -494,7 +494,7 @@ fn extract_nib_archives(data: &[u8], out: &mut ContainerUiResult) {
     let mut start = 0usize;
     let mut idx = 0usize;
     while idx < 8 {
-        let Some(rel) = data[start..].windows(magic.len()).position(|w| w == magic) else { break };
+        let Some(rel) = memchr::memmem::find(&data[start..], magic) else { break };
         let base = start + rel;
         let slice = &data[base..];
         if slice.len() >= 50 {
@@ -643,7 +643,9 @@ fn xaml_control_role(name: &str) -> Option<&'static str> {
 
 fn extract_xbf_and_baml(data: &[u8], out: &mut ContainerUiResult) {
     // WinUI / UWP XBF binary XAML (`XBF\0`)
-    if let Some(pos) = data.windows(4).position(|w| w == b"XBF\0") {
+    // The magic alone also occurs in programs that look for it, so the version must follow it.
+    let is_xbf = |at: usize| matches!(r32le(data, at + 4), Some(1 | 2)) && r32le(data, at + 8).is_some_and(|minor| minor <= 16);
+    if let Some(pos) = memchr::memmem::find_iter(data, b"XBF\0").find(|&at| is_xbf(at)) {
         let slice = &data[pos..data.len().min(pos + 256 * 1024)];
         let tokens = extract_utf16le_tokens(slice);
         let mut widgets = Vec::new();
@@ -685,8 +687,9 @@ fn extract_xbf_and_baml(data: &[u8], out: &mut ContainerUiResult) {
         }
     }
 
-    // .NET WPF BAML marker (`MSBAML` or `.baml` inside a CLR PE)
-    let has_baml = data.windows(6).any(|w| w == b"MSBAML") || (data.windows(4).any(|w| w == b"BSJB") && data.windows(5).any(|w| w == b".baml"));
+    // .NET WPF BAML: the length-prefixed UTF-16 signature, or `.baml` resource names in a CLR PE
+    let has_baml = memchr::memmem::find(data, b"\x0c\0\0\0M\0S\0B\0A\0M\0L\0").is_some()
+        || (memchr::memmem::find(data, b".baml").is_some() && crate::dotnet::is_dotnet_pe(data));
     if has_baml {
         out.frameworks.insert("WPF/BAML".into());
         out.observability_notes.push("compiled_xaml_baml: .NET compiled BAML resource detected (partial static recovery)".into());

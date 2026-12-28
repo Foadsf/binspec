@@ -5,14 +5,35 @@ Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user
 - **Delphi, C++Builder and Lazarus forms**: reads binary DFM, FMX and LFM (`TPF0`) resources into the same UI model as dialogs, so every output format has the forms with their nested components, captions, bounds, states, lists, tab order, fonts, colours, menus with shortcuts, and event handlers. Frames and inherited forms are completed from the forms they derive from, and captions, shortcuts and handlers from linked actions. A form that cannot be read makes the UI observability `partial`, with the reason.
 - **Delphi class tables**: classes with ancestor, unit, size and fields; published, virtual and message methods; and from Delphi 2010 on the parameters and results that the extended type information records. They name functions (`TForm1.Button1Click`), find functions that nothing calls directly, and link form events to code addresses.
 - **Delphi `register` convention**: 32-bit Delphi code is decompiled with parameters in EAX, EDX and ECX, the others on the stack that the called function cleans up, and results in EAX, EDX:EAX or ST0. Code after `try ... finally` is no longer lost, and the records of exception handlers and the loops that clear local variables no longer hide what is on the stack. Functions are also found through direct calls and relocations. Programs of other compilers keep their conventions.
-- **Memory limit per worker**: a function on which the decompiler never stops allocating is reported as failed after 2 GB instead of filling the memory of the computer until the time limit. The time limit no longer includes the start of a replacement worker.
+- **Memory limit per worker**: a function on which the decompiler never stops allocating is reported as failed after about 3 GB instead of filling the memory of the computer until the time limit. The time limit no longer includes the start of a replacement worker.
 - **Fixed**: a section of a PE file that says only that it can be written, such as `.bss` of Delphi, was taken for constant data. Every variable in it counted as zero, and the code that depends on another value was left out.
-- **Fixed**: the output for large programs could differ from run to run, mostly in types and casts. A function that was being read while something new about its callees became known was not read again, and the types found in one function changed how its callers were read by the same worker.
-- **Fixed**: a string that ends in `Basic `, `Bearer ` or `token ` no longer crashes the search for secrets, which left the user without any output.
 - **Fixed**: functions with very deeply nested expressions were reported as failed with an unreadable answer.
 - **Time**: far more functions are found, so a complete run on a large Delphi program takes minutes instead of seconds (about 20 minutes for 12 MB on four cores). `--function` reads only what one function needs.
 - **Limits**: code in `except` blocks is not followed; calls of virtual methods without other parameters do not show the object; functions without type information, among them those of the run-time library, have no names; a few very large functions reach the time limit, and a few others make the decompiler crash (both are reported as failed); 64-bit Delphi programs get classes, names and forms but no declared signatures; C++Builder code keeps the C++ convention except for methods whose type information says otherwise; class tables of Free Pascal are not read, only its forms.
 
+### Highlights in v0.9.0
+
+binspec now also helps to find out why a program crashes, is slow, or calculates imprecisely, even without its source or symbols.
+
+- **`--where`: what is at this address?** It takes addresses or a whole stack trace from WinDbg, Visual Studio, gdb, lldb, glibc, AddressSanitizer, systemd, macOS or Android, and names the function, its callers, the source line if there is debug information, and the recovered statement.
+- **`--bottlenecks`: slow and imprecise code.** 15 rules look for patterns such as measuring the same text in every round of a loop, transferring single bytes, adding up in 32 bits, steps of 0.1, or integer divisions that drop a fraction. Each finding says why and what is better. Findings are hints; the rules were adjusted on ten common Linux programs to rather miss something than report what is fine.
+- **`--profile`: where did the time go?** It puts the samples of `perf script`, folded stacks, or lists of addresses with counts onto functions and statements, also for programs without symbols, and ranks the findings by measured time.
+- All three write text or `-f json`, the last two also `-f sarif`. The specifications themselves do not change.
+
+A profiler cannot measure precision, so findings about it only say where digits can get lost. The [README](https://github.com/Foadsf/binspec#where-does-the-time-go) has the details and limits.
+
+### Fixes and speed in v0.8.1
+
+This version was made by running binspec on its own executables. It is a recommended update for everybody who uses v0.8.0.
+
+- **A crash of the whole analysis is fixed**: it happened on any program with a text that ends in `Bearer ` or a similar prefix.
+- **The output no longer depends on the number of workers or on the cache**: `-j 1` and `-j 4` could give different specifications for the same file, and so could `--cache-dir`. Ten programs now give the same output with 1, 4 and 7 workers.
+- **Fewer false findings**: search patterns inside a program are no longer reported as its own user interface, protocols, ciphers or credentials. Ciphers are recognised by their complete tables; short constants are marked as a hint only. An empty `--ui-capture` no longer counts as an observed user interface.
+- **Jump tables**: code behind them now counts in the instructions and the complexity of a function, and a case that jumps to another function no longer pulls that function in.
+- **Parameters**: functions that save all argument registers are no longer declared with 6 to 15 parameters. On the Linux executable of binspec, compared with its debug information (4,643 C++ functions), the exact parameter count rose from 74.9 % to 83.1 %, and wrong counts fell from 10.6 % to 1.9 %; the rest differ by one hidden parameter.
+- **Speed**: about 30 to 50 % less processor time on the same files. The 13,000 functions of the Linux executable take 34 to 39 minutes on four cores instead of 56 or more. A few functions of more than 60 KB still take most of that time.
+- **`--stats`** reports where the time went: phases, repeated readings and the slowest functions.
+- The licence list is complete again.
 ### Highlights in v0.8.0
 
 - **Native pure-Rust JVM (`.class`/`.jar`) and .NET PE/CLR (`BSJB` / CIL) bytecode lifters**: parses Java class constant pools, inheritance, fields, method descriptors, and JVM bytecode (`.class` and `.jar`), and parses ECMA-335 `.NET` PE CLI headers, `#~`/`#Strings`/`#US`/`#Blob` streams, `TypeDef`/`Field`/`MethodDef` tables, and Tiny/Fat CIL method bodies directly into `ir::Model` (SysML v2, PlantUML, Mermaid, DOT, HTML, C pseudocode, JSON) with zero external runtimes.
@@ -53,6 +74,6 @@ $ chmod +x binspec-linux-x86_64
 $ ./binspec-linux-x86_64 PROGRAM -o program.sysml
 ```
 
-Every Windows, Linux and FreeBSD file passed the same test on its own system and processor (Linux other than x86 in emulation): five programs analysed, and the output identical to the reference byte for byte. The macOS file is cross-built and signed on Linux, where its structure, libraries and signature are checked; the [mac-check](https://github.com/Foadsf/binspec/actions/workflows/mac-check.yml) workflow runs the same test on real Macs. The executables are not signed by a paid certificate, so Windows SmartScreen or macOS Gatekeeper may ask; for macOS, `xattr -d com.apple.quarantine binspec-macos-universal` settles it. `SHA256SUMS` has the checksums.
+Every Windows, Linux and FreeBSD file passed the same test on its own system and processor (Linux other than x86 in emulation): five programs analysed, and the output identical to the reference byte for byte. The macOS file is cross-built and signed on Linux, where its structure, libraries and signature are checked; the [mac-check](https://github.com/Foadsf/binspec/actions/workflows/mac-check.yml) workflow can run the same test on real Macs, but it has not been run for this version. The executables are not signed by a paid certificate, so Windows SmartScreen or macOS Gatekeeper may ask; for macOS, `xattr -d com.apple.quarantine binspec-macos-universal` settles it. `SHA256SUMS` has the checksums.
 
 The [README](https://github.com/Foadsf/binspec#how-far-to-trust-it) says what the tool cannot recover.

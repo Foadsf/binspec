@@ -61,6 +61,7 @@ impl ServerState {
                     redact_secrets,
                     ui_capture_sha256: None,
                     har_sha256: None,
+                    locate: false,
                 }
                 .digest()
             });
@@ -95,6 +96,8 @@ impl ServerState {
                     member: None,
                     scan_prologues: false,
                     max_insns: 100_000,
+                    measure: false,
+                    locate: false,
                 },
                 jobs: cores.max(1),
                 timeout: Duration::from_secs(120),

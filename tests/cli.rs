@@ -85,6 +85,53 @@ fn output_does_not_depend_on_scheduling() {
     }
 }
 
+/// Repeats every reading in a new worker; what the first one read before must not matter.
+#[test]
+fn nothing_survives_in_a_worker() {
+    for name in ["sample.x86_64-windows-gnu", "sample.arm-linux-gnueabihf"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_binspec"))
+            .arg(fixture(name))
+            .args(["-q", "-f", "json", "-j", "2"])
+            .env("BINSPEC_CHECK", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && !said.contains("not the same"), "{name}: {said}");
+        let o = Command::new(env!("CARGO_BIN_EXE_binspec"))
+            .arg(fixture(name))
+            .args(["-q", "--where", "main", "-j", "2"])
+            .env("BINSPEC_CHECK", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(!said.contains("not the same"), "{name}, with places: {said}");
+    }
+}
+
+#[test]
+fn a_kept_reading_gives_the_same_specification() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("kept_{}", std::process::id()));
+    let kept = ["--cache-dir", dir.to_str().unwrap()];
+    for name in ["sample.x86_64-linux-gnu", "sample.arm-linux-gnueabihf", "forward.aarch64-linux-gnu", "sample.riscv64-linux-gnu"] {
+        let f = fixture(name);
+        // The whole model is found again with the same options, single functions with others.
+        let first = text(&f, &[&kept[..], &["-f", "json"]].concat());
+        let again = text(&f, &[&kept[..], &["-f", "json", "--redact-secrets"]].concat());
+        assert_eq!(first, text(&f, &["-f", "json"]), "{name}");
+        assert_eq!(again, text(&f, &["-f", "json", "--redact-secrets"]), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn text_that_only_looks_like_the_start_of_a_secret_does_no_harm() {
+    for (i, s) in ["Authorization: Bearer ", "header Bearer \u{e9}t\u{e9}", "Basic \u{1f600}", "?token=\u{e9}", "password="].iter().enumerate() {
+        let f = temporary(&format!("prefix{i}"), format!("{s}\0some more text here\0").as_bytes());
+        for args in [&["-f", "json"][..], &["-f", "sysml", "--redact-secrets"]] {
+            text(&f, args);
+        }
+    }
+}
 #[test]
 fn unoptimised_switch_is_a_switch() {
     let c = text(&fixture("unoptimised.x86_64-linux-gnu"), &["-f", "c", "--function", "describe"]);
@@ -600,7 +647,19 @@ fn jvm_security_protocols_and_incremental_cache() {
 
     // 3. Crypto + PEM + Protobuf protocol artifact extraction into JSON, SysML, and HTML.
     let mut pblob = Vec::new();
-    pblob.extend_from_slice(&[0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76]);
+    // The complete S-box of AES, from its definition; the first bytes alone prove nothing.
+    let mut sbox = [0x63u8; 256];
+    let (mut p, mut q) = (1u8, 1u8);
+    for _ in 0..255 {
+        p ^= (p << 1) ^ if p & 0x80 != 0 { 0x1b } else { 0 };
+        q ^= q << 1;
+        q ^= q << 2;
+        q ^= q << 4;
+        q ^= if q & 0x80 != 0 { 0x09 } else { 0 };
+        sbox[p as usize] = 0x63 ^ q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4);
+    }
+    assert!(json(&temporary("proto_prefix.bin", &sbox[..16]), &[])["protocols"].is_null());
+    pblob.extend_from_slice(&sbox);
     pblob.extend_from_slice(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
     let pfile = temporary("proto_crypto.bin", &pblob);
     let pm = json(&pfile, &[]);
@@ -610,4 +669,315 @@ fn jvm_security_protocols_and_incremental_cache() {
     assert!(psysml.contains("part def ProtocolArtifacts"), "{psysml}");
     let phtml = text(&pfile, &["-f", "html"]);
     assert!(phtml.contains("tab-sec") && phtml.contains("AES"), "{phtml}");
+}
+
+/// What `--where` says about addresses, or about a stack trace on standard input.
+fn places(file: &Path, args: &[&str], trace: &str) -> Vec<Value> {
+    let o = with_input(file, &[args, &["-q", "-f", "json"]].concat(), trace);
+    assert!(o.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+fn with_input(file: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_binspec"));
+    let mut c = c.arg(file).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // It may stop before it has read everything.
+    let _ = c.stdin.take().unwrap().write_all(input.as_bytes());
+    c.wait_with_output().unwrap()
+}
+
+// The addresses, lines and calls that these tests expect are those of objdump and llvm-pdbutil.
+#[test]
+fn where_finds_functions_and_lines_with_dwarf() {
+    let f = fixture("unoptimised.x86_64-linux-gnu");
+    // The call of malloc, the same one as a distance from the file and from the function, one of
+    // strncpy, and the middle of a condition.
+    let asked = ["0x1001964", "unoptimised.x86_64-linux-gnu+0x1964", "insert+0x14", "+0x19b5", "0x1001a27"];
+    let args: Vec<&str> = asked.iter().flat_map(|a| ["--where", a]).collect();
+    let found = places(&f, &args, "");
+    assert_eq!(found.len(), asked.len());
+    for (p, (address, name, offset, line)) in found.iter().zip([
+        ("0x1001964", "insert", 0x14, 30),
+        ("0x1001964", "insert", 0x14, 30),
+        ("0x1001964", "insert", 0x14, 30),
+        ("0x10019b5", "insert", 0x65, 36),
+        ("0x1001a27", "find", 0x27, 47),
+    ]) {
+        assert_eq!(
+            (p["address"].as_str(), p["function"]["name"].as_str(), p["function"]["offset"].as_u64()),
+            (Some(address), Some(name), Some(offset)),
+            "{p}"
+        );
+        assert!(p["source"].as_str().unwrap().ends_with(&format!("sample.c:{line}")), "{p}");
+        assert_eq!(p["function"]["callers"], serde_json::json!(["main"]), "{p}");
+        assert_eq!(p["after_call"], false);
+    }
+    assert!(found[0]["statement"]["text"].as_str().unwrap().contains("malloc("), "{}", found[0]);
+    assert!(found[3]["statement"]["text"].as_str().unwrap().contains("strncpy("), "{}", found[3]);
+    // A callback has no caller, but someone passes it on.
+    let callback = places(&f, &["--where", "by_value"], "");
+    assert_eq!(callback[0]["function"]["address_used_by"], serde_json::json!(["main"]), "{}", callback[0]);
+    assert!(callback[0]["source"].is_null() && callback[0]["note"].is_string());
+
+    let shown = text(&f, &["--where", "0x1001964"]);
+    assert!(shown.starts_with("0x1001964 insert + 0x14\n") && shown.contains("sample.c:30\n") && shown.contains("called by:  main\n"), "{shown}");
+}
+
+#[test]
+fn where_reads_a_windows_stack_trace_with_pdb() {
+    let pdb = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdb/pdb_sample.pdb");
+    let f = temporary("My-App.exe", &std::fs::read(fixture("pdb_sample.x86_64-windows-msvc")).unwrap());
+    // As WinDbg prints it: the program is not where the file says, and the name has other characters.
+    let trace = " # Child-SP          RetAddr               Call Site\n\
+        00 000000e1`2d8ff6c0 00007ff6`1c3a1061     My_App!compute+0x1b [C:\\src\\pdb_sample.c @ 25] \n\
+        01 000000e1`2d8ff6e0 00007ffb`0a2b7614     My_App+0x1061\n\
+        02 000000e1`2d8ff720 00007ffb`0b5226b1     KERNEL32!BaseThreadInitThunk+0x14\n";
+    let found = places(&f, &["--pdb", pdb.to_str().unwrap(), "--where", "-"], trace);
+    assert_eq!(found.len(), 3);
+    assert_eq!((found[0]["address"].as_str(), found[0]["after_call"].as_bool()), (Some("0x14000101b"), Some(false)));
+    assert!(found[0]["source"].as_str().unwrap().ends_with("pdb_sample.c:25"), "{}", found[0]);
+    // The call is on line 32, and it returns to what still belongs to it.
+    assert_eq!((found[1]["address"].as_str(), found[1]["after_call"].as_bool()), (Some("0x140001061"), Some(true)));
+    assert_eq!((found[1]["function"]["name"].as_str(), found[1]["function"]["offset"].as_u64()), (Some("mainCRTStartup"), Some(0x31)));
+    assert!(found[1]["source"].as_str().unwrap().ends_with("pdb_sample.c:32"), "{}", found[1]);
+    assert!(found[1]["statement"]["text"].as_str().unwrap().contains("compute("), "{}", found[1]);
+    assert_eq!(found[2]["note"], "in another file, 'KERNEL32'");
+    assert!(found[2]["address"].is_null());
+
+    // Addresses of the running process need the place where it was loaded.
+    let at = ["--where", "0x7ff61c3a1061"];
+    let o = run(&f, &at);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--loaded-at"));
+    let moved = places(&f, &[&at[..], &["--loaded-at", "0x7ff61c3a0000"]].concat(), "");
+    assert_eq!((moved[0]["address"].as_str(), moved[0]["function"]["offset"].as_u64()), (Some("0x140001061"), Some(0x31)));
+}
+
+#[test]
+fn where_finds_the_call_in_stripped_programs() {
+    // Where a call returns to, the function around it, and the call itself.
+    for (name, returns_to, function, call) in [
+        ("x86_64-linux-gnu", 0x1001f2c_u64, "main", "fn_1001cf0("),
+        // These never return: what follows is not part of the function, on ARM64 it is another one.
+        ("x86_64-linux-gnu", 0x1001d7e, "fn_1001cf0", "exit(3)"),
+        ("aarch64-linux-gnu", 0x1010d30, "fn_1010c98", "exit(3)"),
+        ("aarch64-linux-gnu", 0x1010e9c, "main", "fn_1010c98("),
+        ("arm-linux-gnueabihf", 0x20b34, "main", "fn_2093c("),
+        ("riscv64-linux-gnu", 0x1001ee8, "main", "strlen("),
+        // The instruction behind the jump still runs before the call.
+        ("mips-linux-gnueabi", 0x20f28, "main", "fn_20bd8("),
+        ("x86_64-windows-gnu", 0x1400012fb, "", "fn_1400010a0("),
+        ("aarch64-macos", 0x100001928, "", "insert("),
+    ] {
+        let f = fixture(&format!("sample.{name}"));
+        let trace = format!("#0  0x{:016x} in ?? ()\n#1  0x{returns_to:016x} in ?? ()\n", returns_to - 4);
+        let found = places(&f, &["--where", "-"], &trace);
+        let p = &found[1];
+        assert_eq!((p["address"].as_str().unwrap(), p["after_call"].as_bool()), (format!("{returns_to:#x}").as_str(), Some(true)), "{name}");
+        assert!(function.is_empty() || p["function"]["name"] == function, "{name}: {p}");
+        assert!(p["statement"]["text"].as_str().is_some_and(|t| t.contains(call)), "{name}: {p}");
+        assert!(p["source"].is_null(), "{name}: {p}");
+    }
+}
+
+#[test]
+fn where_understands_linux_traces_and_refuses_the_rest() {
+    let f = temporary("prog", &std::fs::read(fixture("sample.x86_64-linux-gnu")).unwrap());
+    let trace =
+        "Backtrace:\n./prog(+0x1d0a) [0x55d0c0001d0a]\n./prog(+0x1f2c) [0x55d0c0001f2c]\n/lib/libc.so.6(__libc_start_main+0xf3) [0x7f7a00000083]\n";
+    let one = with_input(&f, &["--where", "-", "-j", "1"], trace);
+    let shown = String::from_utf8_lossy(&one.stdout).into_owned();
+    assert!(
+        shown.contains("0x1001d0a fn_1001cf0 + 0x1a\n")
+            && shown.contains("0x1001f2c main + 0x8c\n")
+            && shown.contains("in another file, '/lib/libc.so.6'"),
+        "{shown}"
+    );
+    assert_eq!(one.stdout, with_input(&f, &["--where", "-", "-j", "7"], trace).stdout);
+
+    let refused = |args: &[&str], input: &str, why: &str| {
+        let o = with_input(&f, args, input);
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && o.stdout.is_empty() && said.contains(why), "{args:?}: {said}");
+    };
+    refused(&["--where", "1234"], "", "is not an address");
+    refused(&["--where", "-"], "Segmentation fault\n", "no line with an address");
+    refused(&["--where", "other.so+0x1d0a"], "", "only in 'other.so'");
+    refused(&["--where", "+0x99999999"], "", "the file ends before");
+    refused(&["--where", "nobody"], "", "no function called 'nobody'");
+    refused(&["--loaded-at", "0x1000"], "", "--where");
+    // Data is not in a function, but it is somewhere.
+    let o = text(&f, &["--where", "0x1000800"]);
+    assert!(o.contains("in section .") && o.contains("no function was found"), "{o}");
+}
+
+/// Noting where statements come from must not change what they say, for any reading.
+#[test]
+fn locating_statements_does_not_change_them() {
+    use binspec::{analyze, engine, ir};
+    let model = |file: &Path, locate: bool| {
+        let data = std::fs::read(file).unwrap();
+        let job = engine::Job {
+            path: file.to_str().unwrap().into(),
+            pdb: None,
+            dsym: None,
+            svd: None,
+            snapshot: None,
+            in_process: true,
+            sha256: binspec::sha256(&data),
+            arch: None,
+            base: 0,
+            entries: Vec::new(),
+            slice: None,
+            member: None,
+            scan_prologues: false,
+            max_insns: 100_000,
+            measure: false,
+            locate,
+        };
+        let options = analyze::Options {
+            job,
+            jobs: 1,
+            timeout: std::time::Duration::from_secs(120),
+            max_functions: usize::MAX,
+            only: Vec::new(),
+            interface_only: false,
+            data_only: false,
+            skip_runtime: false,
+            bundle: false,
+            fn_cache_dir: None,
+            quiet: true,
+        };
+        analyze::analyze(&data, &options).unwrap()
+    };
+    for name in ["unoptimised.x86_64-linux-gnu", "sample.x86_64-windows-gnu", "sample.mips-linux-gnueabi", "forward.riscv64-linux-gnu"] {
+        let f = fixture(name);
+        let mut located = model(&f, true);
+        let map = std::mem::take(&mut located.code_map);
+        assert_eq!(serde_json::to_string(&located).unwrap(), serde_json::to_string(&model(&f, false)).unwrap(), "{name}");
+        assert_eq!(map.len(), located.functions.len(), "{name}");
+        for (c, g) in map.iter().zip(&located.functions) {
+            assert_eq!(c.function, g.address);
+            assert!(c.statements.iter().all(|s| ir::statement(&g.body, s.1).is_some()), "{name} {}", g.name);
+            assert!(g.recovery != "complete" || !c.statements.is_empty(), "{name} {}: nothing located", g.name);
+        }
+    }
+}
+
+/// The rules that `--bottlenecks` finds, by function.
+fn rules(file: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut found = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for f in json(file, &["-q", "--bottlenecks"])["findings"].as_array().unwrap() {
+        found.entry(f["function"].as_str().unwrap().into()).or_default().push(f["rule"].as_str().unwrap().into());
+    }
+    found
+}
+
+#[test]
+fn bottlenecks_are_found_and_the_better_versions_are_not() {
+    // Function by function what tests/programs/bottlenecks.c is meant to do wrong.
+    let expected: std::collections::BTreeMap<String, Vec<String>> = [
+        ("bad_length", "BSTIME001"),
+        ("bad_append", "BSTIME003"),
+        ("bad_blocks", "BSTIME004"),
+        ("bad_transfer", "BSTIME005"),
+        ("bad_flush", "BSTIME006"),
+        ("bad_scale", "BSTIME007"),
+        ("bad_sum", "BSNUM001"),
+        ("bad_steps", "BSNUM002"),
+        ("bad_ratio", "BSNUM003"),
+        ("bad_percent", "BSNUM004"),
+        ("bad_same", "BSNUM005"),
+        ("bad_growth", "BSNUM006"),
+        ("bad_logarithm", "BSNUM006"),
+        ("bad_narrow", "BSNUM007"),
+        ("bad_time", "BSNUM008"),
+    ]
+    .into_iter()
+    .map(|(f, r)| (f.to_string(), vec![r.to_string()]))
+    .collect();
+    for name in ["bottlenecks.x86_64-linux-gnu", "bottlenecks.aarch64-linux-gnu"] {
+        let mut found = rules(&fixture(name));
+        // Two transfers of one byte each: in and out.
+        found.entry("bad_transfer".into()).or_default().dedup();
+        let wrong: Vec<&String> = expected.keys().chain(found.keys()).filter(|f| expected.get(*f) != found.get(*f)).collect();
+        let shown: String = wrong.iter().map(|w| text(&fixture(name), &["-q", "-f", "c", "--function", w])).collect();
+        assert!(wrong.is_empty(), "{name}: {wrong:?} should have {expected:?}, not {found:?}\n{shown}");
+    }
+}
+
+#[test]
+fn a_harmless_program_has_no_bottlenecks() {
+    for (name, ..) in SAMPLES {
+        let f = fixture(&format!("sample.{name}"));
+        let o = run(&f, &["-q", "--bottlenecks", "-f", "json"]);
+        if o.status.success() {
+            let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+            assert_eq!(r["findings"], serde_json::json!([]), "{name}");
+        } else {
+            assert!(String::from_utf8_lossy(&o.stderr).contains("no algorithm was recovered"), "{name}");
+        }
+    }
+}
+
+// The addresses, lines and file positions here are those of llvm-objdump and llvm-symbolizer.
+#[test]
+fn a_profile_shows_where_the_time_went() {
+    let f = fixture("bottlenecks.x86_64-linux-gnu");
+    // Loaded at 0x7f0000000000. 70 of 100 in strcat for bad_append, 20 in the loop of bad_sum, 5 in
+    // the kernel, and 5 in a function that calls itself.
+    let trace = "p 9 1.000001: PERF_RECORD_MMAP2 9/9: [0x7f0000001000(0x2000) @ 0 08:01 1 2]: r--p /lib/bottlenecks.x86_64-linux-gnu\n\
+        p 9 1.000001: PERF_RECORD_MMAP2 9/9: [0x7f0000001000(0x2000) @ 0x0 08:01 1 2]: r-xp /lib/other.so\n\
+        p 9 1.000001: PERF_RECORD_MMAP2 9/9: [0x7f0000002000(0x1000) @ 0x1000 08:01 1 2]: r-xp /lib/bottlenecks.x86_64-linux-gnu\n\
+        p 9 1.100000:         70 cycles:u: \n\t7f1100000010 __strcat_avx2+0x10 (/lib/libc.so.6)\n\t7f000000205c [unknown] (/lib/bottlenecks.x86_64-linux-gnu)\n\t401000 main+0x5 (/tmp/p)\n\n\
+        p 9 1.200000:         20 cycles:u: \n\t7f00000022c5 bad_sum+0x15 (/lib/bottlenecks.x86_64-linux-gnu)\n\n\
+        p 9 1.300000:          5 cycles:u: \n\tffffffff81000000 work+0x5 ([kernel.kallsyms])\n\n\
+        p 9 1.400000:          5 cycles:u: \n\t7f0000002050 bad_append+0x20 (/lib/bottlenecks.x86_64-linux-gnu)\n\t7f000000205c bad_append+0x2c (/lib/bottlenecks.x86_64-linux-gnu)\n\n\
+        p 9 1.500000:       9999 cache-misses:u: \n";
+    let given = temporary("profile.txt", trace.as_bytes());
+    let r = json(&f, &["-q", "--profile", given.to_str().unwrap()]);
+    let m = &r["measured"];
+    assert_eq!((m["event"].as_str(), m["samples"].as_u64(), m["weight"].as_u64()), (Some("cycles"), Some(4), Some(100)), "{m}");
+    assert_eq!((m["own"].as_f64(), m["total"].as_f64(), m["unknown"].as_f64()), (Some(25.0), Some(95.0), Some(0.0)), "{m}");
+    assert_eq!(m["elsewhere"], serde_json::json!([{"name": "libc.so.6", "own": 70.0}, {"name": "kernel.kallsyms", "own": 5.0}]));
+    let hot = m["functions"].as_array().unwrap();
+    let costs: Vec<_> = hot.iter().map(|f| (f["name"].as_str().unwrap(), f["own"].as_f64().unwrap(), f["total"].as_f64().unwrap())).collect();
+    assert_eq!(costs, [("bad_sum", 20.0, 20.0), ("bad_append", 5.0, 75.0)]);
+    let append = hot[1]["statements"].as_array().unwrap().iter().find(|s| s["text"].as_str().unwrap().contains("strcat(")).unwrap();
+    assert!(
+        append["total"].as_f64().unwrap() >= 70.0 && append["loop_depth"] == 1 && append["source"].as_str().unwrap().ends_with("bottlenecks.c:50"),
+        "{append}"
+    );
+    // What costs most comes first, and what never ran is still there.
+    let first = &r["findings"][0];
+    assert_eq!((first["rule"].as_str(), first["function_total"].as_f64()), (Some("BSTIME003"), Some(75.0)), "{first}");
+    assert_eq!(r["findings"][1]["function"], "bad_sum");
+    assert!(r["findings"].as_array().unwrap().iter().any(|f| f["function"] == "bad_time" && f["function_total"] == 0.0));
+    let shown = text(&f, &["-q", "--profile", given.to_str().unwrap()]);
+    assert!(shown.contains("4 samples of cycles") && shown.contains("cache-misses") && shown.contains("hardly matters"), "{shown}");
+
+    // The same places as a plain list, by distance from the file and from the function.
+    let o = with_input(&f, &["-q", "-f", "json", "--profile", "-"], "+0x205c 1\nbad_sum+0x15 3\n");
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((r["measured"]["functions"][0]["name"].as_str(), r["measured"]["functions"][0]["own"].as_f64()), (Some("bad_sum"), Some(75.0)));
+    assert_eq!(r["measured"]["functions"][1]["name"], "bad_append");
+    // Without callers nobody can say that something does not matter.
+    let o = with_input(&f, &["-q", "--profile", "-"], "+0x205c 1\nbad_sum+0x15 3\n");
+    let shown = String::from_utf8_lossy(&o.stdout);
+    assert!(shown.contains("without callers") && !shown.contains("hardly matters"), "{shown}");
+
+    let sarif: Value = serde_json::from_str(&text(&f, &["-q", "--bottlenecks", "-f", "sarif"])).unwrap();
+    let (rules, results) = (&sarif["runs"][0]["tool"]["driver"]["rules"], sarif["runs"][0]["results"].as_array().unwrap());
+    assert!(results.len() >= 15 && results.iter().all(|r| rules.as_array().unwrap().iter().any(|d| d["id"] == r["ruleId"])));
+
+    for (args, input, why) in [
+        (&["--profile", "-"][..], "nothing here\n", "no samples found"),
+        (&["--profile", "-"], "other.so+0x10 5\n", "only in 'other.so'"),
+        (&["--bottlenecks", "--detail", "interface"], "", "leaves out the algorithms"),
+        (&["--loaded-at", "0x1000"], "", "--where or --profile"),
+    ] {
+        let o = with_input(&f, args, input);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(why), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
 }

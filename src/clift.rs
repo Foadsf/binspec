@@ -215,6 +215,137 @@ pub fn lift_with_types(code: &str, extra: &std::collections::BTreeSet<String>) -
     Ok(Lifted { returns, parameters, locals: c.locals, body, raw: c.raw })
 }
 
+/// Marks what a line of the decompiler's text became. A label stands in front of a statement; a
+/// call stands around a condition, because no label fits before `else if` or `} while`.
+const MARK: &str = "line_at_";
+
+/// Like [`lift_with_types`], and marks the given lines for [`take_lines`].
+pub fn lift_with_lines(code: &str, extra: &std::collections::BTreeSet<String>, lines: &[(u32, Vec<u64>)]) -> Result<Lifted> {
+    if lines.is_empty() {
+        return lift_with_types(code, extra);
+    }
+    match lift_with_types(&mark_lines(code, lines), extra) {
+        Ok(l) if l.raw == 0 => Ok(l),
+        // The marks must not make anything worse.
+        marked => lift_with_types(code, extra).map(|plain| marked.ok().filter(|l| l.raw == plain.raw).unwrap_or(plain)),
+    }
+}
+
+fn mark_lines(code: &str, lines: &[(u32, Vec<u64>)]) -> String {
+    let wanted: std::collections::BTreeSet<usize> = lines.iter().map(|l| l.0 as usize).collect();
+    let mut out = String::with_capacity(code.len() + 16 * lines.len());
+    let mut inside = false;
+    for (i, line) in code.lines().enumerate() {
+        let text = line.trim_start();
+        let after = text.trim_start_matches(['}', ' ']);
+        let after = after.strip_prefix("else ").unwrap_or(after).trim_start();
+        let keyword = ["if", "while", "switch", "for"].into_iter().find(|k| after.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('(')));
+        let nothing = ["}", "else", "case ", "default:", "do ", "break;", "continue;"].iter().any(|s| text.starts_with(s));
+        if !inside || !wanted.contains(&i) {
+            out.push_str(line);
+        } else if let Some(k) = keyword {
+            match condition(after, k == "for").filter(|c| !matches!(after[c.clone()].trim(), "" | "true")) {
+                Some(c) => {
+                    out.push_str(&line[..line.len() - after.len()]);
+                    out.push_str(&format!("{}{MARK}{i}(({})){}", &after[..c.start], &after[c.clone()], &after[c.end..]));
+                }
+                None => out.push_str(line),
+            }
+        } else if nothing {
+            out.push_str(line);
+        } else {
+            out.push_str(&format!("{MARK}{i}: {text}"));
+        }
+        inside |= line.trim_end() == "{";
+        out.push('\n');
+    }
+    out
+}
+
+/// Where the condition is in `if (...)`, or in `for (...; ...; ...)`.
+fn condition(text: &str, second: bool) -> Option<std::ops::Range<usize>> {
+    let b = text.as_bytes();
+    let mut i = text.find('(')?;
+    let (mut start, mut depth, mut parts) = (i + 1, 0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b';' if second && depth == 1 => {
+                parts += 1;
+                if parts == 2 {
+                    return Some(start..i);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            return (!second).then_some(start..i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Takes the marks out again. Returns the statement that each marked line became, by its position
+/// in the body as `ir::statement` counts.
+pub fn take_lines(body: &mut Vec<Stmt>) -> std::collections::BTreeMap<u32, u32> {
+    type Lines = std::collections::BTreeMap<u32, u32>;
+    fn line(name: &str) -> Option<u32> {
+        name.strip_prefix(MARK)?.parse().ok()
+    }
+    fn unwrap(e: &mut Expr, n: u32, out: &mut Lines) {
+        let Expr::Call(c) = e else { return };
+        let Target::Function(name) = &c.target else { return };
+        let Some(l) = line(name) else { return };
+        if let Some(inner) = c.arguments.pop() {
+            out.insert(l, n);
+            *e = inner;
+        }
+    }
+    fn list(body: &mut Vec<Stmt>, next: &mut u32, out: &mut Lines) {
+        let mut waiting = Vec::new();
+        for mut s in std::mem::take(body) {
+            if let Stmt::Label(name) = &s {
+                if let Some(l) = line(name) {
+                    waiting.push(l);
+                    continue;
+                }
+            }
+            let n = *next;
+            *next += 1;
+            out.extend(waiting.drain(..).map(|l| (l, n)));
+            match &mut s {
+                Stmt::If { condition, then, otherwise } => {
+                    unwrap(condition, n, out);
+                    list(then, next, out);
+                    list(otherwise, next, out);
+                }
+                Stmt::While { condition, body } | Stmt::DoWhile { body, condition } => {
+                    unwrap(condition, n, out);
+                    list(body, next, out);
+                }
+                Stmt::Switch { value, cases } => {
+                    unwrap(value, n, out);
+                    cases.iter_mut().for_each(|c| list(&mut c.body, next, out));
+                }
+                _ => {}
+            }
+            body.push(s);
+        }
+    }
+    let mut out = Lines::new();
+    list(body, &mut 0, &mut out);
+    out
+}
+
 /// Variable declarations outside of a function.
 pub fn globals(code: &str) -> Vec<Variable> {
     globals_with_types(code, &std::collections::BTreeSet::new())
@@ -801,6 +932,41 @@ mod tests {
         let Stmt::If { then, .. } = &body[0] else { panic!() };
         assert!(matches!(then[..], [Stmt::Assign { .. }, Stmt::Continue]));
         assert!(matches!(body.last(), Some(Stmt::Assign { .. })));
+    }
+
+    #[test]
+    fn marked_lines_find_their_statements() {
+        let code = "void f(int4 a)\n\n{\n int4 i;\n \n for (i = 0; g(\";)\") < a; i = i + 1) {\n  if (a == 1) {\n   h(1);\n  }\n  else if ((i = k(2), i != 0)) {\n   h(3);\n  }\n  else {\n   do {\n    a = a + -1;\n   } while (m(a) != 0);\n  }\n }\n switch(a) {\n case 1:\n case 2:\n  h(4);\n  break;\n default:\n  goto LAB_1;\n }\n while( true ) {\n  h(5);\n  if (a == 9) break;\n }\nLAB_1:\n return;\n}\n";
+        let lines: Vec<(u32, Vec<u64>)> = (5..code.lines().count() as u32).map(|l| (l, vec![l as u64])).collect();
+        let none = Default::default();
+        let plain = lift(code).unwrap();
+        let mut marked = lift_with_lines(code, &none, &lines).unwrap();
+        assert_ne!(marked.body, plain.body);
+        let found = take_lines(&mut marked.body);
+        assert_eq!(marked.body, plain.body);
+        assert_eq!((marked.raw, marked.locals), (0, plain.locals));
+        for (text, statement) in [
+            ("for (", "while (g(\";)\") < a)"),
+            ("h(1)", "h(1)"),
+            ("else if", "if ((i = k(2), i) != 0)"),
+            ("h(3)", "h(3)"),
+            ("} while", "while (m(a) != 0)"),
+            ("switch", "switch (a)"),
+            ("h(4)", "h(4)"),
+            ("goto", "goto LAB_1"),
+            ("h(5)", "h(5)"),
+            ("if (a == 9)", "if (a == 9)"),
+            ("return", "return"),
+        ] {
+            let l = code.lines().position(|l| l.trim_start().starts_with(text)).unwrap() as u32;
+            let got = crate::ir::statement(&marked.body, found[&l]).map(crate::emit::c::simple).unwrap();
+            if text == "else if" {
+                assert!(got.starts_with("if (") && got.contains("k(2)"), "{got}");
+            } else {
+                assert_eq!(got, statement, "{text}");
+            }
+        }
+        assert!(crate::ir::statement(&marked.body, 1000).is_none());
     }
 
     #[test]

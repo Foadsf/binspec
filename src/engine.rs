@@ -21,16 +21,21 @@ use std::time::Duration;
 
 #[allow(unused_imports)]
 use ghidra_decompiler as _;
+#[cfg(not(target_vendor = "apple"))]
+#[allow(unused_imports)]
+use mimalloc as _; // the bridge calls it
 
 type EmitFn = extern "C" fn(*mut c_void, c_int, u64, *const c_char, usize);
 
 extern "C" {
     fn bs_new(id: *const c_char, p: *const u8, pn: usize, c: *const u8, cn: usize, s: *const u8, sn: usize) -> *mut c_void;
     fn bs_free(s: *mut c_void);
+    fn bs_cpu_time() -> u64;
     fn bs_error(s: *mut c_void) -> *const c_char;
     fn bs_add_truncation(s: *mut c_void, xml: *const c_char);
     fn bs_add_segment(s: *mut c_void, addr: u64, size: u64, data: *const u8, n: usize, readonly: c_int);
     fn bs_add_constant(s: *mut c_void, addr: u64, size: u64);
+    fn bs_locate(s: *mut c_void);
     fn bs_init(s: *mut c_void) -> c_int;
     fn bs_address_ok(s: *mut c_void, addr: u64) -> c_int;
     fn bs_add_function(s: *mut c_void, addr: u64, noreturn: c_int, fixup: *const c_char) -> c_int;
@@ -56,7 +61,7 @@ extern "C" {
     fn bs_set_convention(s: *mut c_void, addr: u64, name: *const c_char) -> c_int;
     fn bs_limit_memory(more: u64, code: c_int);
     fn bs_follow_purges(s: *mut c_void);
-    fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, emit: EmitFn, ctx: *mut c_void) -> c_int;
+    fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, retry: c_int, emit: EmitFn, ctx: *mut c_void) -> c_int;
 }
 
 /// What the analysis knows about a function before it is decompiled.
@@ -82,6 +87,9 @@ pub struct Output {
     pub calls: Vec<(u64, Option<bool>)>,
     /// Jump targets outside the function's contiguous code.
     pub jumps: Vec<u64>,
+    /// Where the decompiler asked about a function, in code it kept and in code it dropped.
+    #[serde(default)]
+    pub lookups: Vec<u64>,
     /// The functions this one ends in, when it has no other way to return.
     pub tails: Vec<u64>,
     pub indirect: u64,
@@ -91,9 +99,21 @@ pub struct Output {
     pub end: u64,
     pub decisions: u64,
     pub error: Option<String>,
+    /// The pieces of the program this function consists of, as (start, end); only with `Job::locate`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<(u64, u64)>,
+    /// Lines of `code` with the addresses of the instructions they come from; only with `Job::locate`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<(u32, Vec<u64>)>,
     /// Pre-lifted C AST produced inside the worker process so the coordinator avoids serial C parsing.
     #[serde(default)]
     pub lifted: Option<crate::clift::Lifted>,
+    /// Microseconds of processor time for taking in what the worker was told, and for this function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent: Option<(u64, u64)>,
+    /// How many facts the workers had been told when this function was read.
+    #[serde(skip)]
+    pub knew: usize,
 }
 
 struct Engine {
@@ -108,8 +128,6 @@ struct Engine {
     /// Format-string variadic metadata of imports, by position.
     formats: Vec<Option<(&'static str, usize, bool)>>,
     fixups: Vec<(u64, CString)>,
-    /// The signatures that functions of the program were declared with.
-    declared: std::cell::RefCell<BTreeMap<u64, CString>>,
     /// Known ends of functions.
     ends: std::collections::BTreeMap<u64, u64>,
     /// Known C-identifier debug type names for worker-side `clift::lift_with_types`.
@@ -138,6 +156,11 @@ extern "C" fn collect(ctx: *mut c_void, kind: c_int, value: u64, text: *const c_
         9 => out.jumps.push(value),
         10 => out.globals = text(),
         11 => out.tails.push(value),
+        12 => out.lookups.push(value),
+        13 => out.ranges.push((value, value)),
+        14 => out.ranges.last_mut().unwrap().1 = value,
+        15 => out.lines.push((value as u32, Vec::new())),
+        16 => out.lines.last_mut().unwrap().1.push(value),
         _ => {}
     }
 }
@@ -161,7 +184,7 @@ impl Engine {
         Ok(())
     }
 
-    fn new(p: &Program, debug: &DebugInfo, specs: &Specs) -> Result<Engine> {
+    fn new(p: &Program, debug: &DebugInfo, specs: &Specs, locate: bool) -> Result<Engine> {
         let lang = p.language.as_deref().context("no processor specification")?;
         let l = specs.load(lang, &p.compiler)?;
         let id = CString::new(format!("{lang}:{}", p.compiler))?;
@@ -176,7 +199,6 @@ impl Engine {
             prototypes: p.imports.iter().map(|i| prototype(p, &i.name, 0)).collect(),
             formats: p.imports.iter().map(|i| crate::libc::format_spec(&i.name)).collect(),
             fixups: Vec::new(),
-            declared: Default::default(),
             ends: p.seeds.iter().filter_map(|(a, s)| Some((*a, a.checked_add(s.size?)?))).collect(),
             extra_types: debug.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect(),
         };
@@ -192,6 +214,9 @@ impl Engine {
         }
         for &(a, n) in &p.constant {
             unsafe { bs_add_constant(s, a, n) };
+        }
+        if locate {
+            unsafe { bs_locate(s) };
         }
         e.check(unsafe { bs_init(s) }).context("decompiler start-up")?;
 
@@ -396,7 +421,7 @@ impl Engine {
             if p.seeds.contains_key(&a) {
                 e.function(&Known { addr: a, noreturn: false, thumb: None, like: None, declare: None }, true)?;
                 if let Some(d) = f.declaration(a, p.bits, &defined_types) {
-                    e.declare(a, CString::new(d)?);
+                    let _ = e.check(unsafe { bs_declare(s, CString::new(d)?.as_ptr()) });
                 }
             }
         }
@@ -410,27 +435,12 @@ impl Engine {
         self.check(unsafe { bs_set_context(self.s, c"TMode".as_ptr(), a, on as u32) })
     }
 
-    /// A signature is a hint; the program is analysed without it if it does not fit.
-    fn declare(&self, addr: u64, text: CString) {
-        if self.check(unsafe { bs_declare(self.s, text.as_ptr()) }).is_ok() {
-            self.declared.borrow_mut().insert(addr, text);
-        }
-    }
-
-    /// The decompiler replaces unknown types in the declaration by what it finds. The callers must
-    /// not see that, or their code depends on which worker read this function.
-    fn declare_again(&self, addr: u64) {
-        if let Some(d) = self.declared.borrow().get(&addr) {
-            let _ = self.check(unsafe { bs_declare(self.s, d.as_ptr()) });
-        }
-    }
-
     fn function(&self, k: &Known, internal: bool) -> Result<()> {
         let fixup = self.fixups.iter().find(|f| f.0 == k.addr).map_or(std::ptr::null(), |f| f.1.as_ptr());
         self.check(unsafe { bs_add_function(self.s, k.addr, k.noreturn as c_int, fixup) })?;
         if let Some(d) = k.like.and_then(|i| self.prototypes[i].as_ref()) {
             let d = CString::new(d.replacen(" fn_0(", &format!(" fn_{:x}(", k.addr), 1))?;
-            self.declare(k.addr, d);
+            let _ = self.check(unsafe { bs_declare(self.s, d.as_ptr()) });
         }
         if let Some((sig, idx, is_scanf)) = k.like.and_then(|i| self.formats[i]) {
             let _ = self.check(unsafe {
@@ -438,7 +448,7 @@ impl Engine {
             });
         }
         if let Some(d) = &k.declare {
-            self.declare(k.addr, CString::new(d.as_str())?);
+            let _ = self.check(unsafe { bs_declare(self.s, CString::new(d.as_str())?.as_ptr()) });
         }
         if let Some(t) = k.thumb {
             self.thumb(k.addr, t)?;
@@ -455,38 +465,41 @@ impl Engine {
     }
 
     fn decompile(&self, addr: u64, max_insns: u32, stub: bool) -> Output {
-        let mut out = self.attempt(addr, max_insns, stub, 0);
+        let end = self.ends.get(&addr).copied();
+        let mut out = self.attempt(addr, max_insns, stub, end.unwrap_or(0), false);
         // Compilers leave out the bounds check when a switch covers all values of an enumeration.
         // The end of the table is then only known from where its entries lead.
         let lost = |o: &Output| o.error.is_some() as usize * 100 + o.warnings.iter().filter(|w| LOST.iter().any(|l| w.contains(l))).count();
-        if let Some(&end) = self.ends.get(&addr).filter(|_| lost(&out) > 0) {
-            let again = self.attempt(addr, max_insns, stub, end);
+        if let Some(end) = end.filter(|_| lost(&out) > 0) {
+            let mut again = self.attempt(addr, max_insns, stub, end, true);
+            let both: std::collections::BTreeSet<u64> = out.lookups.iter().chain(&again.lookups).copied().collect();
             if lost(&again) < lost(&out) {
-                out = again;
+                std::mem::swap(&mut out, &mut again);
             }
+            out.lookups = both.into_iter().collect();
         }
         if !stub && out.error.is_none() && !out.code.is_empty() {
-            out.lifted = crate::clift::lift_with_types(&out.code, &self.extra_types).ok();
+            out.lifted = crate::clift::lift_with_lines(&out.code, &self.extra_types, &out.lines).ok();
         }
         out
     }
 
-    fn attempt(&self, addr: u64, max_insns: u32, stub: bool, last: u64) -> Output {
+    fn attempt(&self, addr: u64, max_insns: u32, stub: bool, last: u64, retry: bool) -> Output {
         let mut out = Output { addr, ..Default::default() };
-        let mut again = true;
-        let mut r = 0;
-        while again {
-            out = Output { addr, ..Default::default() };
-            r = unsafe { bs_decompile(self.s, addr, max_insns, stub as c_int, last, collect, &mut out as *mut Output as *mut c_void) };
-            again = r == 1;
-            if again {
-                self.declare_again(addr);
+        // It is repeated as long as it finds calls whose use of the stack it did not know.
+        let r = loop {
+            let r = unsafe {
+                bs_decompile(self.s, addr, max_insns, stub as c_int, last, retry as c_int, collect, &mut out as *mut Output as *mut c_void)
+            };
+            if r != 1 {
+                break r;
             }
-        }
+            out = Output { addr, ..Default::default() };
+        };
         if let Err(e) = self.check(r) {
-            out = Output { addr, error: Some(e.to_string()), instructions: out.instructions, end: out.end, ..Default::default() };
+            out =
+                Output { addr, error: Some(e.to_string()), instructions: out.instructions, end: out.end, lookups: out.lookups, ..Default::default() };
         }
-        self.declare_again(addr);
         out.warnings.sort();
         out.warnings.dedup();
         out.calls.sort_unstable();
@@ -527,6 +540,12 @@ pub struct Job {
     #[serde(default)]
     pub scan_prologues: bool,
     pub max_insns: u32,
+    /// Report the time spent with every answer.
+    #[serde(default)]
+    pub measure: bool,
+    /// Report which instructions the functions and their statements come from.
+    #[serde(default)]
+    pub locate: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -729,7 +748,7 @@ fn worker_loop() -> Result<()> {
         }
         (p, debug)
     };
-    let engine = Engine::new(&p, &debug, &specs);
+    let engine = Engine::new(&p, &debug, &specs, job.locate);
     match &engine {
         Ok(_) => write_frame(&mut out, b"ready")?,
         Err(e) => {
@@ -740,14 +759,24 @@ fn worker_loop() -> Result<()> {
     }
     let engine = engine?;
     unsafe { bs_limit_memory(MEMORY, OUT_OF_MEMORY) };
+    let mut told = 0;
+    let now = || unsafe { bs_cpu_time() };
     while let Some(frame) = read_frame(&mut input)? {
+        let start = now();
         match serde_json::from_slice(&frame)? {
             Request::Know(ks) => {
                 for k in ks {
                     engine.function(&k, true)?;
                 }
+                told += now() - start;
             }
-            Request::Run(a) => answer(&mut out, engine.decompile(a, job.max_insns, false))?,
+            Request::Run(a) => {
+                let mut r = engine.decompile(a, job.max_insns, false);
+                if job.measure {
+                    r.spent = Some((std::mem::take(&mut told), now() - start));
+                }
+                answer(&mut out, r)?;
+            }
             Request::Stub(a) => answer(&mut out, engine.decompile(a, 64, true))?,
         }
     }
@@ -791,6 +820,8 @@ enum WorkerTransport {
 struct Worker {
     transport: WorkerTransport,
     told: usize,
+    /// Only while checking: the facts this worker was told and the functions it read.
+    past: Option<(Vec<Known>, Vec<u64>)>,
 }
 
 impl Drop for Worker {
@@ -833,7 +864,11 @@ impl Worker {
             }
         });
         write_frame(&mut stdin, &serde_json::to_vec(job)?)?;
-        let w = Worker { transport: WorkerTransport::Subprocess { child, stdin, frames }, told: 0 };
+        let w = Worker {
+            transport: WorkerTransport::Subprocess { child, stdin, frames },
+            told: 0,
+            past: std::env::var_os("BINSPEC_CHECK").map(|_| Default::default()),
+        };
         let WorkerTransport::Subprocess { frames, .. } = &w.transport else { unreachable!() };
         match frames.recv_timeout(Duration::from_secs(300)) {
             Ok(b) if b == b"ready" => Ok(w),
@@ -873,7 +908,7 @@ impl Worker {
                         )?;
                         (p, debug)
                     };
-                    Engine::new(&p, &debug, &specs)
+                    Engine::new(&p, &debug, &specs, job_clone.locate)
                 })();
                 let engine = match init {
                     Ok(e) => {
@@ -909,13 +944,35 @@ impl Worker {
             })
             .context("cannot start in-process decompiler thread")?;
         match ready_rx.recv_timeout(Duration::from_secs(300)) {
-            Ok(Ok(())) => Ok(Worker { transport: WorkerTransport::InProcess { tx: Some(req_tx), rx: res_rx, handle: Some(handle) }, told: 0 }),
+            Ok(Ok(())) => {
+                Ok(Worker { transport: WorkerTransport::InProcess { tx: Some(req_tx), rx: res_rx, handle: Some(handle) }, told: 0, past: None })
+            }
             Ok(Err(e)) => bail!("{e}"),
             Err(_) => bail!("the decompiler did not start"),
         }
     }
 
     fn run_delta(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
+        let started = std::time::Instant::now();
+        let mut r = self.ask(addr, stub, delta, limit);
+        if let Some((facts, read)) = &mut self.past {
+            facts.extend_from_slice(delta);
+            if let (false, Ok(out), Some(job)) = (stub, &r, CHECKED.get()) {
+                check(job, facts, read, out, limit);
+            }
+            read.push(addr);
+        }
+        if !stub {
+            if r.is_err() {
+                crate::stats::count("crashes and time limits", 1);
+            }
+            let spent = r.as_mut().ok().and_then(|o| o.spent.take());
+            crate::stats::reading(addr, started.elapsed(), r.as_ref().map_or(0, |o| o.instructions), spent);
+        }
+        r
+    }
+
+    fn ask(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
         let crash = "the decompiler crashed on this function";
         // A worker that replaces another one is first told everything, which is not this function's fault.
         let limit = limit.saturating_add(Duration::from_millis(delta.len() as u64));
@@ -961,6 +1018,61 @@ impl Worker {
     }
 }
 
+/// Set while checking, see [`check`].
+static CHECKED: std::sync::OnceLock<Job> = std::sync::OnceLock::new();
+
+/// With BINSPEC_CHECK in the environment, every reading is repeated by a new worker that knows the
+/// same but has read nothing. A difference means that something survives inside a worker, which
+/// makes the result depend on scheduling. The functions whose reading causes it are named.
+fn check(job: &Job, facts: &[Known], read: &[u64], out: &Output, limit: Duration) {
+    let again = |first: &[u64]| -> Option<Output> {
+        let mut w = Worker::start(job).ok()?;
+        w.past = None;
+        let mut delta = facts;
+        for a in first {
+            let _ = w.ask(*a, false, delta, limit);
+            delta = &[];
+        }
+        w.ask(out.addr, false, delta, limit).ok()
+    };
+    let same = |o: &Option<Output>| {
+        o.as_ref().is_none_or(|o| {
+            (&o.code, &o.globals, &o.warnings, &o.ranges, &o.lines) == (&out.code, &out.globals, &out.warnings, &out.ranges, &out.lines)
+        })
+    };
+    let fresh = again(&[]);
+    if same(&fresh) {
+        return;
+    }
+    let fresh = fresh.unwrap_or_default();
+    let change = out.code.lines().zip(fresh.code.lines()).find(|(a, b)| a != b);
+    eprintln!(
+        "not the same: fn_{:x} after {} others with {} facts: {change:?} {:?} {:?}",
+        out.addr,
+        read.len(),
+        facts.len(),
+        out.warnings,
+        fresh.warnings
+    );
+    if !same(&again(read)) {
+        eprintln!("  nor when the others are read again with the same facts");
+        return;
+    }
+    // Halve the list of functions read before as long as one half is enough.
+    let mut cause = read.to_vec();
+    while cause.len() > 1 {
+        let (a, b) = cause.split_at(cause.len() / 2);
+        cause = if same(&again(b)) {
+            b.to_vec()
+        } else if same(&again(a)) {
+            a.to_vec()
+        } else {
+            break;
+        };
+    }
+    eprintln!("  caused by reading {}", cause.iter().map(|a| format!("fn_{a:x}")).collect::<Vec<_>>().join(" "));
+}
+
 pub struct Pool {
     job: Job,
     snapshot_path: Option<PathBuf>,
@@ -968,6 +1080,10 @@ pub struct Pool {
     limit: Duration,
     /// Everything the workers were told so far; replayed after a crash.
     known: Vec<Known>,
+    /// Sizes as the file states them. Large functions go first, so that none is left for the end.
+    sizes: BTreeMap<u64, u64>,
+    /// Where finished readings are kept, and what they depend on besides the function's address.
+    cache: Option<(PathBuf, String)>,
 }
 
 impl Drop for Pool {
@@ -986,10 +1102,37 @@ impl Pool {
             job.snapshot = sp.to_str().map(String::from);
         }
         // Start one now, so that a broken set-up is reported instead of hidden in every function.
+        let _t = crate::stats::phase("start first worker");
+        if std::env::var_os("BINSPEC_CHECK").is_some() {
+            let _ = CHECKED.set(job.clone());
+        }
         let first = Worker::start(&job)?;
         let mut v: Vec<Option<Worker>> = vec![Some(first)];
         v.resize_with(workers.max(1), || None);
-        Ok(Pool { job, snapshot_path, workers: v, limit, known: Vec::new() })
+        let sizes = p.seeds.iter().filter_map(|(a, s)| Some((*a, s.size?))).collect();
+        Ok(Pool { job, snapshot_path, workers: v, limit, known: Vec::new(), sizes, cache: None })
+    }
+
+    pub fn use_cache(&mut self, dir: PathBuf, context: String) {
+        self.cache = Some((dir, context));
+    }
+
+    /// Keep readings that were made with everything there is to know.
+    pub fn store<'a>(&self, outputs: impl Iterator<Item = &'a Output>) {
+        if let Some((dir, context)) = &self.cache {
+            for o in outputs.filter(|o| o.error.is_none() && o.knew != usize::MAX) {
+                let _ = crate::cache::put_fn(dir, &crate::cache::fn_digest(context, o.addr), o);
+            }
+        }
+    }
+
+    /// How many facts the workers know, or will know before their next function.
+    pub fn facts(&self) -> usize {
+        self.known.len()
+    }
+
+    fn largest_first(&self, addrs: &mut [u64]) {
+        addrs.sort_by_key(|a| (std::cmp::Reverse(self.sizes.get(a).copied().unwrap_or(0)), *a));
     }
 
     pub fn tell(&mut self, k: impl IntoIterator<Item = Known>) {
@@ -998,19 +1141,21 @@ impl Pool {
 
     /// Stream functions through the worker pool without batch barriers: as each function completes,
     /// `on_output` receives its result and returns `(new_addrs, new_known)` to enqueue immediately.
-    pub fn run_streaming<F>(&mut self, initial: Vec<u64>, mut on_output: F)
+    pub fn run_streaming<F>(&mut self, mut initial: Vec<u64>, mut on_output: F)
     where
         F: FnMut(Output) -> (Vec<u64>, Vec<Known>),
     {
         if initial.is_empty() {
             return;
         }
+        self.largest_first(&mut initial);
         let n = self.workers.len().max(1);
         let queue_state = (Mutex::new((VecDeque::from(initial), false)), Condvar::new());
         let known_lock = RwLock::new(std::mem::take(&mut self.known));
         let (tx, rx) = channel::<Output>();
         let job = &self.job;
         let limit = self.limit;
+        let cache = &self.cache;
         let mut in_flight = queue_state.0.lock().unwrap().0.len();
 
         std::thread::scope(|s| {
@@ -1028,26 +1173,32 @@ impl Pool {
                             None => break,
                         }
                     };
+                    let kept = cache.as_ref().and_then(|(dir, context)| crate::cache::get_fn(dir, &crate::cache::fn_digest(context, addr)));
+                    if let Some(mut out) = kept {
+                        crate::stats::count("readings from the cache", 1);
+                        out.knew = usize::MAX;
+                        if tx.send(out).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     if slot.is_none() {
                         *slot = Worker::start(job).ok();
                     }
-                    let delta = {
+                    let (delta, knew) = {
                         let guard = known_lock.read().unwrap();
                         let told = slot.as_ref().map_or(0, |w| w.told);
-                        if told < guard.len() {
-                            guard[told..].to_vec()
-                        } else {
-                            Vec::new()
-                        }
+                        (if told < guard.len() { guard[told..].to_vec() } else { Vec::new() }, guard.len())
                     };
                     let r = match slot {
                         Some(w) => w.run_delta(addr, false, &delta, limit),
                         None => Err("cannot start a worker process"),
                     };
-                    let r = r.unwrap_or_else(|e| {
+                    let mut r = r.unwrap_or_else(|e| {
                         *slot = None;
                         Output { addr, error: Some(e.into()), ..Default::default() }
                     });
+                    r.knew = knew;
                     if tx.send(r).is_err() {
                         break;
                     }
@@ -1080,6 +1231,9 @@ impl Pool {
 
     /// Decompile all functions; results come back in the order of `addrs`.
     pub fn run(&mut self, addrs: &[u64], stubs: bool, progress: &(dyn Fn(usize) + Sync)) -> Vec<Output> {
+        let mut order: Vec<usize> = (0..addrs.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.sizes.get(&addrs[i]).copied().unwrap_or(0)));
+        let order = &order;
         let next = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
         let results: Mutex<Vec<Option<Output>>> = Mutex::new((0..addrs.len()).map(|_| None).collect());
@@ -1090,10 +1244,7 @@ impl Pool {
             for slot in self.workers.iter_mut().take(n) {
                 let (next, done, results) = (&next, &done, &results);
                 s.spawn(move || loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= addrs.len() {
-                        break;
-                    }
+                    let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                     if slot.is_none() {
                         *slot = Worker::start(job).ok();
                     }

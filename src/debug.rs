@@ -399,6 +399,115 @@ fn decl_source(n: &Names, unit_idx: usize, e: &gimli::DebuggingInformationEntry<
     Some(if line > 0 { format!("{base}:{line}") } else { base.to_string() })
 }
 
+/// Source file and line of the instructions at the given addresses, as far as the debug
+/// information has them.
+pub fn source_lines(
+    data: &[u8],
+    o: &LoadOptions,
+    pdb: Option<&str>,
+    dsym: Option<&str>,
+    binary_path: Option<&str>,
+    at: &BTreeSet<u64>,
+) -> Result<BTreeMap<u64, String>> {
+    let mut found = BTreeMap::new();
+    let Some(f) = crate::image::object_bytes(data, o).and_then(|inner| object::File::parse(inner).ok()) else { return Ok(found) };
+    // In WebAssembly, line information counts from the start of the code section, not of the file.
+    if f.kind() == object::ObjectKind::Relocatable || f.format() == object::BinaryFormat::Wasm {
+        return Ok(found);
+    }
+    if let Some(path) = pdb {
+        pdb_lines(path, &f, at, &mut found).with_context(|| format!("cannot use '{path}'"))?;
+    }
+    if crate::image::section_by_name(&f, ".debug_line").is_some() {
+        dwarf_lines(&f, at, &mut found)?;
+    } else if let Some(path) = resolve_dsym(dsym, binary_path, f.format() == object::BinaryFormat::MachO) {
+        let raw = std::fs::read(&path).with_context(|| format!("cannot read '{}'", path.display()))?;
+        if let Ok(d) = object::File::parse(crate::image::object_bytes(&raw, o).unwrap_or(&raw)) {
+            dwarf_lines(&d, at, &mut found)?;
+        }
+    }
+    Ok(found)
+}
+
+fn dwarf_lines(f: &object::File, at: &BTreeSet<u64>, found: &mut BTreeMap<u64, String>) -> Result<()> {
+    let endian = if f.is_little_endian() { RunTimeEndian::Little } else { RunTimeEndian::Big };
+    let sections = gimli::DwarfSections::load(|id| -> Result<Cow<[u8]>, gimli::Error> {
+        Ok(crate::image::section_by_name(f, id.name()).and_then(|s| s.uncompressed_data().ok()).unwrap_or_default())
+    })?;
+    let dwarf = sections.borrow(|s| EndianSlice::new(s.as_ref(), endian));
+    // Linkers leave the lines of functions they dropped behind, with addresses that start at zero.
+    let code_at_zero = f.sections().any(|s| s.kind() == object::SectionKind::Text && s.address() == 0 && s.size() > 0);
+    let mut headers = dwarf.units();
+    while let Ok(Some(h)) = headers.next() {
+        let Ok(unit) = dwarf.unit(h) else { continue };
+        let Some(program) = unit.line_program.clone() else { continue };
+        let mut rows = program.rows();
+        // The row before, which holds up to this one, and whether its sequence starts at zero.
+        let mut before: Option<(u64, u64, u64)> = None;
+        let mut dropped = false;
+        while let Ok(Some((header, row))) = rows.next_row() {
+            match before {
+                Some((from, file, line)) if line > 0 && !dropped && from < row.address() => {
+                    for a in at.range(from..row.address()) {
+                        if let Some(name) = line_file(&dwarf, &unit, header, file) {
+                            found.entry(*a).or_insert_with(|| format!("{name}:{line}"));
+                        }
+                    }
+                }
+                None => dropped = row.address() == 0 && !code_at_zero,
+                _ => {}
+            }
+            before = (!row.end_sequence()).then(|| (row.address(), row.file_index(), row.line().map_or(0, |l| l.get())));
+        }
+    }
+    Ok(())
+}
+
+/// The path of a source file as the compiler was given it, with its directory.
+fn line_file(dwarf: &gimli::Dwarf<R>, unit: &Unit, header: &gimli::LineProgramHeader<R>, index: u64) -> Option<String> {
+    let file = header.file(index)?;
+    let text = |v: AttributeValue<R>| dwarf.attr_string(unit, v).ok().map(|s| s.to_string_lossy().into_owned());
+    let mut path = text(file.path_name())?;
+    let directories = [file.directory(header).and_then(text), unit.comp_dir.as_ref().map(|d| d.to_string_lossy().into_owned())];
+    for d in directories.into_iter().flatten() {
+        let absolute = path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':');
+        if !absolute && !d.is_empty() && d != "." && !path.starts_with(&format!("{d}/")) {
+            path = format!("{}/{path}", d.trim_end_matches('/'));
+        }
+    }
+    Some(path)
+}
+
+fn pdb_lines(path: &str, f: &object::File, at: &BTreeSet<u64>, found: &mut BTreeMap<u64, String>) -> Result<()> {
+    use pdb2::FallibleIterator;
+    let mut pdb = pdb2::PDB::open(std::fs::File::open(path)?)?;
+    let base = f.relative_address_base();
+    let map = pdb.address_map()?;
+    let names = pdb.string_table()?;
+    let dbi = pdb.debug_information()?;
+    let mut modules = dbi.modules()?;
+    while let Some(m) = modules.next()? {
+        let Some(mi) = pdb.module_info(&m)? else { continue };
+        let Ok(program) = mi.line_program() else { continue };
+        let mut lines = program.lines();
+        while let Ok(Some(l)) = lines.next() {
+            // These two numbers stand for code that no line of the source corresponds to.
+            if matches!(l.line_start, 0xfeefee | 0xf00f00) {
+                continue;
+            }
+            let Some(rva) = l.offset.to_rva(&map) else { continue };
+            let from = base + rva.0 as u64;
+            for a in at.range(from..from + l.length.unwrap_or(1) as u64) {
+                let name = program.get_file_info(l.file_index).and_then(|i| Ok(i.name.to_string_lossy(&names)?.into_owned()));
+                if let Ok(name) = name {
+                    found.entry(*a).or_insert_with(|| format!("{name}:{}", l.line_start));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_dwarf_scope<'a>(
     n: &Names<'a, '_>,
     unit_idx: usize,

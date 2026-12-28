@@ -1761,6 +1761,7 @@ fn emit_sysml_protocols(p: &ProtocolArtifacts, o: &mut String) {
         let _ = writeln!(o, "        part {cname} {{");
         let _ = writeln!(o, "            attribute algorithm : String = {};", string(&c.algorithm));
         let _ = writeln!(o, "            attribute kind : String = {};", string(&c.kind));
+        let _ = writeln!(o, "            attribute evidence : String = {};", string(&c.evidence));
         let _ = writeln!(o, "            attribute offset : Integer = {};", c.offset);
         let _ = writeln!(o, "        }}");
     }

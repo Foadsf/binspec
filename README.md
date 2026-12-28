@@ -96,7 +96,7 @@ The complete output also has:
 - **Call graph**, complexity per function, and a `recovery` mark: `complete`, `partial` or `failed`, always with the reason.
 - **UI / UX**: extracts GUI and TUI views, widget trees, bounds, menus, keyboard shortcuts, event handlers, styles, landmarks, and navigation transitions across Win32 PE `.rsrc` (`RT_DIALOG`, `RT_MENU`, `RT_ACCELERATOR`, `RT_HTML`), Delphi, C++Builder and Lazarus forms (binary DFM, FMX and LFM in `RT_RCDATA`, with frames and inherited forms completed and event handlers linked to their code), binary UI containers (Qt RCC `qres`/zlib, Apple `NIBArchive`, Android APK/binary AXML, WinUI XBF/.NET BAML), embedded declarative UI payloads (GTK/Glade XML, Qt `.ui`, QML, WPF/Avalonia XAML, Interface Builder XIB, HTML5), beside-the-binary bundles (`--bundle`: `AppxManifest.xml`, Electron `resources/app.asar`, `.desktop`, sibling `.ui`/`.qml`), imperative GUI frameworks (Win32, Dear ImGui, GTK, Qt, Nuklear, raygui, FLTK, wxWidgets, SDL/GLFW, egui/iced/Slint/Cocoa), and TUI frameworks (ncurses/PDCurses, ratatui, crossterm, Bubble Tea, ANSI/VT100 escapes, box-drawing panels/dropdowns, nano/pico caret/meta bars, word-key hint bars, SGR-4 menu bars, and keyboard dispatch). Emits canonical UI-XML (`-f ui-xml`), Slint (`-f slint`), Qt QML (`-f qml`), SysML v2 `UserInterface`/`UXFlow`, PlantUML, and an interactive HTML wireframe preview.
 - **Surfaces & Observability**: reports authoritative application fabric (`gui`/`tui`/`cli`/`library`/`firmware`), 3-valued UI observability (`observed`/`partial`/`opaque_runtime`/`none_confirmed` with explicit causes such as WebView2/Chromium hosts, compiled XBF/BAML, or high-entropy packing), CLI UX flags/aliases/siblings, embedded scripting engines (Python, Lua, Tcl, V8/QuickJS/Node, Ruby, Guile, JVM, .NET CLR), plugin loaders/paths, IPC/RPC protocols, and network endpoints (statically or fused from `--ui-capture` and `--har`, or via `scripts/appsurface-fuse.py`). Supports `--redact-secrets` and `--diff --fail-on-breaking`.
-- **Security & Protocols**: audits ELF/PE/Mach-O exploit mitigations (PIE, NX, RELRO, stack canary, CFG, Fortify, RWX sections) and AST-level security sinks (format-string, unbounded buffer copies, command injection, hardcoded secrets) as SARIF v2.1.0 (`BSSEC001`..`BSSEC006`) and HTML reports; detects standard crypto tables (AES, SHA-256, ChaCha20, CRC32, MD5/SHA-1), embedded PEM certificates, and embedded Protobuf `FileDescriptorProto` wire schemas.
+- **Security & Protocols**: audits ELF/PE/Mach-O exploit mitigations (PIE, NX, RELRO, stack canary, CFG, Fortify, RWX sections) and AST-level security sinks (format-string, unbounded buffer copies, command injection, hardcoded secrets) as SARIF v2.1.0 (`BSSEC001`..`BSSEC006`) and HTML reports; detects ciphers by their complete tables (AES, SHA-256, CRC32) and, marked as a hint only, by short constants (ChaCha20, MD5/SHA-1), embedded PEM certificates, and embedded Protobuf `FileDescriptorProto` wire schemas.
 
 [docs/example](docs/example) has the complete output for [tests/programs/sample.c](tests/programs/sample.c).
 
@@ -114,6 +114,10 @@ The complete output also has:
 | `-o FILE`, `--output-dir DIR` | write one format to a file, or all formats to a directory |
 | `--detail interface` | leave out the function bodies |
 | `--function NAME` | only this function, by name or address; Mermaid then shows its control flow |
+| `--where ADDRESS` | tell what is at an address, or with `-` in a stack trace on standard input ([more](#what-is-at-this-address)); `-f json` for other tools |
+| `--bottlenecks` | look for code that wastes time or loses precision ([more](#where-does-the-time-go)); also with `-f json` and `-f sarif` |
+| `--profile FILE` | the same, ranked by what a profiler measured, with the hot functions and statements |
+| `--loaded-at ADDRESS` | where the program started in memory, for `--where` and `--profile` with addresses of a running process |
 | `--skip-runtime` | omit standard C/C++/OS runtime boilerplate functions |
 | `--scan-prologues` | scan executable segments for function prologues (useful for stripped raw firmware) |
 | `--svd FILE` | annotate memory-mapped peripheral registers from a CMSIS-SVD XML description |
@@ -124,9 +128,49 @@ The complete output also has:
 | `--redact-secrets` | idempotently scrub JWTs, API keys, Bearer/Basic tokens, and credential URLs before emission |
 | `--mcp` | run as a stdio Model Context Protocol (MCP) JSON-RPC server for AI agents |
 | `--max-functions N`, `--timeout SECONDS`, `-j JOBS` | limits; default 120 seconds per function, one process per processor core, at most 16 |
+| `--stats` | report on standard error where the time went: phases, repeated readings, slowest functions |
 | `--diff OTHER` | semantic diff against a second binary (Markdown, `-f json`, `-f sarif`, or `-f html`); add `--fail-on-breaking` for CI gating |
 
 `binspec --help` lists the rest. Exit code 0 means that a specification was written, 1 that it was not.
+
+## What is at this address?
+
+A crash report names addresses. `--where` says which function each of them is in, who calls that function, the source line if there is DWARF or PDB information, and the statement of the pseudocode that the instruction belongs to, which also works for stripped programs:
+
+```console
+$ binspec app.exe --where 0x140026cf3
+$ binspec app.exe --pdb app.pdb --where app.exe+0x26cf3 --where main+0x1a
+$ binspec app --where - < stack-trace.txt
+```
+
+The trace can come from WinDbg, Visual Studio, gdb, lldb, glibc's `backtrace`, AddressSanitizer, systemd, macOS or Android. Lines about other files are named as such.
+
+- Most systems load programs at a random address. `app.exe+0x26cf3`, `./app(+0x1139)` and `main+0x1a` are independent of it. For a bare address, say where the program started: `--loaded-at 0x7ff61c3a0000`. gdb starts position-independent programs on x86-64 Linux at `0x555555554000`.
+- In a trace, all addresses but the innermost one are where a call *returns to*. binspec then describes the call. An address given by hand is taken as it is.
+- If the file was renamed, the names in the trace do not match; give the distance alone, as in `--where +0x26cf3`.
+- The statement is the one with the nearest instruction at or before the address. Compilers move and merge code, so take it as a hint, especially in optimised programs.
+- WebAssembly files get no source lines, even if they have DWARF.
+- The whole program is analysed first, to find the callers. `--cache` keeps the result for the next question.
+
+## Where does the time go?
+
+`--bottlenecks` looks for patterns in the recovered algorithms that are slow or imprecise for a reason that can be stated. The program does not run for this, and its source is not needed:
+
+- **Time**: measuring the same text in every round of a loop, repeated calculations, appending by searching for the end, blocks that live for one round, transfers of a few bytes, flushing in a loop, dividing by what stays the same.
+- **Precision**: sums that add up in 32 bits, steps such as 0.1 that have no exact binary form, integer divisions that drop a fraction, comparing calculated numbers for equality, formulas that cancel out, values that are narrowed in between.
+
+Which of them matter is a question for a profiler. `--profile` takes what one has measured, puts it onto functions and statements, and ranks the findings by it:
+
+```console
+$ perf record --call-graph dwarf ./app
+$ perf script --no-inline --show-mmap-events > profile.txt
+$ binspec app --profile profile.txt
+```
+
+- It also reads folded stacks (`main;work;copy 57`) and lines with an address and a count (`app.exe+0x26cf3 57`), which other profilers on Windows and macOS can be made to export.
+- "own" is the time in the instructions themselves, "total" includes everything that is called from there. Without recorded callers, time spent in libraries cannot be assigned to the place that calls them.
+- Processors report a sample a little late, so the time of a statement can show up at the one after it. The function is more reliable than the statement.
+- A finding is a hint. The rules are meant to miss something rather than to report what is fine; loops made of `goto` and code with vector instructions are mostly missed. Whether an imprecise formula hurts depends on the numbers, which binspec does not see.
 
 ## How far to trust it
 
@@ -153,7 +197,7 @@ For a clean-room implementation, the output is raw material for the *analysing* 
 ## How it works
 
 1. The [`object`](https://github.com/gimli-rs/object) crate reads the file. binspec resolves imports, relocations and unwind tables, and finds functions through symbols, calls, unwind information and pointers; in Delphi programs also through class tables, relocations and a scan for direct calls.
-2. The C++ decompiler of [Ghidra](https://github.com/NationalSecurityAgency/ghidra) turns machine code into structured code. It is linked in, unmodified and without Java, with all processor descriptions in one compressed pack ([specs](specs)). It runs in worker processes, so that a function that makes it crash, hang or use more than 2 GB of memory does not affect the others.
+2. The C++ decompiler of [Ghidra](https://github.com/NationalSecurityAgency/ghidra) turns machine code into structured code. It is linked in without Java and unmodified, except that two orderings no longer depend on memory addresses, with all processor descriptions in one compressed pack ([specs](specs)). It runs in worker processes, so that a function that makes it crash, hang or use more than about 3 GB of memory does not affect the others.
 3. [tree-sitter](https://tree-sitter.github.io) parses the result into a small language-neutral model ([src/ir.rs](src/ir.rs)), which is also the JSON output.
 4. The emitters ([src/emit](src/emit)) lower that model to each notation.
 
@@ -167,6 +211,8 @@ $ cargo test --profile fast
 ```
 
 `specs/specs.bin` can be rebuilt from Ghidra's sources: `cargo run --release -p specpack -- PATH_TO_GHIDRA specs/specs.bin`. The result is identical, and [a workflow](.github/workflows/specs.yml) checks that.
+
+binspec is measured on its own executables: `gh workflow run bench.yml --ref BRANCH` starts [bench.yml](.github/workflows/bench.yml), which compares speed, recovery and accuracy with the last release and checks that the number of workers does not change the output. `BINSPEC_CHECK=1` in the environment repeats every reading in a new worker process and names the function whose reading left something behind.
 
 ## Licence
 

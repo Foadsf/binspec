@@ -1,6 +1,6 @@
 [package]
 name = "binspec"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -20,6 +20,7 @@ cpp_demangle = "0.6"
 ghidra-decompiler = { path = "crates/ghidra-decompiler" }
 gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
 lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz"] }
+memchr = "2"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 msvc-demangler = "0.11"
 object = { version = "0.41", default-features = false, features = ["read", "std", "wasm"] }
@@ -30,6 +31,9 @@ serde_json = "1"
 sha2 = "0.10"
 tree-sitter = "0.27"
 tree-sitter-c = "0.24"
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }

@@ -2,14 +2,63 @@
 //! and pure-Rust embedded Protobuf `FileDescriptorProto` wire schema recovery.
 
 use crate::ir::{CertificateInfo, CryptoConstant, ProtobufField, ProtobufMessage, ProtobufSchema, ProtocolArtifacts};
+use memchr::memmem;
 use std::collections::BTreeSet;
 
-const AES_SBOX_PREFIX: [u8; 16] = [0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76];
-const AES_INV_SBOX_PREFIX: [u8; 16] = [0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb];
-const SHA256_K_LE: [u8; 16] = [0x98, 0x2f, 0x8a, 0x42, 0x91, 0x44, 0x37, 0x71, 0xcf, 0xfb, 0xc0, 0xb5, 0xa5, 0xdb, 0xb5, 0xe9];
-const SHA256_K_BE: [u8; 16] = [0x42, 0x8a, 0x2f, 0x98, 0x71, 0x37, 0x44, 0x91, 0xb5, 0xc0, 0xfb, 0xcf, 0xe9, 0xb5, 0xdb, 0xa5];
-const CRC32_IEEE_LE: [u8; 16] = [0x00, 0x00, 0x00, 0x00, 0x96, 0x30, 0x07, 0x77, 0x2c, 0x61, 0x0e, 0xee, 0xba, 0x51, 0x09, 0x99];
-const CRC32_IEEE_BE: [u8; 16] = [0x00, 0x00, 0x00, 0x00, 0x77, 0x07, 0x30, 0x96, 0xee, 0x0e, 0x61, 0x2c, 0x99, 0x09, 0x51, 0xba];
+/// The AES S-box and its inverse, computed from their definition.
+fn aes_sboxes() -> ([u8; 256], [u8; 256]) {
+    let (mut fwd, mut inv) = ([0u8; 256], [0u8; 256]);
+    let (mut p, mut q) = (1u8, 1u8);
+    loop {
+        p ^= (p << 1) ^ if p & 0x80 != 0 { 0x1b } else { 0 }; // times 3
+        q ^= q << 1; // divided by 3
+        q ^= q << 2;
+        q ^= q << 4;
+        q ^= if q & 0x80 != 0 { 0x09 } else { 0 };
+        fwd[p as usize] = 0x63 ^ q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4);
+        if p == 1 {
+            break;
+        }
+    }
+    fwd[0] = 0x63;
+    for (i, &v) in fwd.iter().enumerate() {
+        inv[v as usize] = i as u8;
+    }
+    (fwd, inv)
+}
+
+/// The 64 round constants of SHA-256: the first fractional bits of the cube roots of the primes.
+fn sha256_constants() -> Vec<u32> {
+    let primes = (2u128..).filter(|n| (2..*n).take_while(|d| d * d <= *n).all(|d| n % d != 0));
+    primes
+        .take(64)
+        .map(|p| {
+            // The largest r with r^3 <= p * 2^96 is the root times 2^32.
+            let (mut lo, mut hi) = (0u128, 1u128 << 35);
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if mid * mid * mid <= p << 96 {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            lo as u32
+        })
+        .collect()
+}
+
+fn crc32_table() -> Vec<u32> {
+    (0..256u32).map(|n| (0..8).fold(n, |c, _| if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 })).collect()
+}
+
+fn words(v: &[u32], big: bool) -> Vec<u8> {
+    v.iter().flat_map(|w| if big { w.to_be_bytes() } else { w.to_le_bytes() }).collect()
+}
+
+const COMPLETE: &str = "complete table";
+/// Sixteen bytes also occur in programs that look for them, or that only quote them.
+const HINT: &str = "constant only";
 const MD5_IV_LE: [u8; 16] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
 const CHACHA_SIGMA: &[u8; 16] = b"expand 32-byte k";
 const CHACHA_TAU: &[u8; 16] = b"expand 16-byte k";
@@ -20,26 +69,24 @@ pub fn extract(data: &[u8]) -> Option<ProtocolArtifacts> {
         return None;
     }
     let mut crypto = Vec::new();
-    let mut seen_alg = BTreeSet::new();
-    let sigs: &[(&str, &str, &[u8])] = &[
-        ("AES", "forward_sbox", &AES_SBOX_PREFIX),
-        ("AES", "inverse_sbox", &AES_INV_SBOX_PREFIX),
-        ("SHA-256", "round_constants_le", &SHA256_K_LE),
-        ("SHA-256", "round_constants_be", &SHA256_K_BE),
-        ("CRC32-IEEE", "lookup_table_le", &CRC32_IEEE_LE),
-        ("CRC32-IEEE", "lookup_table_be", &CRC32_IEEE_BE),
-        ("MD5/SHA-1", "init_vector_le", &MD5_IV_LE),
-        ("ChaCha20/Salsa20", "sigma_constant", CHACHA_SIGMA),
-        ("ChaCha20/Salsa20", "tau_constant", CHACHA_TAU),
+    let (sbox, inverse) = aes_sboxes();
+    let (k, crc) = (sha256_constants(), crc32_table());
+    let sigs: [(&str, &str, Vec<u8>, &str); 9] = [
+        ("AES", "forward_sbox", sbox.to_vec(), COMPLETE),
+        ("AES", "inverse_sbox", inverse.to_vec(), COMPLETE),
+        ("SHA-256", "round_constants_le", words(&k, false), COMPLETE),
+        ("SHA-256", "round_constants_be", words(&k, true), COMPLETE),
+        ("CRC32-IEEE", "lookup_table_le", words(&crc, false), COMPLETE),
+        ("CRC32-IEEE", "lookup_table_be", words(&crc, true), COMPLETE),
+        ("MD5/SHA-1", "init_vector_le", MD5_IV_LE.to_vec(), HINT),
+        ("ChaCha20/Salsa20", "sigma_constant", CHACHA_SIGMA.to_vec(), HINT),
+        ("ChaCha20/Salsa20", "tau_constant", CHACHA_TAU.to_vec(), HINT),
     ];
-    for &(alg, kind, pat) in sigs {
-        if let Some(pos) = data.windows(pat.len()).position(|w| w == pat) {
-            if seen_alg.insert((alg, kind)) {
-                crypto.push(CryptoConstant { algorithm: alg.into(), kind: kind.into(), offset: pos as u64 });
-            }
+    for (alg, kind, pat, evidence) in sigs {
+        if let Some(pos) = memmem::find(data, &pat) {
+            crypto.push(CryptoConstant { algorithm: alg.into(), kind: kind.into(), offset: pos as u64, evidence: evidence.into() });
         }
     }
-
     // Embedded PEM certificates and public keys
     let mut certificates = Vec::new();
     let pem_markers: &[(&str, &[u8], &[u8])] = &[
@@ -50,10 +97,10 @@ pub fn extract(data: &[u8]) -> Option<ProtocolArtifacts> {
     for &(kind, begin, end) in pem_markers {
         let mut from = 0usize;
         while certificates.len() < 32 {
-            let Some(rel) = data[from..].windows(begin.len()).position(|w| w == begin) else { break };
+            let Some(rel) = memmem::find(&data[from..], begin) else { break };
             let start = from + rel;
             let search = &data[start..data.len().min(start + 32 * 1024)];
-            if let Some(erel) = search.windows(end.len()).position(|w| w == end) {
+            if let Some(erel) = memmem::find(search, end) {
                 let len = erel + end.len();
                 certificates.push(CertificateInfo { kind: kind.into(), offset: start as u64, bytes: len as u64 });
                 from = start + len;
@@ -286,7 +333,7 @@ fn scan_raw_protobuf_descriptors(data: &[u8], out: &mut Vec<ProtobufSchema>, see
     let needle = b".proto";
     let mut from = 0usize;
     while out.len() < 32 {
-        let Some(rel) = data[from..].windows(needle.len()).position(|w| w == needle) else { break };
+        let Some(rel) = memmem::find(&data[from..], needle) else { break };
         let end = from + rel + needle.len();
         let lo = end.saturating_sub(120);
         for start in lo..end.saturating_sub(6) {
@@ -342,7 +389,7 @@ fn scan_gzip_protobuf_descriptors(data: &[u8], out: &mut Vec<ProtobufSchema>, se
     let mut from = 0usize;
     let mut attempts = 0usize;
     while out.len() < 32 && attempts < 64 {
-        let Some(rel) = data[from..].windows(3).position(|w| w == [0x1f, 0x8b, 0x08]) else { break };
+        let Some(rel) = memmem::find(&data[from..], &[0x1f, 0x8b, 0x08]) else { break };
         let pos = from + rel;
         attempts += 1;
         let slice = &data[pos..data.len().min(pos + 64 * 1024)];
@@ -372,10 +419,32 @@ mod tests {
     }
 
     #[test]
+    fn computed_tables_match_the_published_values() {
+        let (sbox, inverse) = aes_sboxes();
+        assert_eq!(sbox[..4], [0x63, 0x7c, 0x77, 0x7b]);
+        assert_eq!((sbox[0x53], sbox[0xff]), (0xed, 0x16)); // FIPS 197
+        assert_eq!((inverse[0], inverse[0xff]), (0x52, 0x7d));
+        let k = sha256_constants();
+        assert_eq!((k[0], k[1], k[63]), (0x428a2f98, 0x71374491, 0xc67178f2)); // FIPS 180-4
+        let crc = crc32_table();
+        assert_eq!((crc[1], crc[255]), (0x77073096, 0x2d02ef8d));
+    }
+
+    #[test]
+    fn a_program_that_looks_for_ciphers_does_not_contain_them() {
+        // The first sixteen bytes of each table, as a scanner would carry them.
+        let mut scanner = aes_sboxes().0[..16].to_vec();
+        scanner.extend_from_slice(&words(&sha256_constants(), false)[..16]);
+        scanner.extend_from_slice(&words(&crc32_table(), false)[..16]);
+        scanner.extend_from_slice(&[0xaa; 1024]);
+        assert!(extract(&scanner).is_none());
+    }
+
+    #[test]
     fn detects_crypto_pem_and_protobuf_descriptor() {
         let mut blob = Vec::new();
-        blob.extend_from_slice(&AES_SBOX_PREFIX);
-        blob.extend_from_slice(&SHA256_K_LE);
+        blob.extend_from_slice(&aes_sboxes().0);
+        blob.extend_from_slice(&words(&sha256_constants(), false));
         blob.extend_from_slice(b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
 
         // Build FileDescriptorProto: file="telemetry.proto", package="acme.v1", message="Reading" { int64 timestamp = 1; double value = 2; }

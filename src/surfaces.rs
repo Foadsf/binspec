@@ -268,7 +268,7 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
             engines_map.entry(lang.into()).or_default().insert(base.to_string());
         }
     }
-    if data.windows(4).any(|w| w == b"BSJB") && m.format == "PE" {
+    if crate::dotnet::is_dotnet_pe(data) {
         engines_map.entry("dotnet".into()).or_default().insert("CLR_METADATA_BSJB".into());
     }
     let scripting_engines: Vec<ScriptingEngine> =
@@ -284,7 +284,15 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
     let mut ipc_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut net_set: BTreeSet<(String, Option<String>, String)> = BTreeSet::new();
 
-    let has_webview2_marker = strings.iter().any(|s| s.contains("WRY_WEBVIEW") || s.contains("Chrome_WidgetWin_0") || s.contains("WebView2Loader"));
+    // A program can name these things because it looks for them, so the text counts only where the
+    // program is able to do what it would stand for.
+    let links_to = |names: &[&str]| m.libraries.iter().any(|l| names.iter().any(|n| l.to_ascii_lowercase().contains(n)));
+    let windows = m.format.contains("PE") || m.os == "windows";
+    let has_windows = matches!(subsys, Some("windows_gui" | "windows_ce_gui")) || links_to(&["user32", "win32u", "comctl32", "webview2"]);
+    let has_network = !windows || has_windows || links_to(&["ws2_32", "wsock32", "winhttp", "wininet", "urlmon", "curl", "websocket"]);
+    let has_webview2_marker = windows
+        && has_windows
+        && strings.iter().any(|s| s.contains("WRY_WEBVIEW") || s.contains("Chrome_WidgetWin_0") || s.contains("WebView2Loader"));
     let has_http_api = syms.iter().any(|s| {
         matches!(s.as_str(), "curl_easy_setopt" | "WinHttpOpen" | "InternetOpenA" | "InternetOpenW" | "SSL_connect" | "connect" | "send" | "fetch")
     });
@@ -307,13 +315,13 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
             scan_exit_codes(s, &mut exit_codes);
         }
         let low = s.to_ascii_lowercase();
-        if low.contains("remote-debugging-port") {
+        if has_network && low.contains("remote-debugging-port") {
             ipc_set.insert(("cdp".into(), "string --remote-debugging-port".into()));
         }
-        if low.contains("org.gtk.actions") {
+        if !windows && low.contains("org.gtk.actions") {
             ipc_set.insert(("gactions".into(), "string org.gtk.Actions".into()));
         }
-        if low.contains("org.freedesktop.dbus") {
+        if !windows && low.contains("org.freedesktop.dbus") {
             ipc_set.insert(("dbus".into(), "string org.freedesktop.DBus".into()));
         }
         if low.contains("xml-rpc") || low.contains("xmlrpc") {
@@ -337,7 +345,7 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
                 }
             }
         }
-        if s.contains("WRY_WEBVIEW") || s.contains("Chrome_WidgetWin_0") || s.contains("WebView2Loader") {
+        if has_webview2_marker && (s.contains("WRY_WEBVIEW") || s.contains("Chrome_WidgetWin_0") || s.contains("WebView2Loader")) {
             ipc_set.insert(("webview2-cdp".into(), "WebView2 host class / loader".into()));
         }
         if has_http_api || s.contains("/api/") || s.contains("/v1/") || s.contains("/graphql") {
@@ -577,5 +585,33 @@ mod tests {
         assert!(cli.notable_flags.contains(&"--headless".to_string()));
         assert!(cli.notable_flags.contains(&"--json".to_string()));
         assert!(s.network_endpoints.iter().any(|e| e.host.as_deref() == Some("api.myapp.io") && e.path == "/v1/projects"));
+    }
+
+    #[test]
+    fn a_program_that_looks_for_frameworks_does_not_use_them() {
+        let mut m = crate::analyze::empty_model();
+        (m.format, m.os, m.kind) = ("PE".into(), "windows".into(), "executable".into());
+        m.libraries = vec!["KERNEL32.dll".into(), "ntdll.dll".into()];
+        let known = "WRY_WEBVIEWChrome_WidgetWin_0WebView2Loader--remote-debugging-portorg.gtk.Actionsorg.freedesktop.DBus";
+        m.strings.push(StringRef { address: 0x1000, value: known.into() });
+        let mut pe = vec![0u8; 0x120];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[0xdc..0xde].copy_from_slice(&3u16.to_le_bytes()); // console
+        pe.extend_from_slice(b"BSJB.bamlMSBAMLXBF\0 more");
+
+        m.ui = crate::ui::extract(&pe, &m);
+        assert!(m.ui.is_none());
+        let looks = discover(&pe, &m, None);
+        if let Some(s) = &looks {
+            assert_eq!(s.fabric, "cli");
+            assert_eq!(s.ui_observability, "none_confirmed");
+            assert!(s.app_model.is_none() && s.scripting_engines.is_empty() && s.ipc_protocols.is_empty());
+        }
+        // The same text in a program that opens windows is evidence.
+        m.libraries.push("USER32.dll".into());
+        assert_eq!(discover(&pe, &m, None).unwrap().app_model.as_deref(), Some("chromium"));
     }
 }

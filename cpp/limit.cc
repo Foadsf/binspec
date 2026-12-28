@@ -11,14 +11,22 @@
 #include <unistd.h>
 #endif
 
+static int status = 0;
+
+/// Ends the process if its memory is limited. For allocators that find none left: the C library of
+/// mimalloc has a `std::get_new_handler` of its own, which never knows a handler.
+extern "C" void bs_out_of_memory(void)
+{
+  if (status != 0) std::_Exit(status);
+}
+
 /// The process may allocate `more` bytes from now on; beyond that it ends with the exit code `code`.
 /// Some code makes the decompiler add to a block forever, which would otherwise take all memory
 /// long before the time is up. Systems that do not support a limit are left without one.
 extern "C" void bs_limit_memory(uint64_t more, int code)
 {
-  static int status;
   status = code;
-  std::set_new_handler([] { std::_Exit(status); });
+  std::set_new_handler(bs_out_of_memory);
   if (sizeof(void *) < 8) return;
 #ifdef _WIN32
   HANDLE job = CreateJobObjectW(nullptr, nullptr);

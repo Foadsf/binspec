@@ -40,6 +40,7 @@ pub struct CacheKey<'a> {
     pub redact_secrets: bool,
     pub ui_capture_sha256: Option<String>,
     pub har_sha256: Option<String>,
+    pub locate: bool,
 }
 
 impl CacheKey<'_> {
@@ -93,6 +94,9 @@ impl CacheKey<'_> {
         if let Some(har) = &self.har_sha256 {
             feed(&mut h, "har", har);
         }
+        if self.locate {
+            feed(&mut h, "locate", "true");
+        }
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 }
@@ -127,27 +131,10 @@ pub fn put(dir: &Path, key: &str, model: &Model) -> Result<()> {
     Ok(())
 }
 
-/// Content-addressed key for an individual function's decompiler `Output`.
-pub fn fn_digest(arch: &str, compiler: &str, addr: u64, code_bytes: &[u8], context_digest: &str, declared_sig: Option<&str>) -> String {
-    let mut h = Sha256::new();
-    h.update(env!("CARGO_PKG_VERSION").as_bytes());
-    h.update(b"|");
-    h.update(arch.as_bytes());
-    h.update(b"|");
-    h.update(compiler.as_bytes());
-    h.update(b"|");
-    h.update(addr.to_le_bytes());
-    h.update(b"|");
-    h.update(context_digest.as_bytes());
-    h.update(b"|");
-    if let Some(sig) = declared_sig {
-        h.update(sig.as_bytes());
-    }
-    h.update(b"|");
-    h.update(code_bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+/// Key of one function's reading. `context` stands for the program, its debug information and the options.
+pub fn fn_digest(context: &str, addr: u64) -> String {
+    crate::sha256(format!("{context}|{addr:x}").as_bytes())
 }
-
 pub fn get_fn(dir: &Path, key: &str) -> Option<crate::engine::Output> {
     let text = std::fs::read_to_string(dir.join("fns").join(format!("{key}.json"))).ok()?;
     serde_json::from_str(&text).ok()
@@ -196,6 +183,7 @@ mod tests {
             redact_secrets: false,
             ui_capture_sha256: None,
             har_sha256: None,
+            locate: false,
         }
         .digest();
         let m = Model {
@@ -229,6 +217,7 @@ mod tests {
             security: None,
             protocols: None,
             data: None,
+            code_map: Vec::new(),
         };
         put(&dir, &key, &m).unwrap();
         let loaded = get(&dir, &key).expect("cache hit");

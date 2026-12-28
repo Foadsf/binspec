@@ -1620,6 +1620,7 @@ mod tests {
             security: None,
             protocols: None,
             data: None,
+            code_map: Vec::new(),
         };
         let opts = Options {
             job: crate::engine::Job {
@@ -1637,6 +1638,8 @@ mod tests {
                 member: None,
                 scan_prologues: false,
                 max_insns: 1000,
+                measure: false,
+                locate: false,
             },
             jobs: 1,
             timeout: std::time::Duration::from_secs(5),
@@ -1698,6 +1701,8 @@ mod tests {
                 member: None,
                 scan_prologues: false,
                 max_insns: 1000,
+                measure: false,
+                locate: false,
             },
             jobs: 1,
             timeout: std::time::Duration::from_secs(5),
@@ -1759,6 +1764,8 @@ mod tests {
                 member: None,
                 scan_prologues: false,
                 max_insns: 1000,
+                measure: false,
+                locate: false,
             },
             jobs: 1,
             timeout: std::time::Duration::from_secs(5),
