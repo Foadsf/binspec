@@ -882,7 +882,9 @@ fn bottlenecks_are_found_and_the_better_versions_are_not() {
         let mut found = rules(&fixture(name));
         // Two transfers of one byte each: in and out.
         found.entry("bad_transfer".into()).or_default().dedup();
-        assert_eq!(found, expected, "{name}\n{}", text(&fixture(name), &["-q", "--bottlenecks"]));
+        let wrong: Vec<&String> = expected.keys().chain(found.keys()).filter(|f| expected.get(*f) != found.get(*f)).collect();
+        let shown: String = wrong.iter().map(|w| text(&fixture(name), &["-q", "-f", "c", "--function", w])).collect();
+        assert!(wrong.is_empty(), "{name}: {wrong:?} should have {expected:?}, not {found:?}\n{shown}");
     }
 }
 

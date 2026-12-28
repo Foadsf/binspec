@@ -29,8 +29,10 @@ int main(void)
     replace(text);
     for (int i = 0; i < VALUES; i++)
         values[i] = (float)i;
-    for (int i = 0; i < 40000; i++)
+    for (int i = 0; i < 40000; i++) {
+        values[i % VALUES] += 1; // or the compiler adds up only once
         all += add(values, VALUES);
+    }
     printf("%c %g\n", text[LENGTH - 1], all);
     free(text);
     free(values);

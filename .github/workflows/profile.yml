@@ -34,11 +34,12 @@ jobs:
           mkdir -p p/full p/stripped
           gcc -O2 -g -fno-builtin-strlen -o p/full/hot tests/programs/hot.c
           strip -s -o p/stripped/hot p/full/hot
+          target/fast/binspec -q -f c --function add --function replace p/full/hot
           for v in full stripped; do
             for graph in '--call-graph dwarf' ''; do
               $perf record -q -e cpu-clock -F 499 $graph -o p/data p/$v/hot
               $perf script --no-inline --show-mmap-events -i p/data > p/$v.txt
-              echo "== $v $graph" && head -30 p/$v.txt && grep -c cpu-clock p/$v.txt
+              echo "== $v $graph" && grep hot p/$v.txt | head -30 && grep -c cpu-clock p/$v.txt
               target/fast/binspec -q p/$v/hot --profile p/$v.txt
               target/fast/binspec -q p/$v/hot --profile p/$v.txt -f json > p/report.json
               GRAPH="$graph" VERSION=$v python3 - <<'END'

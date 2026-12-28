@@ -122,6 +122,17 @@ fn real_value(e: &Expr) -> Option<f64> {
     }
 }
 
+/// The parts of a sum, and whether they are added or subtracted.
+fn summands<'a>(e: &'a Expr, plus: bool, out: &mut Vec<(&'a Expr, bool)>) {
+    match uncast(e) {
+        Expr::Binary { op: op @ ("+" | "-"), left, right } => {
+            summands(left, plus, out);
+            summands(right, plus == (*op == "+"), out);
+        }
+        e => out.push((e, plus)),
+    }
+}
+
 /// Quarters, halves and whole numbers add up without rounding for a long time; tenths do not.
 fn exact(v: f64) -> bool {
     !v.is_finite() || (v * 1_048_576.0).fract() == 0.0
@@ -222,7 +233,8 @@ struct Checker<'a> {
     types: Types<'a>,
     /// Library functions by the name they have here, also those recognised without a name.
     known: &'a BTreeMap<&'a str, &'a str>,
-    /// Values of variables that get exactly one in the whole function.
+    /// Values of variables that get exactly one in the whole function, apart from literals: a
+    /// division on ARM gives zero when dividing by zero, which becomes a second assignment.
     single: BTreeMap<&'a str, &'a Expr>,
     /// Variables whose address is used, so that a call can change them.
     shared: BTreeSet<&'a str>,
@@ -395,14 +407,14 @@ impl<'a> Checker<'a> {
             }
         }
         let (Expr::Var(name) | Expr::Global(name)) = target else { return };
-        // sum = (float)((double)sum + x)
-        let Expr::Binary { op: op @ ("+" | "-"), left, right } = uncast(value) else { return };
+        // sum = (float)((double)sum + x), or several at once: sum = sum + x + y + z
+        let mut terms = Vec::new();
+        summands(value, true, &mut terms);
         let own = |e: &Expr| matches!(uncast(e), Expr::Var(n) | Expr::Global(n) if n == name);
-        let added = match (own(left), own(right)) {
-            (true, false) => right,
-            (false, true) if *op == "+" => left,
-            _ => return,
-        };
+        if terms.len() < 2 || terms.iter().filter(|t| own(t.0)).count() != 1 || terms.iter().any(|t| own(t.0) && !t.1) {
+            return;
+        }
+        let Some(added) = terms.iter().map(|t| t.0).filter(|t| !own(t)).max_by_key(|t| real_value(t).is_none()) else { return };
         let Some(bits) = self.float(target) else { return };
         match (real_value(added), bits) {
             (Some(v), _) if exact(v) => {}
@@ -664,7 +676,12 @@ pub fn find(m: &Model) -> Vec<Finding> {
         }
         all(&f.body, &mut shared);
         let parameters: BTreeSet<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
-        let single = values.into_iter().filter(|(n, v)| v.len() == 1 && !parameters.contains(n) && !shared.contains(n)).map(|(n, v)| (n, v[0])).collect();
+        let single = values.into_iter().filter_map(|(n, v)| {
+            let mut calculated = v.into_iter().filter(|e| int_value(e).is_none() && real_value(e).is_none());
+            let one = calculated.next().filter(|_| calculated.next().is_none() && !parameters.contains(n) && !shared.contains(n))?;
+            Some((n, one))
+        });
+        let single = single.collect();
         let mut c = Checker { f, types, known: &known, single, shared, loops: Vec::new(), position: 0, current: None, found: Vec::new() };
         c.list(&f.body);
         let map = m.code_map.binary_search_by_key(&f.address, |c| c.function).ok().map(|i| &m.code_map[i]);
@@ -740,6 +757,8 @@ mod tests {
         let sum = |ty: &str| rules(&format!("{ty} f({ty} *v,int8 n)"), &format!(" {ty} s;\n s = 0.0;\n do {{\n  s = s + *v;\n  v = v + 1;\n  n = n + -1;\n }} while (n != 0);\n return s;"));
         assert_eq!(sum("float4"), ["BSNUM001"]);
         assert_eq!(sum("float8"), NONE);
+        let several = " float4 s;\n s = 0.0;\n do {\n  s = s + *v + v[1] + v[2];\n  v = v + 3;\n  n = n + -3;\n } while (n != 0);\n return s;";
+        assert_eq!(rules("float4 f(float4 *v,int8 n)", several), ["BSNUM001"]);
         let step = |by: &str| rules("float8 f(float8 end)", &format!(" float8 t;\n t = 0.0;\n do {{\n  use(t);\n  t = t + {by};\n }} while (t < end);\n return t;"));
         assert_eq!(step("0.1"), ["BSNUM002"]);
         assert_eq!(step("0.25"), NONE);
@@ -750,6 +769,7 @@ mod tests {
     fn integers_that_lose_their_fraction() {
         assert_eq!(rules("float8 f(int4 a,int4 b)", " return (float8)(a / b);"), ["BSNUM003"]);
         assert_eq!(rules("float8 f(int4 a,int4 b)", " int4 q;\n q = a / b;\n return (float8)q;"), ["BSNUM003"]);
+        assert_eq!(rules("float8 f(int4 a,int4 b)", " int4 q;\n q = 0;\n if (b != 0) {\n  q = a / b;\n }\n return (float8)q;"), ["BSNUM003"]);
         assert_eq!(rules("float8 f(int4 a,int4 b)", " return (float8)a / (float8)b;"), NONE);
         assert_eq!(rules("int4 f(int4 a,int4 b)", " return (a / b) * 100;"), ["BSNUM004"]);
         assert_eq!(rules("int4 f(int4 a,int4 b)", " return (a * 100) / b;"), NONE);
