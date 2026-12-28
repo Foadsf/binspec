@@ -53,7 +53,9 @@ extern "C" {
         n: usize,
     ) -> c_int;
     fn bs_declare(s: *mut c_void, text: *const c_char) -> c_int;
+    fn bs_set_convention(s: *mut c_void, addr: u64, name: *const c_char) -> c_int;
     fn bs_limit_memory(more: u64, code: c_int);
+    fn bs_follow_purges(s: *mut c_void);
     fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, emit: EmitFn, ctx: *mut c_void) -> c_int;
 }
 
@@ -205,6 +207,11 @@ impl Engine {
                 }
             }
         }
+        // The system's functions do not follow the convention of the program's own.
+        let delphi = p.compiler == crate::delphi::COMPILER;
+        if delphi {
+            unsafe { bs_follow_purges(s) };
+        }
         for i in &p.imports {
             if unsafe { bs_address_ok(s, i.addr) } == 0 {
                 continue;
@@ -218,6 +225,9 @@ impl Engine {
                     continue; // its contents, the import's address, say the same
                 }
                 e.check(unsafe { bs_add_import_slot(s, slot, i.addr) })?;
+            }
+            if !i.is_data && delphi {
+                e.check(unsafe { bs_set_convention(s, i.addr, c"__stdcall".as_ptr()) })?;
             }
             if !i.is_data {
                 if let Some(d) = prototype(p, &i.name, i.addr) {
@@ -265,7 +275,8 @@ impl Engine {
         }
         // Order records so embedded value-field dependencies are populated before enclosing records.
         let mut remaining: Vec<&crate::ir::TypeDef> = stubs_added;
-        for _ in 0..8 {
+        let names: std::collections::BTreeSet<&str> = records.iter().map(|r| r.name.as_str()).collect();
+        for _ in 0..64 {
             if remaining.is_empty() {
                 break;
             }
@@ -285,7 +296,7 @@ impl Engine {
                         .next()
                         .unwrap_or("")
                         .trim();
-                    base != t.name && !defined_types.contains(base) && records.iter().any(|r| r.name == base)
+                    base != t.name && !defined_types.contains(base) && names.contains(base)
                 });
                 if pending_dep {
                     next_round.push(t);

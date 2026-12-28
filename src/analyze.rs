@@ -222,6 +222,9 @@ fn program(
     }
     let _ = specs;
     assemble(&p, &info, o, d, m, &vtable_slots);
+    if p.delphi.is_some() && !o.only.is_empty() {
+        keep_used_types(m);
+    }
     if o.skip_runtime {
         filter_runtime_functions(m);
     }
@@ -231,6 +234,37 @@ fn program(
     m.security = crate::security::audit(data, m);
     m.protocols = crate::protocols::extract(data);
     Ok(())
+}
+
+/// Leaves the types that the described functions mention, and those these types contain.
+fn keep_used_types(m: &mut Model) {
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(String::from)
+    }
+    let mut work: BTreeSet<String> = BTreeSet::new();
+    for f in &m.functions {
+        let declared = f.declared.iter().flat_map(|d| d.parameters.iter().chain(&d.locals).map(|v| &v.ty).chain([&d.returns]));
+        work.extend(f.parameters.iter().chain(&f.locals).map(|v| &v.ty).chain([&f.returns]).chain(declared).flat_map(|t| words(t.as_str())));
+        walk_ref(
+            &f.body,
+            &mut |e| {
+                if let Expr::Cast { to, .. } = e {
+                    work.extend(words(to));
+                }
+            },
+            &mut |_| {},
+        );
+    }
+    let types: BTreeMap<&str, &crate::ir::TypeDef> = m.types.iter().map(|t| (t.name.as_str(), t)).collect();
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut work: Vec<String> = work.into_iter().collect();
+    while let Some(w) = work.pop() {
+        if let Some(t) = types.get(w.as_str()).filter(|_| !used.contains(&w)) {
+            work.extend(t.fields.iter().filter(|f| !f.ty.ends_with('*')).flat_map(|f| words(&f.ty)));
+            used.insert(w);
+        }
+    }
+    m.types.retain(|t| used.contains(&t.name));
 }
 
 fn is_weak_type(ty: &str) -> bool {
@@ -747,7 +781,8 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     let broken = |f: &Found| f.out.error.is_some() || f.out.warnings.iter().any(|w| w.contains("ad instruction"));
     let called: BTreeSet<u64> = d.done.values().filter(|f| !broken(f)).flat_map(|f| f.out.calls.iter().map(|c| c.0)).collect();
     let before = d.done.len();
-    d.done.retain(|a, f| p.seeds.contains_key(a) || called.contains(a) || !broken(f));
+    let sure = |a: &u64| p.seeds.get(a).is_some_and(|s| s.source != "call_scan");
+    d.done.retain(|a, f| sure(a) || called.contains(a) || !broken(f));
     if d.done.len() < before {
         m.diagnostics.push(format!("{} addresses that looked like functions hold data", before - d.done.len()));
     }
@@ -859,7 +894,9 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             };
             asked.extend(short.iter().map(|c| (*c, *callee)));
             again.extend(short);
-            let header = wide_parameters(&header, most > l.parameters.len());
+            // Delphi passes small values in a part of a register and leaves the rest as it is.
+            let widen = p.compiler != crate::delphi::COMPILER;
+            let header = wide_parameters(&header, most > l.parameters.len(), widen);
             let own = format!("fn_{callee:x}(");
             for at in calls.iter().map(|c| c.1).chain([*callee]).collect::<BTreeSet<u64>>() {
                 let text = format!("extern {};", header.replacen(&own, &format!("fn_{at:x}("), 1));
@@ -893,14 +930,14 @@ fn result_type(header: &str) -> Option<String> {
 }
 /// How much of a parameter a function looks at says little about what is passed, so small types
 /// become whole words. Some callers may pass more than the callee was found to read.
-fn wide_parameters(header: &str, more: bool) -> String {
+fn wide_parameters(header: &str, more: bool, widen: bool) -> String {
     let Some((name, list)) = header.split_once('(') else { return header.to_string() };
     let small = ["char", "bool", "int1", "int2", "uint1", "uint2", "xunknown1", "xunknown2", "wchar2"];
     let mut list: Vec<String> = list
         .trim_end_matches(')')
         .split(',')
         .map(|p| match p.trim().split_once(' ') {
-            Some((ty, v)) if small.contains(&ty) && !v.contains('*') => format!("xunknown4 {v}"),
+            Some((ty, v)) if widen && small.contains(&ty) && !v.contains('*') => format!("xunknown4 {v}"),
             _ => p.trim().to_string(),
         })
         .collect();
@@ -928,7 +965,9 @@ fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<u64> {
         let mask = if p.arch == "arm" { !1 } else { !0 };
         let align = if matches!(p.arch.as_str(), "aarch64" | "mips" | "powerpc" | "powerpc64" | "sparc" | "loongarch64") { 3 } else { 0 };
         let mut check = |a: u64| {
-            if a >= 0x1000 && a & align == 0 && p.is_code(a & mask) {
+            // Delphi keeps constants between its functions.
+            let mixed = p.compiler == crate::delphi::COMPILER;
+            if a >= 0x1000 && a & align == 0 && p.is_code(a & mask) && (!mixed || crate::delphi::begins_function(p, a)) {
                 v.push(a & mask);
             }
         };
@@ -990,6 +1029,11 @@ impl Resolver<'_> {
 
     fn text(&self, a: u64, min: usize) -> Option<String> {
         self.p.segment_at(a)?;
+        if self.p.delphi.is_some() {
+            if let Some(s) = crate::delphi::literal(self.p, a) {
+                return Some(s);
+            }
+        }
         if self.p.is_writable(a) || self.p.is_code(a) {
             return None;
         }
@@ -1156,6 +1200,10 @@ fn strings(p: &Program, quoted: &BTreeSet<&str>) -> Vec<StringRef> {
                 }
             }
         }
+    }
+    for &a in p.delphi.iter().flat_map(|d| &d.literals) {
+        let text = crate::delphi::literal(p, a).filter(|t| t.chars().count() >= 4 && !quoted.contains(t.as_str()));
+        out.extend(text.map(|value| StringRef { address: a, value }));
     }
     out.sort_by(|a, b| (a.address, &a.value).cmp(&(b.address, &b.value)));
     out
@@ -1910,6 +1958,16 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             named_methods: Vec::new(),
         })
         .collect();
+    let name = |a: &u64| functions.get(a).cloned().unwrap_or_else(|| format!("fn_{a:x}"));
+    m.vtables.extend(p.delphi.iter().flat_map(|d| &d.classes).map(|c| Vtable {
+        class: c.name.clone(),
+        address: c.address,
+        bases: c.parent.iter().cloned().collect(),
+        methods: c.virtuals.iter().map(name).collect(),
+        unit: c.unit.clone(),
+        instance_size: Some(c.size),
+        named_methods: c.methods.clone(),
+    }));
 }
 
 #[cfg(test)]
@@ -1929,8 +1987,9 @@ mod tests {
         let code = "\n/* note */\nint4 fn_10(char param_1,char *param_2)\n\n{\n  return 0;\n}\n";
         let h = header(code, 0x10).unwrap();
         assert_eq!(h, "int4 fn_10(char param_1,char *param_2)");
-        assert_eq!(wide_parameters(&h, false), "int4 fn_10(xunknown4 param_1,char *param_2)");
-        assert_eq!(wide_parameters(&h, true), "int4 fn_10(xunknown4 param_1,char *param_2,...)");
+        assert_eq!(wide_parameters(&h, false, true), "int4 fn_10(xunknown4 param_1,char *param_2)");
+        assert_eq!(wide_parameters(&h, true, true), "int4 fn_10(xunknown4 param_1,char *param_2,...)");
+        assert_eq!(wide_parameters("int4 fn_10(bool param_1)", false, false), "int4 fn_10(bool param_1)");
         assert_eq!(header(code, 0x11), None);
     }
 

@@ -95,6 +95,9 @@ pub struct Program {
     /// Second entry points of functions, for callers that already share the callee's globals.
     pub aliases: BTreeMap<u64, u64>,
     pub notes: Vec<String>,
+    /// Data within code sections, as ranges in ascending order that do not overlap.
+    pub data: Vec<(u64, u64)>,
+    pub delphi: Option<crate::delphi::Delphi>,
     /// Name -> indices in `imports` for O(1) amortized deduplication during loading.
     pub import_index: HashMap<String, Vec<usize>>,
 }
@@ -122,7 +125,12 @@ impl Program {
     }
 
     pub fn is_code(&self, a: u64) -> bool {
-        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.data.len() as u64) && !self.in_data_section(a)
+        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.data.len() as u64) && !self.in_data_section(a) && !self.is_embedded_data(a)
+    }
+
+    fn is_embedded_data(&self, a: u64) -> bool {
+        let i = self.data.partition_point(|d| d.0 <= a);
+        i > 0 && a < self.data[i - 1].1
     }
 
     fn sections_at(&self, a: u64) -> impl Iterator<Item = &Section> {
@@ -671,6 +679,10 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
         BinaryFormat::Pe => {
             pdata(f, &mut p);
             go_pclntab(f, &mut p);
+            crate::delphi::read(&mut p);
+            if p.delphi.is_some() {
+                pe_relocated_code(f, &mut p);
+            }
         }
         BinaryFormat::MachO => {
             eh_frame(f, &mut p);
@@ -1316,6 +1328,36 @@ fn pdata(f: &object::File, p: &mut Program) {
         }
         p.seed(base + begin, None, size, "unwind_table");
     }
+}
+
+/// Places in the code that the loader would relocate a pointer to: callbacks and method tables.
+fn pe_relocated_code(f: &object::File, p: &mut Program) {
+    let Some(s) = f.section_by_name(".reloc") else { return };
+    let Ok(d) = s.data() else { return };
+    let base = f.relative_address_base();
+    let word = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let mut found = BTreeMap::new();
+    let mut o = 0;
+    while let (Some(page), Some(size)) = (word(o), word(o + 4)) {
+        if size < 8 {
+            break;
+        }
+        let end = o.saturating_add(size as usize).min(d.len());
+        for e in d[o + 8..end.max(o + 8)].chunks_exact(2) {
+            let e = u16::from_le_bytes([e[0], e[1]]);
+            let n = match e >> 12 {
+                3 => 4,
+                10 => 8,
+                _ => continue,
+            };
+            let at = base + page as u64 + (e & 0xfff) as u64;
+            found.extend(p.read(at, n).map(|a| (at, a)));
+        }
+        o = end;
+    }
+    let branches = crate::delphi::case_branches(p, &found);
+    found.retain(|_, a| !branches.contains(a) && crate::delphi::begins_function(p, *a));
+    p.pointers.extend(found.into_values());
 }
 
 /// Parse Mach-O compact `__unwind_info` section (version 1) for function starts and lengths.

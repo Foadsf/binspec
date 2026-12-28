@@ -280,6 +280,8 @@ struct Session {
   std::map<uintb, FormatSpec> formatFns; // word address -> format-string variadic spec
   std::map<uintb, std::vector<Address>> tables; // jump tables of the last function, by position of the jump
   std::set<uintb> cut; // those that were shortened
+  std::map<uintb, int4> purges; // word address -> bytes of arguments the function removes, or -1
+  bool followPurges = false;
   string error;
 
   Address code(uintb byteAddr) const
@@ -482,6 +484,8 @@ Datatype *resolveType(MemoryArchitecture *arch, const string &raw, int depth = 0
   if (s == "ssize_t" || s == "ptrdiff_t") return tf->getBase(ptrSize >= 8 ? 8 : 4, TYPE_INT);
   if (s == "float" || s == "float4") return tf->getBase(4, TYPE_FLOAT);
   if (s == "double" || s == "float8") return tf->getBase(8, TYPE_FLOAT);
+  if (s == "float80" || s == "float10") return tf->getBase(10, TYPE_FLOAT);
+  if (s == "char16_t") return tf->getBase(2, TYPE_UINT);
   if (s == "wchar_t") return tf->getBase(2, TYPE_UINT);
   return tf->findByName(s);
 }
@@ -879,6 +883,62 @@ int bs_add_global(Session *s, uint64_t addr, const char *name, const char *type_
   });
 }
 
+/// The bytes of arguments that the x86 function at `addr` removes from the stack when it returns,
+/// or -1 if no return is found.
+static int4 purgeOf(Session *s, uintb addr)
+{
+  auto known = s->purges.find(addr);
+  if (known != s->purges.end()) return known->second;
+  const Translate *trans = s->arch->translate;
+  AddrSpace *spc = s->arch->getDefaultCodeSpace();
+  FlowScan scan;
+  std::set<uintb> seen;
+  std::vector<uintb> work{addr};
+  int4 res = -1;
+  while (!work.empty() && seen.size() < 2000 && res < 0) {
+    uintb pc = work.back();
+    work.pop_back();
+    while (seen.size() < 2000 && seen.insert(pc).second) {
+      int4 len;
+      scan.reset();
+      try {
+        len = trans->oneInstruction(scan, Address(spc, pc));
+      } catch (const UnimplError &e) {
+        len = e.instruction_length;
+      } catch (const LowlevelError &) {
+        break;
+      }
+      if (len <= 0) break;
+      if (scan.ret) {
+        uint1 b[3] = {0, 0, 0};
+        s->arch->image->loadFill(b, len < 3 ? len : 3, Address(spc, pc));
+        res = b[0] == 0xc2 ? b[1] | b[2] << 8 : 0;
+        break;
+      }
+      work.insert(work.end(), scan.cbranch.begin(), scan.cbranch.end());
+      work.insert(work.end(), scan.branch.begin(), scan.branch.end());
+      if (!scan.falls) break;
+      pc += len;
+    }
+  }
+  s->purges[addr] = res;
+  return res;
+}
+
+/// The calling convention of a function that has no declaration, by its name in the compiler
+/// specification.
+int bs_set_convention(Session *s, uint64_t addr, const char *name)
+{
+  return guard(s, [&] {
+    Funcdata *fd = s->global()->queryFunction(s->code(addr));
+    ProtoModel *model = s->arch->getModel(name);
+    if (fd != nullptr && model != nullptr) fd->getFuncProto().setModel(model);
+  });
+}
+
+/// Look up how much of the stack each called function cleans up, in the function itself.
+void bs_follow_purges(Session *s) { s->followPurges = true; }
+
 int bs_declare(Session *s, const char *text)
 {
   static std::mutex parseCMutex;
@@ -912,7 +972,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     std::map<uintb, int4> seen;
     std::vector<uintb> work{entry.getOffset()};
     std::vector<uintb> tails, indirects;
-    std::set<uintb> jumps, forwards;
+    std::set<uintb> jumps, forwards, callees;
     bool plainReturn = false;
     uint64_t decisions = 0;
     bool anyBranch = false;
@@ -959,6 +1019,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           stops = true;
         }
         for (uintb t : scan.calls) {
+          callees.insert(t);
           auto f = s->functions.find(t);
           if (f != s->functions.end() && f->second) stops = true;
         }
@@ -970,6 +1031,22 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     bool stub = !anyBranch && indirects.size() == 1 && seen.size() <= 8;
     if (stub) tails.push_back(indirects[0]);
     for (uintb t : tails) fd->getOverride().insertFlowOverride(Address(spc, t), "callreturn");
+
+    if (s->followPurges) {
+      callees.insert(forwards.begin(), forwards.end());
+      for (uintb t : callees) {
+        int4 n = purgeOf(s, t);
+        if (n < 0) continue;
+        Address a(spc, t);
+        Funcdata *callee = s->global()->queryFunction(a);
+        if (callee == nullptr) {
+          string name;
+          arch->nameFunction(a, name);
+          callee = s->global()->addFunction(a, name)->getFunction();
+        }
+        callee->getFuncProto().setExtraPop(n + 4);
+      }
+    }
 
     if (last == 0) s->cut.clear();
     else {

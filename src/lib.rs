@@ -10,6 +10,7 @@ pub mod cache;
 pub mod capture;
 pub mod clift;
 pub mod debug;
+pub mod delphi;
 pub mod diff;
 pub mod dotnet;
 pub mod emit;

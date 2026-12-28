@@ -66,6 +66,12 @@ const TYPES: &[(&str, &str)] = &[
 /// Type of a literal such as `1U`, until `lower::settle_unsigned` finds out its size.
 pub const UNSIGNED: &str = "unsigned";
 
+/// The C99 spelling of one of the decompiler's own types, or a pointer to one.
+pub fn c_type(id: &str) -> String {
+    let (base, rest) = id.split_at(id.find(' ').unwrap_or(id.len()));
+    TYPES.iter().find(|t| t.0 == base).map_or_else(|| id.to_string(), |t| format!("{}{rest}", t.1))
+}
+
 fn type_name(id: &str) -> bool {
     if TYPES.iter().any(|t| t.0 == id) {
         return !matches!(id, "bool" | "char" | "void");
