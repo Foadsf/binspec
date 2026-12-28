@@ -169,6 +169,7 @@ $ binspec app --profile profile.txt
 
 - It also reads folded stacks (`main;work;copy 57`) and lines with an address and a count (`app.exe+0x26cf3 57`), which other profilers on Windows and macOS can be made to export.
 - "own" is the time in the instructions themselves, "total" includes everything that is called from there. Without recorded callers, time spent in libraries cannot be assigned to the place that calls them.
+- Processors report a sample a little late, so the time of a statement can show up at the one after it. The function is more reliable than the statement.
 - A finding is a hint. The rules are meant to miss something rather than to report what is fine; loops made of `goto` and code with vector instructions are mostly missed. Whether an imprecise formula hurts depends on the numbers, which binspec does not see.
 
 ## How far to trust it

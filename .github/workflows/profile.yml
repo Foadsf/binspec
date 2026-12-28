@@ -53,7 +53,7 @@ jobs:
               # strlen itself is in the C library; the call is what costs the time.
               assert first["rule"] == "BSTIME001" and first["statement_total"] > 50, first
           assert not full or any(f["name"] == "add" and f["own"] > 2 for f in functions), functions
-          assert not full or first["source"].endswith("hot.c:10") or not callers, first
+          assert not full or first["source"].endswith("hot.c:9") or not callers, first
           assert r["measured"]["unknown"] < 1, r["measured"]
           END
             done

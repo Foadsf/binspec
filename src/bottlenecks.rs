@@ -368,6 +368,13 @@ impl<'a> Checker<'a> {
             if let (Expr::Deref(p) | Expr::Index { base: p, .. }, Some(0)) = (t, int_value(v)) {
                 l.cleared.extend(pointer(p));
             }
+            // out = strcat(out, part) leaves `out` where it is.
+            if let Expr::Call(c) = uncast(v) {
+                let same = matches!(self.library(c), Some("strcat" | "strncat" | "wcscat" | "lstrcatA" | "lstrcatW" | "strcpy" | "strncpy" | "wcscpy" | "memcpy" | "memmove" | "memset"));
+                if same && c.arguments.first().map(uncast) == Some(uncast(t)) {
+                    return;
+                }
+            }
             if let Expr::Var(n) | Expr::Global(n) = t {
                 l.changed.insert(n.as_str());
             } else if let Expr::Part { base, .. } | Expr::Field { base, arrow: false, .. } = t {
@@ -732,6 +739,8 @@ mod tests {
         // Once is not too often.
         assert_eq!(rules(head, " uint8 u;\n u = strlen(s);\n do {\n  u = u - 1;\n } while (u != 0);"), NONE);
         assert_eq!(rules(head, " do {\n  strcat(s,t);\n  n = n + -1;\n } while (n != 0);"), ["BSTIME003"]);
+        assert_eq!(rules(head, " do {\n  s = strcat(s,t);\n  n = n + -1;\n } while (n != 0);"), ["BSTIME003"]);
+        assert_eq!(rules(head, " do {\n  s = strcat(t,s);\n  n = n + -1;\n } while (n != 0);"), ["BSTIME003"]);
         assert_eq!(rules(head, " do {\n  strcat(s,t);\n  s = s + 100;\n } while (*s != '\\0');"), NONE);
         assert_eq!(rules(head, " do {\n  write(1,s,1);\n  s = s + 1;\n } while (*s != '\\0');"), ["BSTIME005"]);
         assert_eq!(rules(head, " do {\n  write(1,s,0x1000);\n  s = s + 0x1000;\n } while (*s != '\\0');"), NONE);
