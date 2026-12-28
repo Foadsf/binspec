@@ -215,12 +215,22 @@ fn code() -> Code {
     c.start("table").at("case.0").at("case.1");
     c.start("case.0").put(&[0x53, 0x8b, 0xd8, 0x8b, 0xc3, 0x5b, 0xc3]);
     c.start("case.1").put(&[0x53, 0x8b, 0xda, 0x8b, 0xc3, 0x5b, 0xc3]);
+    // case eax of 0: begin Eight(...); Eight(...) end; 1: ... end. Nothing else calls that function.
+    c.start("switch").put(&[0x53, 0x8b, 0xda, 0x83, 0xf8, 1, 0x77, 7, 0xff, 0x24, 0x85]).at("switch.table").put(&[0x5b, 0xc3]);
+    c.start("switch.table").at("switch.0").at("switch.1");
+    c.start("switch.0").put(&[0x6a, 51, 0x6a, 52, 0xb9, 53, 0, 0, 0, 0xba, 54, 0, 0, 0, 0x8b, 0xc3]).go(0xe8, "eight");
+    c.put(&[0x6a, 61, 0x6a, 62, 0xb9, 63, 0, 0, 0, 0xba, 64, 0, 0, 0, 0x8b, 0xc3]).go(0xe8, "eight").put(&[0x5b, 0xc3]);
+    c.start("switch.1").put(&[0xb9, 73, 0, 0, 0, 0xba, 74, 0, 0, 0, 0x8b, 0xc3]).go(0xe8, "three").put(&[0x5b, 0xc3]);
+    c.start("three").put(&[0x0f, 0xaf, 0xc2, 0x03, 0xc1, 0xc3]);
+    c.start("eight").put(&[0x55, 0x8b, 0xec, 0x2b, 0x45, 0x0c, 0x03, 0x55, 0x08, 0x0f, 0xaf, 0xc2, 0x2b, 0xc1, 0x5d, 0xc2, 8, 0]);
+    // if Variable = 0 then Result := 65 else Result := 66
+    c.start("variable").put(&[0x83, 0x3d]).u32(BASE + 0x5000).put(&[0, 0x75, 6, 0xb8, 65, 0, 0, 0, 0xc3, 0xb8, 66, 0, 0, 0, 0xc3]);
     // Nothing calls it, but its address is taken.
     c.start("callback").put(&[0x53, 0x8b, 0xd8, 0x03, 0xda, 0x8b, 0xc3, 0x5b, 0xc3]);
     c.start("entry").put(&[0xb2, 1, 0xa1]).at("reference").go(0xe8, "create").put(&[0xc3]);
     c.start("reference").at("TMain.vmt");
     // Only a call from here says that this is a function.
-    c.start("island").go(0xe8, "alone").put(&[0xc3]);
+    c.start("island").go(0xe8, "alone").go(0xe8, "switch").go(0xe8, "variable").put(&[0xc3]);
     c.start("alone").put(&[0x8d, 0x04, 0x50, 0xc3]);
     c
 }
@@ -317,7 +327,7 @@ fn program(form: &[u8]) -> (Vec<u8>, BTreeMap<String, u32>) {
     b[0x3c] = 0x40;
     b.extend(b"PE\0\0");
     let put = |b: &mut Vec<u8>, n: &[u32], size: usize| n.iter().for_each(|n| b.extend(&n.to_le_bytes()[..size]));
-    put(&mut b, &[0x14c, 4], 2);
+    put(&mut b, &[0x14c, 5], 2);
     put(&mut b, &[0, 0, 0], 4);
     put(&mut b, &[224, 0x102, 0x10b, 0], 2);
     let entry = labels["entry"] - BASE;
@@ -337,6 +347,8 @@ fn program(form: &[u8]) -> (Vec<u8>, BTreeMap<String, u32>) {
         (b".text\0\0\0", TEXT, text.len(), text.len(), 0x6000_0020u32),
         (b".data\0\0\0", 0x3000, 0x100, 0, 0xc000_0040),
         (b".rsrc\0\0\0", 0x4000, rsrc.len(), rsrc.len(), 0x4000_0040),
+        // Only the permissions, as Delphi writes it.
+        (b".bss\0\0\0\0", 0x5000, 0x100, 0, 0xc000_0000),
         (b".reloc\0\0", 0x6000, reloc.len(), reloc.len(), 0x4200_0040),
     ] {
         b.extend(name);
@@ -439,6 +451,13 @@ fn functions_have_their_register_parameters() {
     for l in ["case.0", "case.1", "table"] {
         assert!(!addresses.contains(&format!("{:#x}", at[l]).as_str()), "{l}");
     }
+    // Calls that only a jump table leads to clean up the stack as well.
+    for l in ["54, 53, 52, 51)", "64, 63, 62, 61)", "74, 73)"] {
+        assert!(c.contains(l), "{c}");
+    }
+    // Variables without an initial value are not constants.
+    assert_eq!(m["sections"].as_array().unwrap().iter().find(|s| s["name"] == ".bss").unwrap()["writable"], true);
+    assert!(c.contains(" 65;") && c.contains(" 66;"), "{c}");
     // What comes after a `finally` block belongs to the function.
     let calls = function("guarded")["calls"].as_array().unwrap().len();
     // The record of the exception handler is not an argument of the calls in between.

@@ -108,6 +108,8 @@ struct Engine {
     /// Format-string variadic metadata of imports, by position.
     formats: Vec<Option<(&'static str, usize, bool)>>,
     fixups: Vec<(u64, CString)>,
+    /// The signatures that functions of the program were declared with.
+    declared: std::cell::RefCell<BTreeMap<u64, CString>>,
     /// Known ends of functions.
     ends: std::collections::BTreeMap<u64, u64>,
     /// Known C-identifier debug type names for worker-side `clift::lift_with_types`.
@@ -174,6 +176,7 @@ impl Engine {
             prototypes: p.imports.iter().map(|i| prototype(p, &i.name, 0)).collect(),
             formats: p.imports.iter().map(|i| crate::libc::format_spec(&i.name)).collect(),
             fixups: Vec::new(),
+            declared: Default::default(),
             ends: p.seeds.iter().filter_map(|(a, s)| Some((*a, a.checked_add(s.size?)?))).collect(),
             extra_types: debug.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect(),
         };
@@ -393,7 +396,7 @@ impl Engine {
             if p.seeds.contains_key(&a) {
                 e.function(&Known { addr: a, noreturn: false, thumb: None, like: None, declare: None }, true)?;
                 if let Some(d) = f.declaration(a, p.bits, &defined_types) {
-                    let _ = e.check(unsafe { bs_declare(s, CString::new(d)?.as_ptr()) });
+                    e.declare(a, CString::new(d)?);
                 }
             }
         }
@@ -407,12 +410,27 @@ impl Engine {
         self.check(unsafe { bs_set_context(self.s, c"TMode".as_ptr(), a, on as u32) })
     }
 
+    /// A signature is a hint; the program is analysed without it if it does not fit.
+    fn declare(&self, addr: u64, text: CString) {
+        if self.check(unsafe { bs_declare(self.s, text.as_ptr()) }).is_ok() {
+            self.declared.borrow_mut().insert(addr, text);
+        }
+    }
+
+    /// The decompiler replaces unknown types in the declaration by what it finds. The callers must
+    /// not see that, or their code depends on which worker read this function.
+    fn declare_again(&self, addr: u64) {
+        if let Some(d) = self.declared.borrow().get(&addr) {
+            let _ = self.check(unsafe { bs_declare(self.s, d.as_ptr()) });
+        }
+    }
+
     fn function(&self, k: &Known, internal: bool) -> Result<()> {
         let fixup = self.fixups.iter().find(|f| f.0 == k.addr).map_or(std::ptr::null(), |f| f.1.as_ptr());
         self.check(unsafe { bs_add_function(self.s, k.addr, k.noreturn as c_int, fixup) })?;
         if let Some(d) = k.like.and_then(|i| self.prototypes[i].as_ref()) {
             let d = CString::new(d.replacen(" fn_0(", &format!(" fn_{:x}(", k.addr), 1))?;
-            let _ = self.check(unsafe { bs_declare(self.s, d.as_ptr()) });
+            self.declare(k.addr, d);
         }
         if let Some((sig, idx, is_scanf)) = k.like.and_then(|i| self.formats[i]) {
             let _ = self.check(unsafe {
@@ -420,7 +438,7 @@ impl Engine {
             });
         }
         if let Some(d) = &k.declare {
-            let _ = self.check(unsafe { bs_declare(self.s, CString::new(d.as_str())?.as_ptr()) });
+            self.declare(k.addr, CString::new(d.as_str())?);
         }
         if let Some(t) = k.thumb {
             self.thumb(k.addr, t)?;
@@ -455,10 +473,20 @@ impl Engine {
 
     fn attempt(&self, addr: u64, max_insns: u32, stub: bool, last: u64) -> Output {
         let mut out = Output { addr, ..Default::default() };
-        let r = unsafe { bs_decompile(self.s, addr, max_insns, stub as c_int, last, collect, &mut out as *mut Output as *mut c_void) };
+        let mut again = true;
+        let mut r = 0;
+        while again {
+            out = Output { addr, ..Default::default() };
+            r = unsafe { bs_decompile(self.s, addr, max_insns, stub as c_int, last, collect, &mut out as *mut Output as *mut c_void) };
+            again = r == 1;
+            if again {
+                self.declare_again(addr);
+            }
+        }
         if let Err(e) = self.check(r) {
             out = Output { addr, error: Some(e.to_string()), instructions: out.instructions, end: out.end, ..Default::default() };
         }
+        self.declare_again(addr);
         out.warnings.sort();
         out.warnings.dedup();
         out.calls.sort_unstable();

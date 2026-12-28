@@ -282,6 +282,8 @@ struct Session {
   std::set<uintb> cut; // those that were shortened
   std::map<uintb, int4> purges; // word address -> bytes of arguments the function removes, or -1
   bool followPurges = false;
+  /// How often the current function was started again.
+  int4 rounds = 0;
   string error;
 
   Address code(uintb byteAddr) const
@@ -951,11 +953,14 @@ int bs_declare(Session *s, const char *text)
 
 /// `last`: when set, ends the jump tables found by the previous call, for the same function, at the
 /// first entry outside of [addr, last).
+/// Returns 1 when something new about the called functions came up, and the call has to be repeated
+/// after declaring the function again.
 /// `stub`: the address is expected to be an import stub, where a computed call is final too.
 int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uint64_t last, EmitFn emit, void *ctx)
 {
   s->error.clear();
   Funcdata *fd = nullptr;
+  bool again = false;
   int res = guard(s, [&] {
     Address entry = s->code(addr);
     fd = s->global()->queryFunction(entry);
@@ -1032,20 +1037,23 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     if (stub) tails.push_back(indirects[0]);
     for (uintb t : tails) fd->getOverride().insertFlowOverride(Address(spc, t), "callreturn");
 
+    // Says what a callee removes from the stack, and whether that was unknown before.
+    auto followPurge = [&](const Address &a) {
+      int4 n = purgeOf(s, a.getOffset());
+      if (n < 0) return false;
+      Funcdata *callee = s->global()->queryFunction(a);
+      if (callee == nullptr) {
+        string name;
+        arch->nameFunction(a, name);
+        callee = s->global()->addFunction(a, name)->getFunction();
+      }
+      if (callee->getFuncProto().getExtraPop() == n + 4) return false;
+      callee->getFuncProto().setExtraPop(n + 4);
+      return true;
+    };
     if (s->followPurges) {
       callees.insert(forwards.begin(), forwards.end());
-      for (uintb t : callees) {
-        int4 n = purgeOf(s, t);
-        if (n < 0) continue;
-        Address a(spc, t);
-        Funcdata *callee = s->global()->queryFunction(a);
-        if (callee == nullptr) {
-          string name;
-          arch->nameFunction(a, name);
-          callee = s->global()->addFunction(a, name)->getFunction();
-        }
-        callee->getFuncProto().setExtraPop(n + 4);
-      }
+      for (uintb t : callees) followPurge(Address(spc, t));
     }
 
     if (last == 0) s->cut.clear();
@@ -1066,6 +1074,20 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     Action *act = arch->allacts.getCurrent();
     act->reset(*fd);
     act->perform(*fd);
+
+    // The walk above does not see what is called behind a jump table. Start again with that, so
+    // that the result is the same whether or not another function has called it before.
+    if (s->followPurges && last == 0) {
+      std::set<Address> called;
+      for (int4 i = 0; i < fd->numCalls(); ++i) {
+        const Address &t = fd->getCallSpecs(i)->getEntryAddress();
+        if (!t.isInvalid() && t.getSpace() == spc) called.insert(t);
+      }
+      for (const Address &t : called) again |= followPurge(t);
+      again = again && s->rounds < 8;
+      s->rounds = again ? s->rounds + 1 : 0;
+      if (again) return;
+    }
 
     // Refine call-site prototypes for printf/scanf-family calls with constant format strings.
     // This recovers floating-point variadic arguments on all targets and stack-passed variadic
@@ -1182,10 +1204,26 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       s->arch->clearAnalysis(fd);
       while (fd->numJumpTables() > 0) fd->removeJumpTable(fd->getJumpTable(0));
       s->global()->clearUnlocked();
+      // Clearing a function leaves some marks on it, such as that its types did not settle or that
+      // dead code has to wait, and the next reading would start with them. So replace it.
+      Address entry = fd->getAddress();
+      string name = fd->getName();
+      FuncProto &old = fd->getFuncProto();
+      bool noreturn = old.isNoReturn();
+      int4 inject = old.getInjectId(), pop = old.getExtraPop();
+      PrototypePieces pieces;
+      old.getPieces(pieces);
+      s->global()->removeSymbol(fd->getSymbol());
+      FuncProto &proto = s->global()->addFunction(entry, name)->getFunction()->getFuncProto();
+      if (pieces.model != nullptr) proto.setModel(pieces.model);
+      proto.setExtraPop(pop);
+      proto.setNoReturn(noreturn);
+      if (inject >= 0) proto.setInjectId(inject);
     }
     s->error = keep;
   });
-  return res;
+  if (res != 0) s->rounds = 0;
+  return res == 0 && again ? 1 : res;
 }
 
 } // extern "C"

@@ -545,9 +545,11 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                         if again {
                             let cur_nr: BTreeSet<u64> = f.out.calls.iter().map(|c| c.0).filter(|c| d.noreturn.contains(c)).collect();
                             let cur_jp: BTreeSet<u64> = f.out.jumps.iter().copied().filter(|j| d.known.contains(j) && *j != a).collect();
-                            applied_nr.insert(a, cur_nr);
-                            applied_jumps.insert(a, cur_jp);
+                            // One that a worker reads just now does not know this yet, and is
+                            // compared with what it was told when it comes back.
                             if queued.insert(a) {
+                                applied_nr.insert(a, cur_nr);
+                                applied_jumps.insert(a, cur_jp);
                                 more.push(a);
                             }
                         }
