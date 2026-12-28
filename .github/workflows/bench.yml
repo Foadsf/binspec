@@ -34,6 +34,10 @@ jobs:
         include:
           - { name: speed-linux, run: 'python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 300 old/binspec-linux-x86_64' }
           - { name: speed-windows, run: 'python3 scripts/compare.py old/binspec-linux-x86_64 b/binspec-new --functions 600 old/binspec-windows-x86_64.exe' }
+          - { name: large-1, run: 'python3 scripts/compare.py --largest 0:3 old/binspec-linux-x86_64 b/binspec-new old/binspec-linux-x86_64' }
+          - { name: large-2, run: 'python3 scripts/compare.py --largest 3:7 old/binspec-linux-x86_64 b/binspec-new old/binspec-linux-x86_64' }
+          - { name: large-3, run: 'python3 scripts/compare.py --largest 7:12 old/binspec-linux-x86_64 b/binspec-new old/binspec-linux-x86_64' }
+          - { name: large-4, run: 'python3 scripts/compare.py --largest 12:20 old/binspec-linux-x86_64 b/binspec-new old/binspec-linux-x86_64' }
           - { name: same-gzip, run: 'python3 scripts/compare.py --workers old/binspec-linux-x86_64 b/binspec-new /usr/bin/gzip /usr/bin/ls' }
           - { name: same-c, run: 'python3 scripts/compare.py --same - b/binspec-new /usr/bin/grep /usr/bin/sed /usr/bin/find' }
           - { name: same-large, run: 'python3 scripts/compare.py --same - b/binspec-new /usr/bin/tar /usr/bin/ssh' }
@@ -43,7 +47,10 @@ jobs:
           - { name: check-linux, run: 'BINSPEC_CHECK=1 b/binspec-new -q -j 1 -f json -o /dev/null --max-functions 300 old/binspec-linux-x86_64' }
           - { name: accuracy, run: 'for seed in 1 2 3; do for t in old/binspec-linux-x86_64 b/binspec-new; do echo "$t $seed"; python3 scripts/accuracy.py $t b/binspec-symbols 200 $seed; done; done' }
           - { name: phases, run: 'b/binspec-new -q --stats -f json -o /dev/null --max-functions 600 old/binspec-windows-x86_64.exe' }
-          - { name: everything-new, run: 'b/binspec-new -q --stats -f json -o self.json b/binspec-new && python3 scripts/accuracy.py b/binspec-new b/binspec-symbols --model self.json && python3 scripts/waste.py self.json' }
+          # The time limit counts real time, so it must not decide here.
+          - { name: everything-old, run: 'old/binspec-linux-x86_64 -q --stats --timeout 1200 -f json -o self.json b/binspec-new' }
+          - { name: everything-new-7, run: 'b/binspec-new -q --stats -j 7 --timeout 1200 -f json -o self.json b/binspec-new' }
+          - { name: everything-new, run: 'b/binspec-new -q --stats --timeout 1200 -f json -o self.json b/binspec-new && python3 scripts/accuracy.py b/binspec-new b/binspec-symbols --model self.json && python3 scripts/waste.py self.json' }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -52,9 +59,24 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v0.8.1 -p 'binspec-linux-x86_64' -p 'binspec-windows-x86_64.exe' -D old
+          gh release download v0.9.0 -p 'binspec-linux-x86_64' -p 'binspec-windows-x86_64.exe' -D old
           chmod +x b/* old/binspec-linux-x86_64
       - run: ${{ matrix.run }}
       - if: always() && startsWith(matrix.name, 'everything')
         uses: actions/upload-artifact@v7
         with: { name: '${{ matrix.name }}', path: self.json, if-no-files-found: ignore }
+
+  everything:
+    needs: measure
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: 'everything-*', path: d }
+      - run: |
+          for pair in 'everything-old everything-new' 'everything-new everything-new-7'; do
+            set -- $pair; echo "== $pair"
+            python3 scripts/compare.py --models d/$1/self.json d/$2/self.json
+          done

@@ -1073,6 +1073,10 @@ fn check(job: &Job, facts: &[Known], read: &[u64], out: &Output, limit: Duration
     eprintln!("  caused by reading {}", cause.iter().map(|a| format!("fn_{a:x}")).collect::<Vec<_>>().join(" "));
 }
 
+/// Reading a function of more instructions than this takes as long as reading hundreds of others.
+/// Such a function waits until the rest is known, so that it does not have to be read again.
+pub const LARGE: u64 = 2000;
+
 pub struct Pool {
     job: Job,
     snapshot_path: Option<PathBuf>,
@@ -1084,6 +1088,10 @@ pub struct Pool {
     sizes: BTreeMap<u64, u64>,
     /// Where finished readings are kept, and what they depend on besides the function's address.
     cache: Option<(PathBuf, String)>,
+}
+
+fn largest_first(sizes: &BTreeMap<u64, u64>, addrs: &mut [u64]) {
+    addrs.sort_by_key(|a| (std::cmp::Reverse(sizes.get(a).copied().unwrap_or(0)), *a));
 }
 
 impl Drop for Pool {
@@ -1131,16 +1139,13 @@ impl Pool {
         self.known.len()
     }
 
-    fn largest_first(&self, addrs: &mut [u64]) {
-        addrs.sort_by_key(|a| (std::cmp::Reverse(self.sizes.get(a).copied().unwrap_or(0)), *a));
-    }
-
     pub fn tell(&mut self, k: impl IntoIterator<Item = Known>) {
         self.known.extend(k);
     }
 
     /// Stream functions through the worker pool without batch barriers: as each function completes,
     /// `on_output` receives its result and returns `(new_addrs, new_known)` to enqueue immediately.
+    /// Only the very large ones wait until there is nothing else left to read.
     pub fn run_streaming<F>(&mut self, mut initial: Vec<u64>, mut on_output: F)
     where
         F: FnMut(Output) -> (Vec<u64>, Vec<Known>),
@@ -1148,7 +1153,14 @@ impl Pool {
         if initial.is_empty() {
             return;
         }
-        self.largest_first(&mut initial);
+        // By the size in the file, at four bytes for an instruction, until one was read.
+        let mut large: BTreeMap<u64, bool> = self.sizes.iter().map(|(a, n)| (*a, *n > LARGE * 4)).collect();
+        let mut waiting: Vec<u64>;
+        (waiting, initial) = initial.into_iter().partition(|a| large.get(a) == Some(&true));
+        if initial.is_empty() {
+            std::mem::swap(&mut initial, &mut waiting);
+        }
+        largest_first(&self.sizes, &mut initial);
         let n = self.workers.len().max(1);
         let queue_state = (Mutex::new((VecDeque::from(initial), false)), Condvar::new());
         let known_lock = RwLock::new(std::mem::take(&mut self.known));
@@ -1156,6 +1168,7 @@ impl Pool {
         let job = &self.job;
         let limit = self.limit;
         let cache = &self.cache;
+        let sizes = &self.sizes;
         let mut in_flight = queue_state.0.lock().unwrap().0.len();
 
         std::thread::scope(|s| {
@@ -1208,7 +1221,16 @@ impl Pool {
             while in_flight > 0 {
                 let Ok(out) = rx.recv() else { break };
                 in_flight -= 1;
+                if out.error.is_none() {
+                    large.insert(out.addr, out.instructions > LARGE);
+                }
                 let (more, new_known) = on_output(out);
+                let (late, mut more): (Vec<u64>, Vec<u64>) = more.into_iter().partition(|a| large.get(a) == Some(&true));
+                waiting.extend(late);
+                if in_flight == 0 && more.is_empty() {
+                    more = std::mem::take(&mut waiting);
+                    largest_first(sizes, &mut more);
+                }
                 if !new_known.is_empty() {
                     known_lock.write().unwrap().extend(new_known);
                 }
@@ -1238,8 +1260,11 @@ impl Pool {
         let done = AtomicUsize::new(0);
         let results: Mutex<Vec<Option<Output>>> = Mutex::new((0..addrs.len()).map(|_| None).collect());
         let (job, known, limit) = (&self.job, &self.known[..], self.limit);
-        // A worker takes a moment to start; only use as many as there is work for.
-        let n = self.workers.len().min(addrs.len().div_ceil(8)).max(1);
+        // A worker takes a moment to start; only use more than there are if there is work for them.
+        // A very large function is work enough.
+        let started = self.workers.iter().filter(|w| w.is_some()).count();
+        let large = addrs.iter().filter(|a| self.sizes.get(a).is_some_and(|n| *n > LARGE * 4)).count();
+        let n = self.workers.len().min(addrs.len().div_ceil(8).max(large).max(started.min(addrs.len()))).max(1);
         std::thread::scope(|s| {
             for slot in self.workers.iter_mut().take(n) {
                 let (next, done, results) = (&next, &done, &results);
