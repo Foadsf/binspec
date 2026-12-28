@@ -53,6 +53,7 @@ extern "C" {
         n: usize,
     ) -> c_int;
     fn bs_declare(s: *mut c_void, text: *const c_char) -> c_int;
+    fn bs_limit_memory(more: u64, code: c_int);
     fn bs_decompile(s: *mut c_void, addr: u64, max_insns: u32, stub: c_int, last: u64, emit: EmitFn, ctx: *mut c_void) -> c_int;
 }
 
@@ -598,6 +599,10 @@ enum Request {
     Stub(u64),
 }
 
+/// What a worker may allocate for the functions it reads, in bytes, and how it ends beyond that.
+const MEMORY: u64 = 2 << 30;
+const OUT_OF_MEMORY: c_int = 86;
+
 /// Entry point of a worker process.
 pub fn worker_main() -> Result<()> {
     // Deeply nested code makes the decompiler recurse deeply.
@@ -662,6 +667,7 @@ fn worker_loop() -> Result<()> {
         }
     }
     let engine = engine?;
+    unsafe { bs_limit_memory(MEMORY, OUT_OF_MEMORY) };
     while let Some(frame) = read_frame(&mut input)? {
         match serde_json::from_slice(&frame)? {
             Request::Know(ks) => {
@@ -826,8 +832,10 @@ impl Worker {
 
     fn run_delta(&mut self, addr: u64, stub: bool, delta: &[Known], limit: Duration) -> Result<Output, &'static str> {
         let crash = "the decompiler crashed on this function";
+        // A worker that replaces another one is first told everything, which is not this function's fault.
+        let limit = limit.saturating_add(Duration::from_millis(delta.len() as u64));
         match &mut self.transport {
-            WorkerTransport::Subprocess { stdin, frames, .. } => {
+            WorkerTransport::Subprocess { stdin, frames, child } => {
                 if !delta.is_empty() {
                     let payload = serde_json::to_vec(&Request::Know(delta.to_vec())).map_err(|_| crash)?;
                     write_frame(stdin, &payload).map_err(|_| crash)?;
@@ -839,6 +847,7 @@ impl Worker {
                 match frames.recv_timeout(limit) {
                     Ok(b) => serde_json::from_slice(&b).map_err(|_| "unreadable decompiler answer"),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("time limit reached (raise it with --timeout)"),
+                    Err(_) if child.wait().is_ok_and(|s| s.code() == Some(OUT_OF_MEMORY)) => Err("the decompiler needed too much memory for this function"),
                     Err(_) => Err(crash),
                 }
             }
