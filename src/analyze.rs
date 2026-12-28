@@ -815,6 +815,8 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     // Calls that were read again already; whatever they lack now cannot be found.
     let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // Functions that were too much for the decompiler with the new declarations.
+    let mut failed: BTreeSet<u64> = BTreeSet::new();
     // From the bottom of the call graph upwards, one level per round.
     for _ in 0..12 {
         let mut sites: BTreeMap<u64, Vec<(u64, u64, usize)>> = BTreeMap::new();
@@ -908,8 +910,11 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         }
         tried.extend(asked);
         pool.tell(declare.into_iter());
-        let again: Vec<u64> = again.into_iter().collect();
+        let again: Vec<u64> = again.into_iter().filter(|a| !failed.contains(a)).collect();
         for mut out in pool.run(&again, false, &|_| ()) {
+            if out.error.is_some() {
+                failed.insert(out.addr);
+            }
             // More warnings mean that the declarations confused the decompiler.
             if out.error.is_none() && d.done.get(&out.addr).is_none_or(|f| out.warnings.len() <= f.out.warnings.len()) {
                 let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
