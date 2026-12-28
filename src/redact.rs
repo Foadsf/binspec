@@ -58,7 +58,7 @@ pub fn redact_str(input: &str) -> (String, usize) {
                 count += 1;
                 search_from = val_start + REDACTED.len();
             } else {
-                search_from = val_start + val_len.max(1);
+                search_from = val_start + val_len;
             }
         }
     }
@@ -151,7 +151,7 @@ pub fn redact_str(input: &str) -> (String, usize) {
                 count += 1;
                 search_from = val_start + REDACTED.len();
             } else {
-                search_from = val_start + val_len.max(1);
+                search_from = val_start + val_len;
             }
         }
     }
@@ -266,6 +266,13 @@ pub fn redact_model(m: &mut Model) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keyword_without_a_value_is_survived() {
+        for s in ["Basic ", "Visual Basic ", "token ", "Bearer é", "password=é", "?token=", "a&auth=&b", "token= "] {
+            assert_eq!(redact_str(s), (s.to_string(), 0));
+        }
+    }
 
     #[test]
     fn redaction_scrubs_tokens_urls_and_is_idempotent() {
