@@ -5,7 +5,7 @@
 //! precision is needed only to the author. So the rules rather miss something than cry wolf.
 
 use crate::clift::UNSIGNED;
-use crate::emit::c::simple;
+use crate::emit::c::{expr as text, simple};
 use crate::ir::*;
 use crate::libc;
 use crate::lower::{build_field_map, is_array, Kind, Types};
@@ -413,16 +413,25 @@ impl<'a> Checker<'a> {
                 self.report("BSTIME004", format!("{what} gets a block that is given back in the same round"));
             }
         }
-        let (Expr::Var(name) | Expr::Global(name)) = target else { return };
+        // Without type information, a number in a vector register is a part of the register.
+        let place = match target {
+            Expr::Part { base, .. } => &**base,
+            t => t,
+        };
+        if !matches!(place, Expr::Var(_) | Expr::Global(_)) {
+            return;
+        }
+        let name = text(target);
         // sum = (float)((double)sum + x), or several at once: sum = sum + x + y + z
         let mut terms = Vec::new();
         summands(value, true, &mut terms);
-        let own = |e: &Expr| matches!(uncast(e), Expr::Var(n) | Expr::Global(n) if n == name);
+        let own = |e: &Expr| uncast(e) == target;
         if terms.len() < 2 || terms.iter().filter(|t| own(t.0)).count() != 1 || terms.iter().any(|t| own(t.0) && !t.1) {
             return;
         }
         let Some(added) = terms.iter().map(|t| t.0).filter(|t| !own(t)).max_by_key(|t| real_value(t).is_none()) else { return };
-        let Some(bits) = self.float(target) else { return };
+        let untyped = |t: String| t == "unknown" || t.starts_with("undefined");
+        let Some(bits) = self.float(target).or_else(|| self.float(added).filter(|_| untyped(self.types.of(target)))) else { return };
         match (real_value(added), bits) {
             (Some(v), _) if exact(v) => {}
             (Some(v), _) => {
@@ -768,6 +777,9 @@ mod tests {
         assert_eq!(sum("float8"), NONE);
         let several = " float4 s;\n s = 0.0;\n do {\n  s = s + *v + v[1] + v[2];\n  v = v + 3;\n  n = n + -3;\n } while (n != 0);\n return s;";
         assert_eq!(rules("float4 f(float4 *v,int8 n)", several), ["BSNUM001"]);
+        let part = " xunknown16 s;\n do {\n  s._0_4_ = s._0_4_ + *v;\n  v = v + 1;\n  n = n + -1;\n } while (n != 0);\n return s._0_4_;";
+        assert_eq!(rules("xunknown4 f(float4 *v,int8 n)", part), ["BSNUM001"]);
+        assert_eq!(rules("xunknown4 f(int4 *v,int8 n)", part), NONE);
         let step = |by: &str| rules("float8 f(float8 end)", &format!(" float8 t;\n t = 0.0;\n do {{\n  use(t);\n  t = t + {by};\n }} while (t < end);\n return t;"));
         assert_eq!(step("0.1"), ["BSNUM002"]);
         assert_eq!(step("0.25"), NONE);

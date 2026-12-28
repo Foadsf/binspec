@@ -210,6 +210,9 @@ pub struct Measured {
     pub own: f64,
     /// Where the rest was spent, by file.
     pub elsewhere: Vec<Share>,
+    /// Whether the profile says who called what. Without that, "total" is too small wherever other
+    /// functions are called.
+    pub callers: bool,
     /// Samples in this file that belong to no known function.
     pub unknown: f64,
     pub functions: Vec<Hot>,
@@ -324,7 +327,7 @@ struct Costs {
     all: u64,
 }
 
-fn measure(m: &Model, file: &File, samples: Samples) -> Result<(Measured, Costs)> {
+fn measure(m: &Model, file: &File, mut samples: Samples) -> Result<(Measured, Costs)> {
     // Different events have nothing in common that could be added up.
     let mut events: BTreeMap<&str, usize> = BTreeMap::new();
     for s in &samples.samples {
@@ -340,7 +343,7 @@ fn measure(m: &Model, file: &File, samples: Samples) -> Result<(Measured, Costs)
         Some(o) => o.segments().map(|s| (s.file_range().0, s.file_range().1, s.address())).filter(|s| s.1 > 0).collect(),
         None => Vec::new(),
     };
-    let r = Resolver { finder: Finder::new(m, file), segments, mappings: samples.mappings };
+    let r = Resolver { finder: Finder::new(m, file), segments, mappings: std::mem::take(&mut samples.mappings) };
     let mut costs = Costs { functions: BTreeMap::new(), statements: BTreeMap::new(), all: 0 };
     let mut elsewhere: BTreeMap<String, u64> = BTreeMap::new();
     let (mut own, mut total, mut unknown, mut lost) = (0, 0, 0, 0);
@@ -392,6 +395,10 @@ fn measure(m: &Model, file: &File, samples: Samples) -> Result<(Measured, Costs)
         let names: Vec<String> = elsewhere.keys().take(8).map(|n| format!("'{n}'")).collect();
         let own = file.path.rsplit(['/', '\\']).next().unwrap_or(file.path);
         bail!("no sample is in '{own}'{}", if names.is_empty() { String::new() } else { format!(", only in {}", names.join(", ")) });
+    }
+    out.callers = samples.samples.iter().any(|s| s.stack.len() > 1);
+    if !out.callers {
+        out.notes.push("the profile was recorded without callers, so the time in libraries cannot be assigned to the places that call them, and what calls much can look cheap".into());
     }
     if percent(unknown, costs.all) >= 5.0 {
         out.notes.push("some samples could not be placed; record with 'perf script --show-mmap-events', which tells where the program was in memory".into());
@@ -519,7 +526,12 @@ pub fn render(r: &Report) -> String {
             let _ = writeln!(o, "      {}", f.message);
             let _ = writeln!(o, "      better: {}", f.advice);
             if let (Some(s), Some(t)) = (f.statement_total, f.function_total) {
-                let _ = writeln!(o, "      measured: {s:.1} % in this statement, {t:.1} % in the function{}", if t == 0.0 { ", so it hardly matters in this run" } else { "" });
+                let callers = r.measured.as_ref().is_some_and(|m| m.callers);
+                let _ = match (callers, t == 0.0) {
+                    (true, true) => writeln!(o, "      measured: nothing, so it hardly matters in this run"),
+                    (true, false) => writeln!(o, "      measured: {s:.1} % in this statement, {t:.1} % in the function"),
+                    (false, _) => writeln!(o, "      measured: {s:.1} % in this statement, {t:.1} % in the function, without what they call"),
+                };
             }
             if f.uncertain {
                 let _ = writeln!(o, "      the function was recovered only partly, so check this one");

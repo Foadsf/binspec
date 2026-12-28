@@ -34,7 +34,7 @@ jobs:
           mkdir -p p/full p/stripped
           gcc -O2 -g -fno-builtin-strlen -o p/full/hot tests/programs/hot.c
           strip -s -o p/stripped/hot p/full/hot
-          target/fast/binspec -q -f c --function add --function replace p/full/hot
+          target/fast/binspec -q -f c p/stripped/hot
           for v in full stripped; do
             for graph in '--call-graph dwarf' ''; do
               $perf record -q -e cpu-clock -F 499 $graph -o p/data p/$v/hot

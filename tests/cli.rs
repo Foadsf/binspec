@@ -940,6 +940,10 @@ fn a_profile_shows_where_the_time_went() {
     let r: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!((r["measured"]["functions"][0]["name"].as_str(), r["measured"]["functions"][0]["own"].as_f64()), (Some("bad_sum"), Some(75.0)));
     assert_eq!(r["measured"]["functions"][1]["name"], "bad_append");
+    // Without callers nobody can say that something does not matter.
+    let o = with_input(&f, &["-q", "--profile", "-"], "+0x205c 1\nbad_sum+0x15 3\n");
+    let shown = String::from_utf8_lossy(&o.stdout);
+    assert!(shown.contains("without callers") && !shown.contains("hardly matters"), "{shown}");
 
     let sarif: Value = serde_json::from_str(&text(&f, &["-q", "--bottlenecks", "-f", "sarif"])).unwrap();
     let (rules, results) = (&sarif["runs"][0]["tool"]["driver"]["rules"], sarif["runs"][0]["results"].as_array().unwrap());
