@@ -148,6 +148,29 @@ struct Loop<'a> {
     filled: BTreeSet<&'a str>,
     /// Pointers to where a zero is written.
     cleared: BTreeSet<&'a str>,
+    /// Variables that are used in other ways than as an array or to read from.
+    mentioned: BTreeSet<&'a str>,
+}
+
+/// Whether a block ends by leaving the loop around it.
+fn leaves(body: &[Stmt], switch: bool) -> bool {
+    match body.last() {
+        Some(Stmt::Return(_) | Stmt::Goto(_)) => true,
+        Some(Stmt::Break) => !switch,
+        _ => false,
+    }
+}
+
+/// The statements of a loop that can run in every round.
+fn repeated<'a>(body: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
+    for s in body {
+        out.push(s);
+        for b in lists(s) {
+            if matches!(s, Stmt::While { .. } | Stmt::DoWhile { .. }) || !leaves(b, matches!(s, Stmt::Switch { .. })) {
+                repeated(b, out);
+            }
+        }
+    }
 }
 
 /// The variable that an address is calculated from.
@@ -239,6 +262,8 @@ struct Checker<'a> {
     /// Variables whose address is used, so that a call can change them.
     shared: BTreeSet<&'a str>,
     loops: Vec<Loop<'a>>,
+    /// In a block that ends by leaving the innermost loop, so that it runs only once.
+    leaving: bool,
     position: u32,
     current: Option<&'a Stmt>,
     found: Vec<Finding>,
@@ -337,11 +362,14 @@ impl<'a> Checker<'a> {
     fn list(&mut self, body: &'a [Stmt]) {
         for s in body {
             self.current = Some(s);
+            let before = self.leaving;
+            self.leaving |= matches!(s, Stmt::Return(_));
             let inner = match s {
                 Stmt::While { condition, body } | Stmt::DoWhile { body, condition } => Some(self.enter(condition, body)),
                 _ => None,
             };
             let looping = inner.is_some();
+            self.leaving &= !looping;
             self.loops.extend(inner);
             if let Stmt::Assign { target, value } = s {
                 self.assign(target, value);
@@ -353,17 +381,20 @@ impl<'a> Checker<'a> {
                 self.expr(e, false);
             }
             self.position += 1;
+            let around = self.leaving && !looping;
             for b in lists(s) {
+                self.leaving = around || !looping && leaves(b, matches!(s, Stmt::Switch { .. }));
                 self.list(b);
             }
             if looping {
                 self.loops.pop();
             }
+            self.leaving = before;
         }
     }
 
     fn enter(&self, condition: &'a Expr, body: &'a [Stmt]) -> Loop<'a> {
-        let mut l = Loop { changed: BTreeSet::new(), outer: false, freed: BTreeSet::new(), filled: BTreeSet::new(), cleared: BTreeSet::new() };
+        let mut l = Loop { changed: BTreeSet::new(), outer: false, freed: BTreeSet::new(), filled: BTreeSet::new(), cleared: BTreeSet::new(), mentioned: BTreeSet::new() };
         let mut on = |t: &'a Expr, v: &'a Expr| {
             if let (Expr::Deref(p) | Expr::Index { base: p, .. }, Some(0)) = (t, int_value(v)) {
                 l.cleared.extend(pointer(p));
@@ -390,6 +421,13 @@ impl<'a> Checker<'a> {
         l.outer = contains_loop(body);
         let mut seen = |c: &'a Call| {
             l.filled.extend(c.arguments.iter().take(written(self.library(c))).filter_map(pointer));
+        };
+        calls(body, &mut seen);
+        in_expression(condition, &mut seen);
+        self.mentions(condition, &mut l.mentioned);
+        let mut every = Vec::new();
+        repeated(body, &mut every);
+        let mut freed = |c: &'a Call| {
             let which = match self.library(c) {
                 Some("free" | "cfree" | "_ZdlPv" | "_ZdlPvm" | "_ZdaPv" | "_ZdaPvm") => 0,
                 Some("HeapFree") => 2,
@@ -399,16 +437,56 @@ impl<'a> Checker<'a> {
                 l.freed.insert(n.as_str());
             }
         };
-        calls(body, &mut seen);
-        in_expression(condition, &mut seen);
+        for s in &every {
+            if let Stmt::Call(c) = s {
+                freed(c);
+            }
+            expressions(s).into_iter().for_each(|e| in_expression(e, &mut freed));
+        }
+        self.mentions_in(body, &mut l.mentioned);
         l
     }
 
+    fn mentions_in(&self, body: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
+        for s in body {
+            match s {
+                Stmt::Call(c) => self.mentions_of(c, out),
+                s => expressions(s).into_iter().for_each(|e| self.mentions(e, out)),
+            }
+            lists(s).into_iter().for_each(|b| self.mentions_in(b, out));
+        }
+    }
+
+    fn mentions_of(&self, c: &'a Call, out: &mut BTreeSet<&'a str>) {
+        let written = written(self.library(c));
+        for (i, a) in c.arguments.iter().enumerate() {
+            if i < written || !matches!(uncast(a), Expr::Var(_)) {
+                self.mentions(a, out);
+            }
+        }
+    }
+
+    fn mentions(&self, e: &'a Expr, out: &mut BTreeSet<&'a str>) {
+        match e {
+            Expr::Var(n) => _ = out.insert(n),
+            Expr::Index { base, index } if matches!(**base, Expr::Var(_)) => self.mentions(index, out),
+            Expr::Call(c) => self.mentions_of(c, out),
+            _ => {
+                if let Expr::After { first, .. } = e {
+                    self.mentions_in(first, out);
+                }
+                children(e).into_iter().for_each(|c| self.mentions(c, out));
+            }
+        }
+    }
+
     fn assign(&mut self, target: &'a Expr, value: &'a Expr) {
-        let Some(l) = self.loops.last() else { return };
+        let Some(l) = self.loops.last().filter(|_| !self.leaving) else { return };
         if let (Expr::Var(n), Expr::Call(c)) = (target, uncast(value)) {
             let allocates = matches!(self.library(c), Some("malloc" | "calloc" | "HeapAlloc" | "_Znwm" | "_Znam"));
-            if allocates && l.freed.contains(n.as_str()) {
+            // Another size every time is harder to avoid.
+            let steady = c.arguments.iter().all(|a| self.fixed(a));
+            if allocates && steady && l.freed.contains(n.as_str()) {
                 let what = self.library(c).unwrap_or("").replace("_Znwm", "new").replace("_Znam", "new[]");
                 self.report("BSTIME004", format!("{what} gets a block that is given back in the same round"));
             }
@@ -446,9 +524,11 @@ impl<'a> Checker<'a> {
 
     fn call(&mut self, c: &'a Call) {
         self.logarithm(c);
-        let (Some(name), Some(l)) = (self.library(c), self.loops.last()) else { return };
+        let (Some(name), Some(l)) = (self.library(c), self.loops.last().filter(|_| !self.leaving)) else { return };
         let root = c.arguments.first().and_then(pointer);
-        let refilled = root.is_some_and(|n| l.filled.contains(n));
+        // An array can also be filled through another pointer to it.
+        let array = |n: &str| self.types.vars.get(n).is_some_and(|t| is_array(t));
+        let refilled = root.is_some_and(|n| l.filled.contains(n) || array(n) && l.mentioned.contains(n));
         let restarted = refilled || root.is_some_and(|n| l.cleared.contains(n));
         let first = c.arguments.first();
         let fixed = !c.arguments.is_empty() && c.arguments.iter().all(|a| self.fixed(a));
@@ -512,16 +592,32 @@ impl<'a> Checker<'a> {
     }
 
     fn cast(&mut self, to: &str, value: &'a Expr) {
-        let Some(bits) = self.float_type(to) else { return };
+        if self.float_type(to).is_none() {
+            return;
+        }
         let from = self.origin(value);
         if let Expr::Binary { op: "/", left, right } = from {
             if self.integer(from) && int_value(right).is_none_or(|v| v.abs() > 1) && self.integer(left) {
                 self.report("BSNUM003", "an integer division drops the fraction before the result becomes a floating-point number".into());
+                // Whole days or pages are often what is wanted.
+                if let (Some(f), Some(_)) = (self.found.last_mut().filter(|f| f.rule == "BSNUM003" && f.position == self.position), int_value(right)) {
+                    f.severity = "note";
+                }
             }
         }
+    }
+
+    /// `(float)ticks - start`: in a sum the lost digits are as large as the result can be. In a
+    /// ratio they do not matter.
+    fn widened(&mut self, e: &'a Expr) {
+        let e = match e {
+            Expr::Var(n) => self.single.get(n.as_str()).copied().unwrap_or(e),
+            e => e,
+        };
+        let Expr::Cast { to, value } = e else { return };
         let ty = self.types.of(uncast(value));
-        if bits == 32 && matches!(ty.as_str(), "int64_t" | "uint64_t") && self.float(uncast(value)).is_none() && int_value(value).is_none() {
-            self.report("BSNUM008", "a 64-bit integer becomes a 32-bit floating-point number, which is exact up to 16777216 only".into());
+        if self.float_type(to) == Some(32) && matches!(ty.as_str(), "int64_t" | "uint64_t") && int_value(value).is_none() {
+            self.report("BSNUM008", "a 64-bit integer becomes a 32-bit floating-point number, which is exact up to 16777216 only, and is then added or subtracted".into());
         }
     }
 
@@ -530,7 +626,9 @@ impl<'a> Checker<'a> {
             "/" | "%" => {
                 let steady = matches!(uncast(right), Expr::Var(_)) && self.fixed(right) && !self.fixed(left);
                 let innermost = self.loops.last().is_some_and(|l| !l.outer);
-                if steady && innermost && (self.float(right).is_some() || self.integer(right)) {
+                // The decompiler writes the x87 remainder as a division by hand.
+                let real = self.float(right);
+                if steady && innermost && !self.leaving && real != Some(80) && (real.is_some() || self.integer(right)) {
                     self.report("BSTIME007", format!("divides by {} in every round, which stays the same; a division takes several times as long as a multiplication", simple(&Stmt::Return(Some(right.clone()))).trim_start_matches("return ")));
                 }
             }
@@ -548,13 +646,19 @@ impl<'a> Checker<'a> {
                 let literal = real_value(left).or(real_value(right));
                 let floats = self.float(left).is_some() || self.float(right).is_some();
                 let zero = int_value(left).or(int_value(right)).is_some();
-                // `x != x` asks whether it is a number at all.
-                if floats && !zero && uncast(left) != uncast(right) && literal.is_none_or(|v| !exact(v)) {
+                // `x == (double)(long)x` asks whether it is a whole number, `x != x` whether it is one at all.
+                let whole = [left, right].into_iter().any(|e| matches!(e, Expr::Cast { value, .. } if self.integer(value)));
+                if floats && !whole && !zero && uncast(left) != uncast(right) && literal.is_none_or(|v| !exact(v)) {
                     self.report("BSNUM005", format!("compares two calculated numbers with {op}; rounding can make equal results differ"));
                 }
             }
             "+" | "-" => {
                 self.cancellation(op, left, right);
+                // `x + x` is how large unsigned integers are converted.
+                if left != right {
+                    self.widened(left);
+                    self.widened(right);
+                }
                 self.narrowed(left);
                 self.narrowed(right);
             }
@@ -698,7 +802,7 @@ pub fn find(m: &Model) -> Vec<Finding> {
             Some((n, one))
         });
         let single = single.collect();
-        let mut c = Checker { f, types, known: &known, single, shared, loops: Vec::new(), position: 0, current: None, found: Vec::new() };
+        let mut c = Checker { f, types, known: &known, single, shared, loops: Vec::new(), leaving: false, position: 0, current: None, found: Vec::new() };
         c.list(&f.body);
         let map = m.code_map.binary_search_by_key(&f.address, |c| c.function).ok().map(|i| &m.code_map[i]);
         for mut found in c.found {
@@ -707,6 +811,13 @@ pub fn find(m: &Model) -> Vec<Finding> {
             out.push(found);
         }
     }
+    // Code that several functions share is one place; it belongs to the closest one before it.
+    let mut closest: BTreeMap<(u64, &str), u64> = BTreeMap::new();
+    for f in out.iter().filter(|f| f.address != f.function_address) {
+        let c = closest.entry((f.address, f.rule)).or_insert(f.function_address);
+        *c = std::cmp::max_by_key(*c, f.function_address, |a| (*a <= f.address, *a));
+    }
+    out.retain(|f| closest.get(&(f.address, f.rule)).is_none_or(|c| *c == f.function_address));
     out.sort_by(|a, b| (a.address, a.rule, a.position).cmp(&(b.address, b.rule, b.position)));
     out
 }
@@ -745,6 +856,8 @@ mod tests {
         assert_eq!(rules(head, " char *p;\n while (p = fgets(s,100,t), p != (char *)0x0) {\n  n = strlen(s);\n  use(n);\n }"), NONE);
         assert_eq!(rules(head, " do {\n  strcpy(s,\"a\");\n  strcat(s,t);\n  puts(s);\n  n = n + -1;\n } while (n != 0);"), NONE);
         assert_eq!(rules(head, " do {\n  *s = '\\0';\n  strcat(s,t);\n  puts(s);\n  n = n + -1;\n } while (n != 0);"), NONE);
+        assert_eq!(rules(head, " char b [16];\n do {\n  n = strlen(b);\n  use(n);\n } while (n != 0);"), ["BSTIME001"]);
+        assert_eq!(rules(head, " char *p;\n char b [16];\n do {\n  p = b;\n  *p = *t;\n  n = strlen(b);\n  use(n);\n } while (n != 0);"), NONE);
         // Once is not too often.
         assert_eq!(rules(head, " uint8 u;\n u = strlen(s);\n do {\n  u = u - 1;\n } while (u != 0);"), NONE);
         assert_eq!(rules(head, " do {\n  strcat(s,t);\n  n = n + -1;\n } while (n != 0);"), ["BSTIME003"]);
@@ -760,6 +873,9 @@ mod tests {
         let head = "void f(int8 n)";
         assert_eq!(rules(head, " void *p;\n do {\n  p = malloc(100);\n  use(p);\n  free(p);\n  n = n + -1;\n } while (n != 0);"), ["BSTIME004"]);
         assert_eq!(rules(head, " void *p;\n do {\n  p = malloc(100);\n  use(p);\n  n = n + -1;\n } while (n != 0);"), NONE);
+        assert_eq!(rules(head, " void *p;\n do {\n  p = malloc(n);\n  use(p);\n  free(p);\n  n = n + -1;\n } while (n != 0);"), NONE);
+        // Given back only when something went wrong.
+        assert_eq!(rules(head, " void *p;\n do {\n  p = malloc(100);\n  if (n == 7) {\n   free(p);\n   return;\n  }\n  keep(p);\n  n = n + -1;\n } while (n != 0);"), NONE);
     }
 
     #[test]
@@ -768,6 +884,10 @@ mod tests {
         assert_eq!(rules(head, " do {\n  *v = *v / d;\n  v = v + 1;\n  n = n + -1;\n } while (n != 0);"), ["BSTIME007"]);
         assert_eq!(rules(head, " do {\n  *v = *v / d;\n  d = d * 2.0;\n  v = v + 1;\n  n = n + -1;\n } while (n != 0);"), NONE);
         assert_eq!(rules(head, " *v = *v / d;"), NONE);
+        // The last round is not every round.
+        let last = "uint8 f(char *s,uint8 n)";
+        assert_eq!(rules(last, " uint8 h;\n h = 0;\n while( true ) {\n  if (*s == '\\0') {\n   return h % n;\n  }\n  h = h * 31 + (uint8)(uint1)*s;\n  s = s + 1;\n }"), NONE);
+        assert_eq!(rules(last, " uint8 h;\n h = 0;\n do {\n  h = (h * 31 + (uint8)(uint1)*s) % n;\n  s = s + 1;\n } while (*s != '\\0');\n return h;"), ["BSTIME007"]);
     }
 
     #[test]
@@ -796,7 +916,9 @@ mod tests {
         assert_eq!(rules("int4 f(int4 a,int4 b)", " return (a * 100) / b;"), NONE);
         // Rounds down to a multiple, which is what this is for.
         assert_eq!(rules("int4 f(int4 a)", " return a - (a / 100) * 100;"), NONE);
-        assert_eq!(rules("float4 f(int8 a)", " return (float4)a;"), ["BSNUM008"]);
+        assert_eq!(rules("float4 f(int8 a,float4 b)", " return (float4)a - b;"), ["BSNUM008"]);
+        assert_eq!(rules("float4 f(uint8 a)", " float4 b;\n b = (float4)(a >> 1);\n return b + b;"), NONE);
+        assert_eq!(rules("bool f(uint8 a,float4 b)", " return (float4)a < b * 0.75;"), NONE);
         assert_eq!(rules("float8 f(int8 a)", " return (float8)a;"), NONE);
     }
 
@@ -804,7 +926,7 @@ mod tests {
     fn comparisons_and_cancellation() {
         assert_eq!(rules("bool f(float8 a,float8 b)", " return a == b;"), ["BSNUM005"]);
         assert_eq!(rules("bool f(float8 a)", " return a == 0.1;"), ["BSNUM005"]);
-        for fine in ["a == 0.0", "a != a", "a == 0.5", "a < 0.1"] {
+        for fine in ["a == 0.0", "a != a", "a == 0.5", "a < 0.1", "a == (float8)(int8)a"] {
             assert_eq!(rules("bool f(float8 a)", &format!(" return {fine};")), NONE, "{fine}");
         }
         assert_eq!(rules("float8 f(float8 x)", " float8 y;\n y = exp(x);\n return y + -1.0;"), ["BSNUM006"]);

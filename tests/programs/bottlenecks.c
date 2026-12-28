@@ -202,12 +202,12 @@ double good_narrow(double a, double b)
     return a * b * a;
 }
 
-float bad_time(long ticks)
+float bad_time(long ticks, float start)
 {
-    return (float)ticks;
+    return (float)ticks - start;
 }
 
-double good_time(long ticks)
+double good_time(long ticks, double start)
 {
-    return (double)ticks;
+    return (double)ticks - start;
 }
