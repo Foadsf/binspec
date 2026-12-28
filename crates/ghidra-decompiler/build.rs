@@ -1,5 +1,5 @@
 // Compiles the vendored Ghidra decompiler and SLEIGH engine as a static library. The vendored files
-// are unmodified; the two changes to merge.cc are made below, on a copy.
+// are unmodified; the changes listed in PATCHES are made on a copy.
 use std::path::{Path, PathBuf};
 
 const SOURCES: &[&str] = &[
@@ -18,6 +18,31 @@ const SOURCES: &[&str] = &[
     "context", "slaformat", "compression", "filemanage",
     // EXTRA
     "sleigh_arch", "inject_sleigh",
+];
+
+/// Changes to the vendored files, made on a copy: the file, and what is replaced by what.
+const PATCHES: &[(&str, &[(&str, &str)])] = &[
+    // Two places put variables in order by where they happen to lie in memory, which depends on what
+    // the process did before. The order they were made in is always the same.
+    (
+        "merge",
+        &[
+            ("if (vn < vn2) continue;", "if (vn->getCreateIndex() < vn2->getCreateIndex()) continue;"),
+            (
+                "sort(correctable.begin(),correctable.end(),PcodeOpNode::compareByHigh);",
+                "stable_sort(correctable.begin(),correctable.end(),[](const PcodeOpNode &a,const PcodeOpNode &b) {\n    \
+                 return a.op->getIn(a.slot)->getHigh()->getInstance(0)->getCreateIndex() < b.op->getIn(b.slot)->getHigh()->getInstance(0)->getCreateIndex(); });",
+            ),
+        ],
+    ),
+    // The position of a variable has to be known before that changes which decides on it, see ordered.h.
+    (
+        "funcdata_varnode",
+        &[(
+            "    vn->def->setOutput((Varnode *)0);\n    vn->def = (PcodeOp *)0;\n",
+            "    vn->lociter.settle();\n    vn->defiter.settle();\n    vn->def->setOutput((Varnode *)0);\n    vn->def = (PcodeOp *)0;\n",
+        )],
+    ),
 ];
 
 fn main() {
@@ -43,29 +68,24 @@ fn main() {
     } else {
         b.flag("-include").flag(compat.to_str().unwrap());
     }
-    // Two places put variables in order by where they happen to lie in memory, which depends on what
-    // the process did before. The order they were made in is always the same.
-    let mut merge = std::fs::read_to_string(vendor.join("cpp/merge.cc")).unwrap().replace("\r\n", "\n");
-    for (old, new) in [
-        ("if (vn < vn2) continue;", "if (vn->getCreateIndex() < vn2->getCreateIndex()) continue;"),
-        (
-            "sort(correctable.begin(),correctable.end(),PcodeOpNode::compareByHigh);",
-            "stable_sort(correctable.begin(),correctable.end(),[](const PcodeOpNode &a,const PcodeOpNode &b) {\n    \
-             return a.op->getIn(a.slot)->getHigh()->getInstance(0)->getCreateIndex() < b.op->getIn(b.slot)->getHigh()->getInstance(0)->getCreateIndex(); });",
-        ),
-    ] {
-        assert_eq!(merge.matches(old).count(), 1, "merge.cc has changed: {old}");
-        merge = merge.replace(old, new);
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let mut patched = Vec::new();
+    for (file, changes) in PATCHES {
+        let mut text = std::fs::read_to_string(vendor.join("cpp").join(format!("{file}.cc"))).unwrap().replace("\r\n", "\n");
+        for (old, new) in *changes {
+            assert_eq!(text.matches(old).count(), 1, "{file}.cc has changed: {old}");
+            text = text.replace(old, new);
+        }
+        std::fs::write(out.join(format!("{file}.cc")), text).unwrap();
+        patched.push(*file);
     }
-    let patched = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("merge.cc");
-    std::fs::write(&patched, merge).unwrap();
     for f in SOURCES {
-        b.file(if *f == "merge" { patched.clone() } else { vendor.join("cpp").join(format!("{f}.cc")) });
+        b.file(if patched.contains(f) { out.join(format!("{f}.cc")) } else { vendor.join("cpp").join(format!("{f}.cc")) });
     }
     b.compile("ghidradecomp");
     zlib.compile("ghidrazlib");
 
-    for p in ["build.rs", "../../cpp/compat.h", "../../vendor/ghidra"] {
+    for p in ["build.rs", "../../cpp/compat.h", "../../cpp/ordered.h", "../../vendor/ghidra"] {
         println!("cargo:rerun-if-changed={}", Path::new(p).display());
     }
 }

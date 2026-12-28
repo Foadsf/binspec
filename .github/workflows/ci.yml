@@ -26,6 +26,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - if: startsWith(matrix.os, 'ubuntu')
+        run: g++ -std=c++14 -g -O1 -fsanitize=address,undefined -Icpp tests/ordered.cc -o ordered && ./ordered
       - run: cargo test --profile fast --locked
       - name: Write every format for every sample
         shell: bash

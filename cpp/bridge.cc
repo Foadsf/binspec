@@ -3,6 +3,7 @@
 // subclassing, so the vendored sources stay unmodified.
 //
 // Copyright the binspec contributors. SPDX-License-Identifier: MIT OR Apache-2.0
+#include "compat.h"
 #include "flow.hh"
 #include "funcdata.hh"
 #include "grammar.hh"

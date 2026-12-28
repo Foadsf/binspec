@@ -196,7 +196,7 @@ For a clean-room implementation, the output is raw material for the *analysing* 
 ## How it works
 
 1. The [`object`](https://github.com/gimli-rs/object) crate reads the file. binspec resolves imports, relocations and unwind tables, and finds functions through symbols, calls, unwind information and pointers.
-2. The C++ decompiler of [Ghidra](https://github.com/NationalSecurityAgency/ghidra) turns machine code into structured code. It is linked in without Java and unmodified, except that two orderings no longer depend on memory addresses, with all processor descriptions in one compressed pack ([specs](specs)). It runs in worker processes, so that a function that makes it crash or hang does not affect the others.
+2. The C++ decompiler of [Ghidra](https://github.com/NationalSecurityAgency/ghidra) turns machine code into structured code. It is linked in without Java and unmodified, except that two orderings no longer depend on memory addresses and that its sorted tables of variables and operations are kept in compact blocks ([ordered.h](cpp/ordered.h)), with all processor descriptions in one compressed pack ([specs](specs)). It runs in worker processes, so that a function that makes it crash or hang does not affect the others.
 3. [tree-sitter](https://tree-sitter.github.io) parses the result into a small language-neutral model ([src/ir.rs](src/ir.rs)), which is also the JSON output.
 4. The emitters ([src/emit](src/emit)) lower that model to each notation.
 

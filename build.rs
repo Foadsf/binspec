@@ -6,7 +6,7 @@ fn main() {
         b.define("_WINDOWS", None).define("NOMINMAX", None).flag_if_supported("/EHsc");
     }
     b.file("cpp/bridge.cc").compile("binspecbridge");
-    for p in ["build.rs", "cpp/bridge.cc", "specs/specs.bin"] {
+    for p in ["build.rs", "cpp/bridge.cc", "cpp/compat.h", "cpp/ordered.h", "specs/specs.bin"] {
         println!("cargo:rerun-if-changed={p}");
     }
 }

@@ -746,9 +746,8 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
     let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
     // The same for calls that passed too much, with the number of parameters they were read against.
     let mut trimmed: BTreeSet<(u64, u64, usize)> = BTreeSet::new();
-    // Reading a very large function takes as long as reading hundreds of others. These wait until
-    // nothing changes among the rest, and are then read once with everything that was learned.
-    const LARGE: u64 = 2000;
+    // The very large functions wait until nothing changes among the rest, and are then read once
+    // with everything that was learned.
     let mut postponed: BTreeSet<u64> = BTreeSet::new();
     // From the bottom of the call graph upwards, one level per round.
     for round in 0..16 {
@@ -880,7 +879,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 declare.push(Known { addr: at, noreturn: d.noreturn.contains(&at), thumb: None, like: None, declare: Some(text) });
             }
         }
-        postponed.extend(again.iter().copied().filter(|a| d.done.get(a).is_some_and(|f| f.out.instructions > LARGE)));
+        postponed.extend(again.iter().copied().filter(|a| d.done.get(a).is_some_and(|f| f.out.instructions > crate::engine::LARGE)));
         again.retain(|a| !postponed.contains(a));
         if again.is_empty() || round == 15 {
             again.append(&mut postponed);
@@ -892,6 +891,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         trimmed.extend(cut);
         pool.tell(declare.into_iter());
         let again: Vec<u64> = again.into_iter().collect();
+        stats::count("readings to repair signatures", again.len() as u64);
         for mut out in pool.run(&again, false, &|_| ()) {
             // More warnings mean that the declarations confused the decompiler.
             if out.error.is_none() && d.done.get(&out.addr).is_none_or(|f| out.warnings.len() <= f.out.warnings.len()) {
