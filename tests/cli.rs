@@ -845,3 +845,111 @@ fn locating_statements_does_not_change_them() {
         }
     }
 }
+
+/// The rules that `--bottlenecks` finds, by function.
+fn rules(file: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut found = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for f in json(file, &["-q", "--bottlenecks"])["findings"].as_array().unwrap() {
+        found.entry(f["function"].as_str().unwrap().into()).or_default().push(f["rule"].as_str().unwrap().into());
+    }
+    found
+}
+
+#[test]
+fn bottlenecks_are_found_and_the_better_versions_are_not() {
+    // Function by function what tests/programs/bottlenecks.c is meant to do wrong.
+    let expected: std::collections::BTreeMap<String, Vec<String>> = [
+        ("bad_length", "BSTIME001"),
+        ("bad_append", "BSTIME003"),
+        ("bad_blocks", "BSTIME004"),
+        ("bad_transfer", "BSTIME005"),
+        ("bad_flush", "BSTIME006"),
+        ("bad_scale", "BSTIME007"),
+        ("bad_sum", "BSNUM001"),
+        ("bad_steps", "BSNUM002"),
+        ("bad_ratio", "BSNUM003"),
+        ("bad_percent", "BSNUM004"),
+        ("bad_same", "BSNUM005"),
+        ("bad_growth", "BSNUM006"),
+        ("bad_logarithm", "BSNUM006"),
+        ("bad_narrow", "BSNUM007"),
+        ("bad_time", "BSNUM008"),
+    ]
+    .into_iter()
+    .map(|(f, r)| (f.to_string(), vec![r.to_string()]))
+    .collect();
+    for name in ["bottlenecks.x86_64-linux-gnu", "bottlenecks.aarch64-linux-gnu"] {
+        let mut found = rules(&fixture(name));
+        // Two transfers of one byte each: in and out.
+        found.entry("bad_transfer".into()).or_default().dedup();
+        assert_eq!(found, expected, "{name}\n{}", text(&fixture(name), &["-q", "--bottlenecks"]));
+    }
+}
+
+#[test]
+fn a_harmless_program_has_no_bottlenecks() {
+    for (name, ..) in SAMPLES {
+        let f = fixture(&format!("sample.{name}"));
+        let o = run(&f, &["-q", "--bottlenecks", "-f", "json"]);
+        if o.status.success() {
+            let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+            assert_eq!(r["findings"], serde_json::json!([]), "{name}");
+        } else {
+            assert!(String::from_utf8_lossy(&o.stderr).contains("no algorithm was recovered"), "{name}");
+        }
+    }
+}
+
+// The addresses, lines and file positions here are those of llvm-objdump and llvm-symbolizer.
+#[test]
+fn a_profile_shows_where_the_time_went() {
+    let f = fixture("bottlenecks.x86_64-linux-gnu");
+    // Loaded at 0x7f0000000000. 70 of 100 in strcat for bad_append, 20 in the loop of bad_sum, 5 in
+    // the kernel, and 5 in a function that calls itself.
+    let trace = "p 9 1.000001: PERF_RECORD_MMAP2 9/9: [0x7f0000001000(0x2000) @ 0 08:01 1 2]: r--p /lib/bottlenecks.x86_64-linux-gnu\n\
+        p 9 1.000001: PERF_RECORD_MMAP2 9/9: [0x7f0000001000(0x2000) @ 0x0 08:01 1 2]: r-xp /lib/other.so\n\
+        p 9 1.000001: PERF_RECORD_MMAP2 9/9: [0x7f0000002000(0x1000) @ 0x1000 08:01 1 2]: r-xp /lib/bottlenecks.x86_64-linux-gnu\n\
+        p 9 1.100000:         70 cycles:u: \n\t7f1100000010 __strcat_avx2+0x10 (/lib/libc.so.6)\n\t7f000000205c [unknown] (/lib/bottlenecks.x86_64-linux-gnu)\n\t401000 main+0x5 (/tmp/p)\n\n\
+        p 9 1.200000:         20 cycles:u: \n\t7f00000022c5 bad_sum+0x15 (/lib/bottlenecks.x86_64-linux-gnu)\n\n\
+        p 9 1.300000:          5 cycles:u: \n\tffffffff81000000 work+0x5 ([kernel.kallsyms])\n\n\
+        p 9 1.400000:          5 cycles:u: \n\t7f0000002050 bad_append+0x20 (/lib/bottlenecks.x86_64-linux-gnu)\n\t7f000000205c bad_append+0x2c (/lib/bottlenecks.x86_64-linux-gnu)\n\n\
+        p 9 1.500000:       9999 cache-misses:u: \n";
+    let given = temporary("profile.txt", trace.as_bytes());
+    let r = json(&f, &["-q", "--profile", given.to_str().unwrap()]);
+    let m = &r["measured"];
+    assert_eq!((m["event"].as_str(), m["samples"].as_u64(), m["weight"].as_u64()), (Some("cycles"), Some(4), Some(100)), "{m}");
+    assert_eq!((m["own"].as_f64(), m["total"].as_f64(), m["unknown"].as_f64()), (Some(25.0), Some(95.0), Some(0.0)), "{m}");
+    assert_eq!(m["elsewhere"], serde_json::json!([{"name": "libc.so.6", "own": 70.0}, {"name": "kernel.kallsyms", "own": 5.0}]));
+    let hot = m["functions"].as_array().unwrap();
+    let costs: Vec<_> = hot.iter().map(|f| (f["name"].as_str().unwrap(), f["own"].as_f64().unwrap(), f["total"].as_f64().unwrap())).collect();
+    assert_eq!(costs, [("bad_sum", 20.0, 20.0), ("bad_append", 5.0, 75.0)]);
+    let append = hot[1]["statements"].as_array().unwrap().iter().find(|s| s["text"].as_str().unwrap().contains("strcat(")).unwrap();
+    assert!(append["total"].as_f64().unwrap() >= 70.0 && append["loop_depth"] == 1 && append["source"].as_str().unwrap().ends_with("bottlenecks.c:50"), "{append}");
+    // What costs most comes first, and what never ran is still there.
+    let first = &r["findings"][0];
+    assert_eq!((first["rule"].as_str(), first["function_total"].as_f64()), (Some("BSTIME003"), Some(75.0)), "{first}");
+    assert_eq!(r["findings"][1]["function"], "bad_sum");
+    assert!(r["findings"].as_array().unwrap().iter().any(|f| f["function"] == "bad_time" && f["function_total"] == 0.0));
+    let shown = text(&f, &["-q", "--profile", given.to_str().unwrap()]);
+    assert!(shown.contains("4 samples of cycles") && shown.contains("cache-misses") && shown.contains("hardly matters"), "{shown}");
+
+    // The same places as a plain list, by distance from the file and from the function.
+    let o = with_input(&f, &["-q", "-f", "json", "--profile", "-"], "+0x205c 1\nbad_sum+0x15 3\n");
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((r["measured"]["functions"][0]["name"].as_str(), r["measured"]["functions"][0]["own"].as_f64()), (Some("bad_sum"), Some(75.0)));
+    assert_eq!(r["measured"]["functions"][1]["name"], "bad_append");
+
+    let sarif: Value = serde_json::from_str(&text(&f, &["-q", "--bottlenecks", "-f", "sarif"])).unwrap();
+    let (rules, results) = (&sarif["runs"][0]["tool"]["driver"]["rules"], sarif["runs"][0]["results"].as_array().unwrap());
+    assert!(results.len() >= 15 && results.iter().all(|r| rules.as_array().unwrap().iter().any(|d| d["id"] == r["ruleId"])));
+
+    for (args, input, why) in [
+        (&["--profile", "-"][..], "nothing here\n", "no samples found"),
+        (&["--profile", "-"], "other.so+0x10 5\n", "only in 'other.so'"),
+        (&["--bottlenecks", "--detail", "interface"], "", "leaves out the algorithms"),
+        (&["--loaded-at", "0x1000"], "", "--where or --profile"),
+    ] {
+        let o = with_input(&f, args, input);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(why), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}

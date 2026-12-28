@@ -6,6 +6,7 @@
 
 pub mod analyze;
 pub mod blob;
+pub mod bottlenecks;
 pub mod cache;
 pub mod capture;
 pub mod clift;
@@ -21,6 +22,7 @@ pub mod jvm;
 pub mod libc;
 pub mod lower;
 pub mod mcp;
+pub mod profile;
 pub mod protocols;
 pub mod redact;
 pub mod security;

@@ -307,7 +307,7 @@ fn image_base(f: &File, m: &Model) -> u64 {
 }
 
 /// `C:\bin\My-App.exe` and `My_App` are the same module: debuggers leave out or replace characters.
-fn module_name(path: &str) -> String {
+pub(crate) fn module_name(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
     let stem = [".exe", ".dll", ".sys", ".so", ".dylib"].iter().find_map(|e| name.strip_suffix(e)).unwrap_or(&name);
     stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
@@ -321,26 +321,36 @@ fn plain(name: &str) -> Option<String> {
     (!short.is_empty()).then(|| short.to_string())
 }
 
-enum Found {
+pub(crate) enum Found {
     /// The address, and whether it is exact or only that of a function.
     At(u64, bool),
     Elsewhere(String),
     Nowhere(String),
 }
 
-struct Finder<'a> {
+pub(crate) struct Finder<'a> {
     m: &'a Model,
-    module: String,
+    pub(crate) module: String,
     base: u64,
     loaded_at: Option<u64>,
 }
 
-impl Finder<'_> {
+impl<'a> Finder<'a> {
+    pub(crate) fn new(m: &'a Model, file: &File) -> Finder<'a> {
+        Finder { m, module: module_name(file.path), base: image_base(file, m), loaded_at: file.loaded_at }
+    }
+
+    /// The address in the file of something in the running program, if it is in this file.
+    pub(crate) fn unmoved(&self, a: u64) -> Option<u64> {
+        let there = self.loaded_at.map_or(a, |l| a.wrapping_sub(l).wrapping_add(self.base));
+        self.mapped(there).then_some(there)
+    }
+
     fn section(&self, a: u64) -> Option<&ir::Section> {
         self.m.sections.iter().find(|s| s.address != 0 && s.kind != "debug" && a >= s.address && a - s.address < s.size)
     }
 
-    fn mapped(&self, a: u64) -> bool {
+    pub(crate) fn mapped(&self, a: u64) -> bool {
         self.section(a).is_some() || self.function(a).is_some()
     }
 
@@ -349,7 +359,7 @@ impl Finder<'_> {
         if self.m.format == "ELF" && self.mapped(far) { far } else { self.base.wrapping_add(far) }
     }
 
-    fn named(&self, name: &str) -> Result<u64, String> {
+    pub(crate) fn named(&self, name: &str) -> Result<u64, String> {
         let wanted = plain(name);
         let own = |f: &Function| f.name == name || f.demangled.as_deref() == Some(name) || f.declared.as_ref().is_some_and(|d| d.name == name);
         let loose = |f: &Function| wanted.is_some() && (plain(&f.name) == wanted || f.demangled.as_deref().is_some_and(|d| plain(d) == wanted));
@@ -365,7 +375,7 @@ impl Finder<'_> {
         export.map(|e| e.address).ok_or_else(|| format!("no function called '{name}' is known here; its name may only be in the debug information"))
     }
 
-    fn find(&self, f: &Frame) -> Found {
+    pub(crate) fn find(&self, f: &Frame) -> Found {
         if let Some(module) = f.module.as_deref().filter(|m| module_name(m) != self.module) {
             return Found::Elsewhere(module.to_string());
         }
@@ -410,26 +420,31 @@ impl Finder<'_> {
         Found::Nowhere(why)
     }
 
-    fn map(&self, function: u64) -> Option<&ir::CodeMap> {
+    fn map(&self, function: u64) -> Option<&'a ir::CodeMap> {
         self.m.code_map.binary_search_by_key(&function, |c| c.function).ok().map(|i| &self.m.code_map[i])
     }
 
     /// The function with this instruction. Functions can share code; then it is the closest one
     /// that starts before it.
-    fn function(&self, a: u64) -> Option<&Function> {
+    pub(crate) fn function(&self, a: u64) -> Option<&'a Function> {
         let closest = |inside: &dyn Fn(&Function) -> bool| self.m.functions.iter().filter(|f| inside(f)).max_by_key(|f| (f.address <= a, if f.address <= a { f.address } else { !f.address }));
         closest(&|f| self.map(f.address).is_some_and(|c| c.ranges.iter().any(|r| a >= r.0 && a < r.1)))
             .or_else(|| closest(&|f| a >= f.address && a - f.address < f.size))
     }
 
     fn statement(&self, f: &Function, a: u64) -> Option<Statement> {
+        let (at, n) = self.position(f, a)?;
+        Some(Statement { address: format!("{at:#x}"), text: simple(ir::statement(&f.body, n)?) })
+    }
+
+    /// The nearest instruction at or before `a` that belongs to a statement, and which one that is.
+    pub(crate) fn position(&self, f: &Function, a: u64) -> Option<(u64, u32)> {
         let map = self.map(f.address)?;
         let (from, to) = map.ranges.iter().copied().find(|r| a >= r.0 && a < r.1)?;
         let inside = |s: &&(u64, u32)| s.0 >= from && s.0 < to;
         let before = map.statements.iter().filter(inside).take_while(|s| s.0 <= a).last().map(|s| s.0);
         let at = before.or_else(|| map.statements.iter().find(inside).map(|s| s.0))?;
-        let s = map.statements.iter().find(|s| s.0 == at)?;
-        Some(Statement { address: format!("{at:#x}"), text: simple(ir::statement(&f.body, s.1)?) })
+        map.statements.iter().find(|s| s.0 == at).copied()
     }
 
     fn container(&self, f: &Function, a: u64) -> Container {
@@ -457,7 +472,7 @@ pub fn find(m: &Model, file: &File, frames: &[Frame]) -> Result<Vec<Place>> {
     if m.functions.is_empty() {
         bail!("no functions were found in this file, so there is nothing to look an address up in");
     }
-    let finder = Finder { m, module: module_name(file.path), base: image_base(file, m), loaded_at: file.loaded_at };
+    let finder = Finder::new(m, file);
     let mut places = Vec::new();
     let mut looked_up: Vec<Option<u64>> = Vec::new();
     let mut elsewhere: BTreeSet<String> = BTreeSet::new();

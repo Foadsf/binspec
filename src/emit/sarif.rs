@@ -176,6 +176,40 @@ pub fn render_model(m: &Model) -> String {
     serde_json::to_string_pretty(&log).expect("SARIF serialization") + "\n"
 }
 
+/// Slow and imprecise code, with the measured cost if there is one.
+pub fn render_bottlenecks(r: &crate::profile::Report) -> String {
+    let results = r
+        .findings
+        .iter()
+        .map(|f| {
+            let source = f.source.as_ref().map(|s| format!(" ({s})")).unwrap_or_default();
+            let measured = f.function_total.map(|t| format!(" Measured: {t:.1} % of the cost is in this function.")).unwrap_or_default();
+            SarifResult {
+                rule_id: f.rule,
+                level: f.severity,
+                message: SarifText { text: format!("{} at {:#x}{source}: {}. Better: {}.{measured}", f.statement, f.address, f.message, f.advice) },
+                locations: logical(&f.function, format!("{}@{:#x}", f.function, f.function_address), "function"),
+            }
+        })
+        .collect();
+    let log = SarifLog {
+        schema: SARIF_SCHEMA,
+        version: SARIF_VERSION,
+        runs: vec![SarifRun {
+            tool: SarifTool {
+                driver: SarifDriver {
+                    name: "binspec",
+                    version: env!("CARGO_PKG_VERSION"),
+                    information_uri: "https://github.com/Foadsf/binspec",
+                    rules: crate::bottlenecks::RULES.iter().map(|r| rule(r.id, r.name, &format!("May cost {}. Better: {}.", r.concern, r.advice))).collect(),
+                },
+            },
+            results,
+        }],
+    };
+    serde_json::to_string_pretty(&log).expect("SARIF serialization") + "\n"
+}
+
 pub fn render_diff(d: &Diff) -> String {
     let mut results = Vec::new();
     for lib in &d.libraries.added {

@@ -115,7 +115,9 @@ The complete output also has:
 | `--detail interface` | leave out the function bodies |
 | `--function NAME` | only this function, by name or address; Mermaid then shows its control flow |
 | `--where ADDRESS` | tell what is at an address, or with `-` in a stack trace on standard input ([more](#what-is-at-this-address)); `-f json` for other tools |
-| `--loaded-at ADDRESS` | where the program started in memory, for `--where` with addresses of a running process |
+| `--bottlenecks` | look for code that wastes time or loses precision ([more](#where-does-the-time-go)); also with `-f json` and `-f sarif` |
+| `--profile FILE` | the same, ranked by what a profiler measured, with the hot functions and statements |
+| `--loaded-at ADDRESS` | where the program started in memory, for `--where` and `--profile` with addresses of a running process |
 | `--skip-runtime` | omit standard C/C++/OS runtime boilerplate functions |
 | `--scan-prologues` | scan executable segments for function prologues (useful for stripped raw firmware) |
 | `--svd FILE` | annotate memory-mapped peripheral registers from a CMSIS-SVD XML description |
@@ -149,6 +151,25 @@ The trace can come from WinDbg, Visual Studio, gdb, lldb, glibc's `backtrace`, A
 - The statement is the one with the nearest instruction at or before the address. Compilers move and merge code, so take it as a hint, especially in optimised programs.
 - WebAssembly files get no source lines, even if they have DWARF.
 - The whole program is analysed first, to find the callers. `--cache` keeps the result for the next question.
+
+## Where does the time go?
+
+`--bottlenecks` looks for patterns in the recovered algorithms that are slow or imprecise for a reason that can be stated. The program does not run for this, and its source is not needed:
+
+- **Time**: measuring the same text in every round of a loop, repeated calculations, appending by searching for the end, blocks that live for one round, transfers of a few bytes, flushing in a loop, dividing by what stays the same.
+- **Precision**: sums that add up in 32 bits, steps such as 0.1 that have no exact binary form, integer divisions that drop a fraction, comparing calculated numbers for equality, formulas that cancel out, values that are narrowed in between.
+
+Which of them matter is a question for a profiler. `--profile` takes what one has measured, puts it onto functions and statements, and ranks the findings by it:
+
+```console
+$ perf record --call-graph dwarf ./app
+$ perf script --no-inline --show-mmap-events > profile.txt
+$ binspec app --profile profile.txt
+```
+
+- It also reads folded stacks (`main;work;copy 57`) and lines with an address and a count (`app.exe+0x26cf3 57`), which other profilers on Windows and macOS can be made to export.
+- "own" is the time in the instructions themselves, "total" includes everything that is called from there. Without recorded callers, time spent in libraries cannot be assigned to the place that calls them.
+- A finding is a hint. The rules are meant to miss something rather than to report what is fine; loops made of `goto` and code with vector instructions are mostly missed. Whether an imprecise formula hurts depends on the numbers, which binspec does not see.
 
 ## How far to trust it
 

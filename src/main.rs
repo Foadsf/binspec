@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, redact, sha256, specs, stats, system, whereis};
+use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, profile, redact, sha256, specs, stats, system, whereis};
 use clap::{Parser, ValueEnum};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -122,8 +122,17 @@ struct Cli {
     #[arg(long = "where", value_name = "ADDRESS", conflicts_with_all = ["output_dir", "diff", "links"])]
     places: Vec<String>,
 
-    /// Where the program started in memory when --where is about addresses of a running process
-    #[arg(long, value_name = "ADDRESS", value_parser = parse_number, requires = "places")]
+    /// Look for code that wastes time or loses precision, instead of writing a specification
+    #[arg(long, conflicts_with_all = ["output_dir", "diff", "links", "places", "data"])]
+    bottlenecks: bool,
+
+    /// Like --bottlenecks, and show where the time went according to a profiler: the output of
+    /// 'perf script', folded stacks, or addresses with a count; "-" reads standard input
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["output_dir", "diff", "links", "places", "data"])]
+    profile: Option<PathBuf>,
+
+    /// Where the program started in memory, for --where and --profile with addresses of a running process
+    #[arg(long, value_name = "ADDRESS", value_parser = parse_number)]
     loaded_at: Option<u64>,
 
     /// Fuse a live appsurface/surfacekit UI capture JSON snapshot into the extracted UI/UX model
@@ -291,7 +300,26 @@ fn run() -> Result<()> {
     if frames.is_empty() && !cli.places.is_empty() {
         anyhow::bail!("standard input has no line with an address of a stack frame");
     }
-    let locate = !cli.places.is_empty();
+    if cli.loaded_at.is_some() && cli.places.is_empty() && cli.profile.is_none() {
+        anyhow::bail!("--loaded-at needs --where or --profile");
+    }
+    let samples = match cli.profile.as_deref() {
+        None => None,
+        Some(p) => {
+            let mut raw = Vec::new();
+            if p == Path::new("-") {
+                std::io::stdin().lock().read_to_end(&mut raw).context("cannot read the profile from standard input")?;
+            } else {
+                raw = std::fs::read(p).with_context(|| format!("cannot read '{}'", p.display()))?;
+            }
+            Some(profile::read(&String::from_utf8_lossy(&raw)).with_context(|| format!("cannot use the profile '{}'", p.display()))?)
+        }
+    };
+    let bottlenecks = cli.bottlenecks || samples.is_some();
+    if bottlenecks && cli.detail == Detail::Interface {
+        anyhow::bail!("--detail interface leaves out the algorithms, which --bottlenecks and --profile are about");
+    }
+    let locate = !cli.places.is_empty() || bottlenecks;
     let path = cli.binary.unwrap();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     let jobs = cli.jobs.unwrap_or(cores).max(1);
@@ -403,10 +431,19 @@ fn run() -> Result<()> {
             dsym: cli.dsym.as_deref().and_then(Path::to_str),
             loaded_at: cli.loaded_at,
         };
-        let places = whereis::find(&model, &file, &frames)?;
-        let out = match cli.format {
-            Format::Json => serde_json::to_string_pretty(&places)? + "\n",
-            _ => whereis::render(&places),
+        let out = if bottlenecks {
+            let report = profile::report(&model, &file, samples)?;
+            match cli.format {
+                Format::Json => serde_json::to_string_pretty(&report)? + "\n",
+                Format::Sarif => emit::sarif::render_bottlenecks(&report),
+                _ => profile::render(&report),
+            }
+        } else {
+            let places = whereis::find(&model, &file, &frames)?;
+            match cli.format {
+                Format::Json => serde_json::to_string_pretty(&places)? + "\n",
+                _ => whereis::render(&places),
+            }
         };
         return done(match cli.output {
             Some(p) => write_file(&p, &out),

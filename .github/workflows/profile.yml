@@ -1,0 +1,87 @@
+# --profile with what perf really records. Pushing to a branch 'profile/...' also profiles binspec
+# itself, which takes long because the whole program has to be analysed for that.
+name: profile
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['profile/**']
+  pull_request:
+    paths: [src/profile.rs, src/bottlenecks.rs, src/whereis.rs, tests/programs/hot.c, .github/workflows/profile.yml]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --profile fast --locked
+      - name: Install perf
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy linux-tools-common linux-tools-generic > /dev/null
+          ls -d /usr/lib/linux-tools/*/perf | sort -V | tail -1 | tee perf-path
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - name: A program whose slow place is known, with and without symbols
+        run: |
+          perf=$(cat perf-path)
+          mkdir -p p/full p/stripped
+          gcc -O2 -g -fno-builtin-strlen -o p/full/hot tests/programs/hot.c
+          strip -s -o p/stripped/hot p/full/hot
+          for v in full stripped; do
+            for graph in '--call-graph dwarf' ''; do
+              $perf record -q -e cpu-clock -F 499 $graph -o p/data p/$v/hot
+              $perf script --no-inline --show-mmap-events -i p/data > p/$v.txt
+              echo "== $v $graph" && head -30 p/$v.txt && grep -c cpu-clock p/$v.txt
+              target/fast/binspec -q p/$v/hot --profile p/$v.txt
+              target/fast/binspec -q p/$v/hot --profile p/$v.txt -f json > p/report.json
+              GRAPH="$graph" VERSION=$v python3 - <<'END'
+          import json, os
+          r = json.load(open("p/report.json"))
+          first, functions = r["findings"][0], r["measured"]["functions"]
+          callers, full = bool(os.environ["GRAPH"]), os.environ["VERSION"] == "full"
+          rules = {f["rule"] for f in r["findings"]}
+          assert {"BSTIME001", "BSNUM001"} <= rules, rules
+          if callers:
+              # strlen itself is in the C library; the call is what costs the time.
+              assert first["rule"] == "BSTIME001" and first["statement_total"] > 50, first
+          assert not full or any(f["name"] == "add" and f["own"] > 2 for f in functions), functions
+          assert not full or first["source"].endswith("hot.c:10") or not callers, first
+          assert r["measured"]["unknown"] < 1, r["measured"]
+          END
+            done
+          done
+
+  self:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --profile fast --locked
+      - name: Install perf
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy linux-tools-common linux-tools-generic > /dev/null
+          ls -d /usr/lib/linux-tools/*/perf | sort -V | tail -1 | tee perf-path
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - name: Record binspec at work
+        run: |
+          perf=$(cat perf-path)
+          cp target/fast/binspec binspec
+          $perf record -q -e cpu-clock -F 199 --call-graph dwarf,16384 -o data ./binspec -q -j 2 -f json -o /dev/null /usr/bin/gzip
+          time $perf script --no-inline --show-mmap-events -i data > profile.txt
+          ls -l profile.txt && rm data
+      - name: Read the profile with binspec
+        run: |
+          ./binspec -q --stats --profile profile.txt -f json -o report.json --cache-dir cache binspec
+          ./binspec -q --profile profile.txt --cache-dir cache binspec | tee report.txt
+          gzip profile.txt
+      - uses: actions/upload-artifact@v7
+        with: { name: self, path: 'report.*' }
