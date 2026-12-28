@@ -382,7 +382,8 @@ pub fn source_lines(
 ) -> Result<BTreeMap<u64, String>> {
     let mut found = BTreeMap::new();
     let Some(f) = crate::image::object_bytes(data, o).and_then(|inner| object::File::parse(inner).ok()) else { return Ok(found) };
-    if f.kind() == object::ObjectKind::Relocatable {
+    // In WebAssembly, line information counts from the start of the code section, not of the file.
+    if f.kind() == object::ObjectKind::Relocatable || f.format() == object::BinaryFormat::Wasm {
         return Ok(found);
     }
     if let Some(path) = pdb {

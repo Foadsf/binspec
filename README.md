@@ -147,6 +147,7 @@ The trace can come from WinDbg, Visual Studio, gdb, lldb, glibc's `backtrace`, A
 - In a trace, all addresses but the innermost one are where a call *returns to*. binspec then describes the call. An address given by hand is taken as it is.
 - If the file was renamed, the names in the trace do not match; give the distance alone, as in `--where +0x26cf3`.
 - The statement is the one with the nearest instruction at or before the address. Compilers move and merge code, so take it as a hint, especially in optimised programs.
+- WebAssembly files get no source lines, even if they have DWARF.
 - The whole program is analysed first, to find the callers. `--cache` keeps the result for the next question.
 
 ## How far to trust it

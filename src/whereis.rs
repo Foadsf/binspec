@@ -150,12 +150,28 @@ fn numbered(line: &str) -> Option<(Option<u64>, Option<String>)> {
     Some((at, Some(name.to_string()).filter(|n| !n.is_empty() && n != "??")))
 }
 
+/// lldb: ``* frame #0: 0x0000000100003f54 app`main(argc=1) at a.c:5:3``.
+fn lldb(line: &str) -> Option<(u64, String, String)> {
+    let rest = line.trim_start_matches(['*', ' ']).strip_prefix("frame #")?;
+    let (at, rest) = rest.split_once(": ")?.1.split_once(' ')?;
+    let (module, name) = rest.split_once('`')?;
+    let name = name.split(" at ").next()?.trim();
+    Some((address(at)?, module.trim().to_string(), name.to_string())).filter(|_| !name.is_empty())
+}
+
 fn read_line(line: &str) -> Option<Frame> {
     let text = line.trim();
     let mut frame = Frame { text: text.to_string(), module: None, spots: Vec::new(), returns: false, certain: true };
     if let Some((module, spot)) = distance_from_name(text) {
         frame.module = module;
         frame.spots.push(spot);
+        // lldb makes up names for functions that have none; then only the address helps.
+        frame.spots.extend(lldb(text).map(|l| Spot::Address(l.0)));
+        return Some(frame);
+    }
+    if let Some((at, module, name)) = lldb(text) {
+        frame.module = Some(module);
+        frame.spots = vec![Spot::Address(at), Spot::Named(name, None)];
         return Some(frame);
     }
     if let Some((at, name)) = numbered(text) {
@@ -205,7 +221,7 @@ pub fn read_trace(text: &str) -> Vec<Frame> {
             continue;
         }
         let Some(mut f) = read_line(line) else { continue };
-        let number = words(line).next().map(|w| w.trim_start_matches('#').trim_end_matches(':')).filter(|w| w.len() <= 3);
+        let number = words(line).find(|w| !matches!(*w, "*" | "frame")).map(|w| w.trim_start_matches('#').trim_end_matches(':')).filter(|w| w.len() <= 3);
         innermost |= number.and_then(|n| n.parse::<u32>().ok()) == Some(0);
         f.returns = !innermost;
         innermost &= !f.certain;
@@ -297,6 +313,14 @@ fn module_name(path: &str) -> String {
     stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
 }
 
+/// The name of a function without its parameters and leading underscores, if that leaves anything.
+fn plain(name: &str) -> Option<String> {
+    // These parentheses belong to the name.
+    let whole = name.replace("(anonymous namespace)", "`anonymous namespace'").replace("operator()", "operator`'");
+    let short = whole.split('(').next()?.trim().trim_start_matches('_');
+    (!short.is_empty()).then(|| short.to_string())
+}
+
 enum Found {
     /// The address, and whether it is exact or only that of a function.
     At(u64, bool),
@@ -326,9 +350,9 @@ impl Finder<'_> {
     }
 
     fn named(&self, name: &str) -> Result<u64, String> {
-        let plain = |n: &str| n.split('(').next().unwrap_or(n).trim_start_matches('_').to_string();
+        let wanted = plain(name);
         let own = |f: &Function| f.name == name || f.demangled.as_deref() == Some(name) || f.declared.as_ref().is_some_and(|d| d.name == name);
-        let loose = |f: &Function| plain(&f.name) == plain(name) || f.demangled.as_deref().is_some_and(|d| plain(d) == plain(name));
+        let loose = |f: &Function| wanted.is_some() && (plain(&f.name) == wanted || f.demangled.as_deref().is_some_and(|d| plain(d) == wanted));
         for test in [&own as &dyn Fn(&Function) -> bool, &loose] {
             let mut fits = self.m.functions.iter().filter(|f| test(f));
             match (fits.next(), fits.next()) {
@@ -584,7 +608,12 @@ mod tests {
         assert_eq!(read("#2  0x00007ffff7df1083 in ?? () from /lib/x86_64-linux-gnu/libc.so.6").0, m("/lib/x86_64-linux-gnu/libc.so.6"));
         assert_eq!(read("rip            0x401139            0x401139 <main+4>"), (None, named("main", 4)));
         // lldb and macOS crash reports
-        assert_eq!(read("  * frame #0: 0x0000000100003f54 app`main + 20 at a.c:5:3"), (m("app"), named("main", 20)));
+        let f = "  * frame #0: 0x0000000100003f54 app`main + 20 at a.c:5:3";
+        assert_eq!(read(f), (m("app"), vec![Spot::Named("main".into(), Some(20)), Spot::Address(0x100003f54)]));
+        let f = "    frame #1: 0x0000000100003f54 app`main(argc=1) at a.c:5:3";
+        assert_eq!(read(f), (m("app"), vec![Spot::Address(0x100003f54), Spot::Named("main(argc=1)".into(), None)]));
+        let f = "    frame #2: 0x0000000100003f54 app`(anonymous namespace)::work(x=1) at a.cpp:5:3";
+        assert_eq!(read(f), (m("app"), vec![Spot::Address(0x100003f54), Spot::Named("(anonymous namespace)::work(x=1)".into(), None)]));
         assert_eq!(read("3   app    0x0000000104a3bf54 main + 40"), (m("app"), named("main", 40)));
         assert_eq!(read("3   app    0x104a3bf54 0x104a38000 + 16212"), (m("app"), vec![Spot::Offset(16212)]));
         // systemd-coredump
@@ -616,8 +645,19 @@ mod tests {
     fn only_the_innermost_frame_is_where_code_runs() {
         let t = "Thread 1:\n#0  0x401000 in a ()\n#1  0x401100 in b ()\n#2  <signal handler called>\n#3  0x401200 in c ()\n#4  0x401300 in d ()\nThread 2:\n#0  0x401400 in e ()\n";
         assert_eq!(read_trace(t).iter().map(|f| f.returns).collect::<Vec<_>>(), [false, true, false, true, false]);
+        let t = "* thread #1, stop reason = signal SIGABRT\n  * frame #0: 0x100003f54 p`a + 4\n    frame #1: 0x100003f64 p`b + 4\n  thread #2\n    frame #0: 0x100003f74 p`c + 4\n    frame #1: 0x100003f84 p`d + 4\n";
+        assert_eq!(read_trace(t).iter().map(|f| f.returns).collect::<Vec<_>>(), [false, true, false, true]);
         let t = "./p(+0x10) [0x1]\n./p(+0x20) [0x2]\n";
         assert_eq!(read_trace(t).iter().map(|f| f.returns).collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn names_are_compared_without_parameters() {
+        assert_eq!(plain("main(argc=1)"), plain("_main"));
+        assert_eq!(plain("(anonymous namespace)::a(int)"), plain("(anonymous namespace)::a(x=1)"));
+        assert_ne!(plain("(anonymous namespace)::a(int)"), plain("(anonymous namespace)::b(int)"));
+        assert_ne!(plain("A::operator()(int)"), plain("A::operator+(int)"));
+        assert_eq!((plain("(int)"), plain("_")), (None, None));
     }
 
     #[test]
