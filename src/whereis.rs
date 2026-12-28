@@ -122,7 +122,10 @@ fn distance_from_name(line: &str) -> Option<(Option<String>, Spot)> {
         } else if opened {
             last.filter(|w| w.contains(['/', '\\'])) // Android: `pc 0001234  /system/lib64/libx.so (function+52)`
         } else if before.ends_with([' ', '\t']) && front.next().and_then(address).is_some() {
-            front.next().filter(|w| address(w).is_none() && !w.starts_with('=')) // macOS: `3  program  0x104a3bf54 main + 40`
+            // macOS: `3  program  0x104a3bf54 main + 40`. In WinDbg's `0a 00007ffb'0a2b7614 program+0x12`
+            // the same place has the number of the frame.
+            let number = |w: &str| w.bytes().all(|b| b.is_ascii_digit()) || w.len() <= 2 && w.bytes().all(|b| b.is_ascii_hexdigit());
+            front.next().filter(|w| address(w).is_none() && !w.starts_with('=') && !number(w))
         } else {
             None
         };
@@ -591,6 +594,7 @@ mod tests {
         assert_eq!(read("01 000000e1`2d8ff700 00007ffb`0a2b7614     app+0x1234"), (None, named("app", 0x1234)));
         let f = "02 000000e1`2d8ff700 00007ffb`0a2b7614     app!`anonymous namespace'::work+0x12";
         assert_eq!(read(f), (m("app"), named("`anonymous namespace'::work", 0x12)));
+        assert_eq!(read("0a 00007ffb`0a2b7614 app+0x1234"), (None, named("app", 0x1234)));
         assert_eq!(read(">\tapp.exe!main(int argc) Line 12\tC"), (m("app.exe"), named("main", None)));
         // Android
         assert_eq!(read("#01 pc 0000000000012345  /system/lib64/libfoo.so (bar+52)"), (m("/system/lib64/libfoo.so"), named("bar", 52)));
