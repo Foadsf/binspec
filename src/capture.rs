@@ -307,6 +307,8 @@ pub fn merge_ui_capture(m: &mut Model, json_text: &str) -> Result<()> {
                 for iv in iarr {
                     if let Some(lbl) = iv.get("label").and_then(Value::as_str) {
                         items.push(UiMenuItem {
+                            mnemonic: None,
+                            traits: Vec::new(),
                             label: lbl.to_string(),
                             command_id: None,
                             shortcut: iv.get("shortcut").and_then(Value::as_str).map(String::from),

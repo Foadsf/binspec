@@ -2,6 +2,7 @@
 //! `RT_DIALOG` (5), `RT_MENU` (4), `RT_ACCELERATOR` (9), `RT_HTML` (23), and `RT_RCDATA` (10).
 
 use crate::ir::{UiMenu, UiMenuItem, UiRect, UiShortcut, UiStyle, UiView, UiWidget};
+use crate::resources::{Raw, ResId};
 use object::{Object, ObjectSection};
 use std::collections::BTreeMap;
 
@@ -19,21 +20,6 @@ pub struct PeUiResult {
     pub styles: Vec<UiStyle>,
     pub raw_html: Vec<String>,
     pub raw_rcdata: Vec<Vec<u8>>,
-}
-
-#[derive(Clone, Debug)]
-enum ResId {
-    Id(u32),
-    Name(String),
-}
-
-impl ResId {
-    fn label(&self) -> String {
-        match self {
-            ResId::Id(id) => id.to_string(),
-            ResId::Name(s) => s.clone(),
-        }
-    }
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
@@ -74,7 +60,7 @@ fn read_wstr(b: &[u8], pos: &mut usize) -> Option<String> {
 }
 
 /// Read a Win32 dialog `sz_Or_Ord` field: `0x0000` => empty, `0xFFFF <ord>` => ordinal, else UTF-16LE string.
-enum SzOrOrd {
+pub enum SzOrOrd {
     Empty,
     Ord(u16),
     Str(String),
@@ -99,7 +85,7 @@ fn align4(pos: &mut usize) {
 }
 
 /// Strip Win32 `&` mnemonic prefix while preserving `&&` as literal `&`.
-fn strip_mnemonic(s: &str) -> String {
+pub fn strip_mnemonic(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -115,17 +101,45 @@ fn strip_mnemonic(s: &str) -> String {
     out
 }
 
+/// The key a label marks with `&`.
+pub fn mnemonic(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            match chars.next() {
+                Some('&') => {}
+                k => return k.map(|k| k.to_uppercase().collect()),
+            }
+        }
+    }
+    None
+}
+
+/// The `.rsrc` section of a PE file, and where it is loaded.
+fn section(data: &[u8]) -> Option<(&[u8], u32)> {
+    let f = object::File::parse(data).ok()?;
+    if !matches!(f.format(), object::BinaryFormat::Pe) {
+        return None;
+    }
+    let s = f.section_by_name(".rsrc")?;
+    Some((s.data().ok()?, s.address().saturating_sub(f.relative_address_base()) as u32))
+}
+
+/// All resources of a PE file.
+pub fn entries(data: &[u8]) -> Vec<Raw<'_>> {
+    let mut out = Vec::new();
+    if let Some((rsrc, rva)) = section(data) {
+        walk_dir(rsrc, rva, 0, &mut Vec::new(), &mut out, 0);
+    }
+    out.into_iter().map(|(kind, name, data)| Raw { kind, name, data }).collect()
+}
+
 /// Extract UI resources from a PE binary's `.rsrc` section.
 pub fn extract_pe_resources(data: &[u8]) -> PeUiResult {
     let mut res = PeUiResult::default();
-    let Ok(f) = object::File::parse(data) else { return res };
-    if !matches!(f.format(), object::BinaryFormat::Pe) {
-        return res;
+    if let Some((rsrc, rva)) = section(data) {
+        parse_rsrc_section(rsrc, rva, &mut res);
     }
-    let Some(rsrc_sec) = f.section_by_name(".rsrc") else { return res };
-    let Ok(rsrc) = rsrc_sec.data() else { return res };
-    let rsrc_rva = rsrc_sec.address().saturating_sub(f.relative_address_base()) as u32;
-    parse_rsrc_section(rsrc, rsrc_rva, &mut res);
     res
 }
 
@@ -226,6 +240,10 @@ fn classify_win32_control(class: &SzOrOrd, style: u32) -> (&'static str, String,
                 0x02 | 0x03 | 0x05 | 0x06 => ("checkbox", "Button".into(), props),
                 0x04 | 0x09 => ("radio", "Button".into(), props),
                 0x07 => ("group", "Button".into(), props),
+                0x0b => {
+                    props.insert("owner_drawn".into(), "true".into());
+                    ("button", "Button".into(), props)
+                }
                 0x01 => {
                     props.insert("default".into(), "true".into());
                     ("button", "Button".into(), props)
@@ -243,10 +261,43 @@ fn classify_win32_control(class: &SzOrOrd, style: u32) -> (&'static str, String,
             let role = if style & 0x0004 != 0 { "textarea" } else { "text_input" };
             (role, "Edit".into(), props)
         }
-        SzOrOrd::Ord(0x0082) => ("label", "Static".into(), props),
-        SzOrOrd::Ord(0x0083) => ("list", "ListBox".into(), props),
-        SzOrOrd::Ord(0x0084) => ("scrollbar", "ScrollBar".into(), props),
-        SzOrOrd::Ord(0x0085) => ("combo", "ComboBox".into(), props),
+        SzOrOrd::Ord(0x0082) => {
+            let role = match style & 0x1f {
+                0x03 | 0x0e => "image",
+                0x04..=0x09 => "box",
+                s => {
+                    if let Some(a) = [(1, "center"), (2, "right")].iter().find(|a| a.0 == s) {
+                        props.insert("align".into(), a.1.into());
+                    }
+                    "label"
+                }
+            };
+            (role, "Static".into(), props)
+        }
+        SzOrOrd::Ord(0x0083) => {
+            for (bit, name) in [(0x0002, "sorted"), (0x0008, "multiple"), (0x0030, "owner_drawn"), (0x0800, "extended_selection")] {
+                if style & bit != 0 {
+                    props.insert(name.into(), "true".into());
+                }
+            }
+            ("list", "ListBox".into(), props)
+        }
+        SzOrOrd::Ord(0x0084) => {
+            props.insert("orientation".into(), if style & 1 != 0 { "vertical" } else { "horizontal" }.into());
+            ("scrollbar", "ScrollBar".into(), props)
+        }
+        SzOrOrd::Ord(0x0085) => {
+            let kind = match style & 3 {
+                1 => "simple",
+                2 => "dropdown",
+                _ => "dropdown_list",
+            };
+            props.insert("variant".into(), kind.into());
+            if style & 0x0100 != 0 {
+                props.insert("sorted".into(), "true".into());
+            }
+            ("combo", "ComboBox".into(), props)
+        }
         SzOrOrd::Str(s) => {
             let low = s.to_ascii_lowercase();
             let role = if low.contains("button") {
@@ -281,6 +332,33 @@ fn classify_win32_control(class: &SzOrOrd, style: u32) -> (&'static str, String,
             (role, s.clone(), props)
         }
         _ => ("custom", "Unknown".into(), props),
+    }
+}
+
+/// A control of a dialog template, of 16-bit or 32-bit Windows.
+pub fn control(dialog: &str, index: usize, class: &SzOrOrd, caption: &SzOrOrd, style: u32, id: u32, bounds: UiRect) -> UiWidget {
+    let (role, class, mut properties) = classify_win32_control(class, style);
+    let (label, key) = match caption {
+        SzOrOrd::Str(s) if !s.is_empty() => (Some(strip_mnemonic(s)), mnemonic(s)),
+        SzOrOrd::Ord(o) => (Some(format!("#{o}")), None),
+        _ => (None, None),
+    };
+    properties.extend(key.filter(|_| style & 0x80 == 0 || role != "label").map(|k| ("mnemonic".to_string(), k)));
+    for (set, bit, name) in [(false, 0x1000_0000, "hidden"), (true, 0x0800_0000, "disabled"), (true, 0x0002_0000, "starts_group")] {
+        if (style & bit != 0) == set {
+            properties.insert(name.into(), "true".into());
+        }
+    }
+    UiWidget {
+        id: format!("dlg_{dialog}_ctrl_{}", index + 1),
+        role: role.into(),
+        framework_class: Some(class),
+        label,
+        resource_id: (id & 0xffff != 0xffff).then(|| id.to_string()),
+        bounds: Some(bounds),
+        properties,
+        events: Vec::new(),
+        children: Vec::new(),
     }
 }
 
@@ -369,28 +447,8 @@ pub fn parse_dialog_template(b: &[u8], res_name: &str) -> Option<(UiView, Option
         let extra = read_u16_le(b, pos).unwrap_or(0) as usize;
         pos = pos.saturating_add(2 + extra);
 
-        let (role, fclass, props) = classify_win32_control(&cls, istyle);
-        let label = match caption {
-            SzOrOrd::Str(s) if !s.is_empty() => Some(strip_mnemonic(&s)),
-            SzOrOrd::Ord(o) => Some(format!("#{o}")),
-            _ => None,
-        };
-        let res_id = if ctrl_id != 0xffff && ctrl_id != 0xffff_ffff {
-            Some(ctrl_id.to_string())
-        } else {
-            None
-        };
-        widgets.push(UiWidget {
-            id: format!("dlg_{res_name}_ctrl_{}", idx + 1),
-            role: role.into(),
-            framework_class: Some(fclass),
-            label,
-            resource_id: res_id,
-            bounds: Some(UiRect { x: ix, y: iy, width: icx, height: icy, units: "dlu".into() }),
-            properties: props,
-            events: Vec::new(),
-            children: Vec::new(),
-        });
+        let bounds = UiRect { x: ix, y: iy, width: icx, height: icy, units: "dlu".into() };
+        widgets.push(control(res_name, idx, &cls, &caption, istyle, ctrl_id, bounds));
     }
 
     let name = if !title.is_empty() { title.clone() } else { format!("Dialog_{res_name}") };
@@ -446,6 +504,25 @@ fn split_menu_label(raw: &str) -> (String, Option<String>) {
     }
 }
 
+/// An item of a menu template, of 16-bit or 32-bit Windows.
+pub fn menu_item(raw: &str, flags: u16, id: Option<u16>, children: Vec<UiMenuItem>) -> UiMenuItem {
+    // Some programs have the flag for a separator where the number of the command belongs.
+    let separator = flags & 0x0800 != 0 || (raw.is_empty() && matches!(id, Some(0 | 0x0800)));
+    // Text behind `\\a` is aligned to the right.
+    let (label, shortcut) = split_menu_label(&raw.replace('\u{8}', "\t"));
+    let traits = [(0x01, "grayed"), (0x02, "disabled"), (0x08, "checked"), (0x20, "column_with_line"), (0x40, "column"), (0x4000, "help")];
+    UiMenuItem {
+        label: if separator { "---".into() } else { label },
+        mnemonic: mnemonic(raw),
+        traits: traits.iter().filter(|t| flags & t.0 != 0).map(|t| t.1.to_string()).collect(),
+        command_id: id.filter(|&id| id != 0).map(|id| id.to_string()),
+        shortcut,
+        handler: None,
+        separator,
+        children,
+    }
+}
+
 fn parse_menu_items_v0(b: &[u8], pos: &mut usize, depth: usize) -> Vec<UiMenuItem> {
     if depth > 8 {
         return Vec::new();
@@ -464,17 +541,8 @@ fn parse_menu_items_v0(b: &[u8], pos: &mut usize, depth: usize) -> Vec<UiMenuIte
             Some(id)
         };
         let Some(raw) = read_wstr(b, pos) else { break };
-        let is_sep = (flags & 0x0800 != 0) || (raw.is_empty() && cmd_id == Some(0));
-        let (label, shortcut) = split_menu_label(&raw);
         let children = if is_popup { parse_menu_items_v0(b, pos, depth + 1) } else { Vec::new() };
-        items.push(UiMenuItem {
-            label: if is_sep { "---".into() } else { label },
-            command_id: cmd_id.filter(|&id| id != 0).map(|id| id.to_string()),
-            shortcut,
-            handler: None,
-            separator: is_sep,
-            children,
-        });
+        items.push(menu_item(&raw, flags, cmd_id, children));
         if is_end {
             break;
         }
@@ -507,6 +575,8 @@ fn parse_menu_items_v1(b: &[u8], pos: &mut usize, depth: usize) -> Vec<UiMenuIte
         let (label, shortcut) = split_menu_label(&raw);
         let children = if is_popup { parse_menu_items_v1(b, pos, depth + 1) } else { Vec::new() };
         items.push(UiMenuItem {
+            mnemonic: mnemonic(&raw),
+            traits: Vec::new(),
             label: if is_sep { "---".into() } else { label },
             command_id: (id != 0).then(|| id.to_string()),
             shortcut,
@@ -545,9 +615,48 @@ fn vk_name(key: u16, virt: bool) -> String {
         0x2d => "Insert".into(),
         0x2e => "Delete".into(),
         0x30..=0x39 | 0x41..=0x5a => (key as u8 as char).to_string(),
-        0x70..=0x7b => format!("F{}", key - 0x6f),
+        0x70..=0x87 => format!("F{}", key - 0x6f),
+        0x03 => "Break".into(),
+        0x13 => "Pause".into(),
+        0x2c => "PrintScreen".into(),
+        0x60..=0x69 => format!("Num{}", key - 0x60),
+        0x6a => "Num*".into(),
+        0x6b => "Num+".into(),
+        0x6d => "Num-".into(),
+        0x6e => "Num.".into(),
+        0x6f => "Num/".into(),
+        0xba => ";".into(),
+        0xbb => "=".into(),
+        0xbc => ",".into(),
+        0xbd => "-".into(),
+        0xbe => ".".into(),
+        0xbf => "/".into(),
+        0xc0 => "`".into(),
+        0xdb => "[".into(),
+        0xdc => "\\".into(),
+        0xdd => "]".into(),
+        0xde => "'".into(),
         _ => format!("VK_{key:#x}"),
     }
+}
+
+/// An entry of an accelerator table, of 16-bit or 32-bit Windows.
+pub fn accelerator(flags: u16, key: u16, command: u16) -> UiShortcut {
+    let mut parts = Vec::new();
+    for (bit, name) in [(0x08, "Ctrl"), (0x10, "Alt"), (0x04, "Shift")] {
+        if flags & bit != 0 {
+            parts.push(name.to_string());
+        }
+    }
+    // Without the flag for virtual keys, `^A` arrives as the character 1.
+    if flags & 0x01 == 0 && (1..0x1b).contains(&key) && !matches!(key, 8 | 13) {
+        parts.push("Ctrl".into());
+        parts.push(((key as u8 + 0x40) as char).to_string());
+    } else {
+        // Backspace and Enter have the same number as a key and as a character.
+        parts.push(vk_name(key, flags & 0x01 != 0 || matches!(key, 8 | 13)));
+    }
+    UiShortcut { keys: parts.join("+"), command_id: Some(command.to_string()), action: None, handler: None, view: None }
 }
 
 /// Parse Win32 `RT_ACCELERATOR` (8-byte `ACCELTABLEENTRY` table).
@@ -558,24 +667,7 @@ pub fn parse_accelerator_table(b: &[u8], out: &mut Vec<UiShortcut>) {
         let Some(key) = read_u16_le(b, pos + 2) else { break };
         let Some(cmd) = read_u16_le(b, pos + 4) else { break };
         pos += 8;
-        let mut parts = Vec::new();
-        if flags & 0x08 != 0 {
-            parts.push("Ctrl".to_string());
-        }
-        if flags & 0x10 != 0 {
-            parts.push("Alt".to_string());
-        }
-        if flags & 0x04 != 0 {
-            parts.push("Shift".to_string());
-        }
-        parts.push(vk_name(key, flags & 0x01 != 0));
-        out.push(UiShortcut {
-            keys: parts.join("+"),
-            command_id: Some(cmd.to_string()),
-            action: None,
-            handler: None,
-            view: None,
-        });
+        out.push(accelerator(flags, key, cmd));
         if flags & 0x80 != 0 {
             break;
         }

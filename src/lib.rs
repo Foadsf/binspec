@@ -1,6 +1,6 @@
 //! Programmatic Rust library interface for `binspec`.
 //!
-//! Turns ELF, PE, COFF, Mach-O, WebAssembly, archive, and raw machine-code binaries into a
+//! Turns ELF, PE, COFF, NE, LE, MZ, Mach-O, WebAssembly, archive, and raw machine-code binaries into a
 //! deterministic [`ir::Model`] and emits SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0,
 //! C pseudocode, JSON, and semantic binary diffs.
 
@@ -12,6 +12,7 @@ pub mod capture;
 pub mod clift;
 pub mod debug;
 pub mod diff;
+pub mod dos;
 pub mod dotnet;
 pub mod emit;
 pub mod engine;
@@ -25,14 +26,18 @@ pub mod mcp;
 pub mod profile;
 pub mod protocols;
 pub mod redact;
+pub mod resources;
 pub mod security;
 pub mod specs;
 pub mod stats;
 pub mod surfaces;
 pub mod system;
 pub mod ui;
+pub mod unpack;
 pub mod wasm;
 pub mod whereis;
+pub mod win16;
+pub mod winhelp;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};

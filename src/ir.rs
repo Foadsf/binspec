@@ -7,6 +7,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const SCHEMA: &str = "binspec/1";
 
+/// Read what this program wrote itself. A chain of fifty `else if` is nested deeper than what
+/// `serde_json` accepts without being told. The caller has to have a large stack.
+pub fn read_json<'a, T: Deserialize<'a>>(text: &'a [u8]) -> serde_json::Result<T> {
+    let mut d = serde_json::Deserializer::from_slice(text);
+    d.disable_recursion_limit();
+    T::deserialize(&mut d)
+}
+
 /// Alias so `#[derive(Deserialize)]` does not infer a `'de: 'static` bound on `deserialize_with`.
 type StaticStr = &'static str;
 
@@ -174,6 +182,12 @@ pub struct Model {
     pub protocols: Option<ProtocolArtifacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<BlobProfile>,
+    /// What the program carries besides code: texts, pictures, pointers, version information.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<Resource>,
+    /// The pages of a help file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<HelpBook>,
     /// Which instructions the functions and their statements come from. Only for `--where`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub code_map: Vec<CodeMap>,
@@ -231,6 +245,37 @@ pub struct Export {
     pub kind: StaticStr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Resource {
+    /// "string", "icon", "cursor", "bitmap", "font", "version", "rcdata", or the name of another type
+    pub kind: String,
+    /// Number or name the program asks for it by.
+    pub name: String,
+    pub size: u64,
+    /// The text itself, or for pictures the sizes and colours that there are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HelpBook {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    pub topics: Vec<HelpTopic>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HelpTopic {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Words of the index that lead here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    pub text: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -753,6 +798,12 @@ pub struct UiMenu {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UiMenuItem {
     pub label: String,
+    /// The key that chooses this item in an open menu, or together with Alt in a menu bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mnemonic: Option<String>,
+    /// Text on the right, state and other traits: "checked", "grayed", "help", "column".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traits: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

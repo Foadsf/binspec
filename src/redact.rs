@@ -229,6 +229,12 @@ pub fn redact_model(m: &mut Model) -> usize {
             scrub_in_place(&mut s.value, &mut total);
         }
     }
+    for r in &mut m.resources {
+        scrub_opt(&mut r.value, &mut total);
+    }
+    for t in m.help.iter_mut().flat_map(|h| &mut h.topics) {
+        scrub_in_place(&mut t.text, &mut total);
+    }
     if let Some(ui) = &mut m.ui {
         for v in &mut ui.views {
             scrub_in_place(&mut v.name, &mut total);

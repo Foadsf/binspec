@@ -194,6 +194,16 @@ public:
     }
     Sleigh::initialize(store);
   }
+  /// Code that goes on where the program has ended is bad code, and no reason to give up on what comes
+  /// before it: a function whose last call does not return may well be the last one in its segment.
+  int4 oneInstruction(PcodeEmit &emit, const Address &a) const override
+  {
+    try {
+      return Sleigh::oneInstruction(emit, a);
+    } catch (const DataUnavailError &e) {
+      throw BadDataError(e.explain);
+    }
+  }
 };
 
 /// V < c || V == c  =>  V < c + 1, where the comparisons see V through different sums.
@@ -244,6 +254,57 @@ public:
   }
 };
 
+/// Keeps the merges of a block (MULTIEQUAL) in front of its other operations.
+///
+/// The solver of the stack pointer turns a merge into an addition where it stands. The other merges
+/// of the block are then behind an ordinary operation, but whatever removes an edge or a block looks
+/// at the first operations only. The rest keeps an input for an edge that is gone, which ends in an
+/// exception at best and reads beyond the end of the list of edges at worst.
+class ActionMergesFirst : public Action {
+public:
+  ActionMergesFirst(const string &g) : Action(0, "mergesfirst", g) {}
+  Action *clone(const ActionGroupList &list) const override
+  {
+    return list.contains(getGroup()) ? new ActionMergesFirst(getGroup()) : nullptr;
+  }
+  int4 apply(Funcdata &data) override
+  {
+    const BlockGraph &graph = data.getBasicBlocks();
+    for (int4 i = 0; i < graph.getSize(); ++i) {
+      BlockBasic *block = (BlockBasic *)graph.getBlock(i);
+      std::vector<PcodeOp *> early, others;
+      for (auto op = block->beginOp(); op != block->endOp(); ++op) {
+        if ((*op)->code() != CPUI_MULTIEQUAL) {
+          others.push_back(*op);
+        } else if (!others.empty()) {
+          early.insert(early.end(), others.begin(), others.end());
+          others.clear();
+        }
+      }
+      for (auto op = early.rbegin(); op != early.rend(); ++op) {
+        data.opUninsert(*op);
+        data.opInsertBegin(*op, block); // behind the merges
+      }
+    }
+    return 0;
+  }
+
+  /// Have it done after every action called `after`.
+  static void insert(Action *action, const string &after, const string &group)
+  {
+    struct Open : ActionGroup {
+      static vector<Action *> &members(ActionGroup &g) { return g.*(&Open::list); }
+    };
+    ActionGroup *g = dynamic_cast<ActionGroup *>(action);
+    if (g == nullptr) return;
+    vector<Action *> &list = Open::members(*g);
+    for (size_t i = 0; i < list.size(); ++i) {
+      insert(list[i], after, group);
+      if (list[i]->getName() == after) list.insert(list.begin() + ++i, new ActionMergesFirst(group));
+    }
+  }
+};
+
 /// The global scope, noting at which addresses the decompiler wants to know about a function.
 /// Many of these lookups leave no trace in the result: the code around them turns out to be dead.
 class RecordingScope : public ScopeInternal {
@@ -290,6 +351,12 @@ public:
   }
 
 protected:
+  void buildAction(DocumentStorage &store) override
+  {
+    Architecture::buildAction(store);
+    ActionMergesFirst::insert(allacts.setCurrent("universal"), "stackptrflow", "stackptrflow");
+    allacts.resetDefaults(); // the others are made from this one
+  }
   void buildLoader(DocumentStorage &) override { loader = pending.release(); }
   void resolveArchitecture(void) override { archid = getTarget(); }
   void buildSpecFile(DocumentStorage &store) override
@@ -730,6 +797,106 @@ struct Session {
   Scope *global(void) const { return arch->symboltab->getGlobalScope(); }
 
   std::map<uintb, string> fixups, declared; // by word address of the function
+
+  /// How a function of a 16-bit program returns. Its callers have to know: a far return takes the
+  /// segment from the stack too, and most functions remove their own parameters.
+  struct Ending {
+    bool known = false, far = false;
+    int4 removes = 0; // all bytes, with the return address
+  };
+  std::map<uintb, Ending> endings; // of the imports, and of what was looked at
+  bool segmented = false;          // there are near and far calls
+
+  /// The first byte that is not a prefix, and the 16 bits behind it.
+  bool opcode(uintb pc, uint1 &code, uint1 &next, uint4 &operand) const
+  {
+    uint1 b[8] = {0};
+    try {
+      arch->image->loadFill(b, 8, Address(arch->getDefaultCodeSpace(), pc));
+    } catch (const LowlevelError &) {
+      return false;
+    }
+    int4 i = 0;
+    while (i < 4 && (b[i] == 0x26 || b[i] == 0x2e || b[i] == 0x36 || b[i] == 0x3e || (b[i] >= 0x64 && b[i] <= 0x67) || b[i] >= 0xf2 && b[i] <= 0xf3)) ++i;
+    code = b[i];
+    next = b[i + 1];
+    operand = b[i + 1] | b[i + 2] << 8;
+    return true;
+  }
+
+  /// Found by following the code to the first return. That depends on nothing but the program.
+  Ending ending(uintb entry)
+  {
+    auto had = endings.find(entry);
+    if (had != endings.end()) return had->second;
+    AddrSpace *spc = arch->getDefaultCodeSpace();
+    Ending result;
+    FlowScan scan;
+    std::set<uintb> seen;
+    std::vector<uintb> work{entry};
+    uint1 begin = 0, second = 0;
+    uint4 rest = 0;
+    // A function that starts with taking the return address from the stack puts it back where it likes.
+    if (!opcode(entry, begin, second, rest) || (begin >= 0x58 && begin <= 0x5f) || begin == 0x8f) work.clear();
+    while (!work.empty() && !result.known && seen.size() < 20000) {
+      uintb pc = work.back();
+      work.pop_back();
+      while (seen.size() < 20000 && seen.insert(pc).second) {
+        int4 len;
+        scan.reset();
+        try {
+          len = arch->translate->oneInstruction(scan, Address(spc, pc));
+        } catch (const UnimplError &e) {
+          len = e.instruction_length;
+        } catch (const LowlevelError &) {
+          break;
+        }
+        if (len <= 0) break;
+        if (scan.ret) {
+          uint1 code = 0, next = 0;
+          uint4 operand = 0;
+          if (!opcode(pc, code, next, operand)) break;
+          result.known = true;
+          result.far = code == 0xca || code == 0xcb || code == 0xcf;
+          result.removes = (result.far ? 4 : 2) + (code == 0xca || code == 0xc2 ? operand : 0) + (code == 0xcf ? 2 : 0);
+          break;
+        }
+        for (uintb t : scan.cbranch) work.push_back(t);
+        for (uintb t : scan.branch) {
+          auto other = endings.find(t); // a jump to an import
+          if (other != endings.end() && other->second.known) result = other->second;
+          else work.push_back(t);
+        }
+        if (!scan.falls || result.known) break;
+        pc += len;
+      }
+    }
+    endings[entry] = result;
+    return result;
+  }
+
+  ProtoModel *model(bool far) const { return arch->getModel(far ? "__stdcall16far" : "__stdcall16near"); }
+
+  /// The instruction at `pc` calls `target`, or something unknown.
+  FuncProto *callingConvention(uintb pc, const uintb *target)
+  {
+    uint1 code = 0, next = 0;
+    uint4 operand = 0;
+    if (!opcode(pc, code, next, operand)) return nullptr;
+    Ending e;
+    if (target != nullptr) e = ending(*target);
+    if (!e.known) e.far = code == 0x9a || code == 0xea || (code == 0xff && ((next >> 3 & 7) == 3 || (next >> 3 & 7) == 5));
+    ProtoModel *m = model(e.far);
+    if (m == nullptr) return nullptr;
+    Funcdata *fd = target == nullptr ? nullptr : global()->queryFunction(Address(arch->getDefaultCodeSpace(), *target));
+    std::unique_ptr<FuncProto> proto(new FuncProto());
+    if (fd != nullptr && fd->getFuncProto().isInputLocked()) proto->copy(fd->getFuncProto());
+    else proto->setInternal(m, arch->types->getTypeVoid());
+    if (fd != nullptr) proto->copyFlowEffects(fd->getFuncProto());
+    if (e.known) proto->setExtraPop(e.removes);
+    return proto.release();
+  }
+
   /// Replace what is known about a function by what was said about it.
   void renew(const Address &a)
   {
@@ -1151,6 +1318,22 @@ int bs_init(Session *s)
     p->setNamespaceStrategy(PrintLanguage::NO_NAMESPACES);
     p->setInstructionComment(0);
     p->setHeaderComment(0);
+    s->segmented = s->arch->getDefaultCodeSpace()->getAddrSize() == 4 && s->arch->getModel("__stdcall16far") != nullptr;
+    if (s->segmented) s->model(true)->setPrintInDecl(false);
+  });
+}
+
+/// Tell how a function returns that is not part of the program. `removes`: the bytes it takes from the
+/// stack, with the return address, or 0 if that is not known.
+int bs_set_ending(Session *s, uint64_t addr, int is_far, int removes)
+{
+  return guard(s, [&] {
+    if (!s->segmented) return;
+    Session::Ending e;
+    e.known = removes > 0;
+    e.far = is_far != 0;
+    e.removes = removes;
+    s->endings[s->code(addr).getOffset()] = e;
   });
 }
 
@@ -1390,6 +1573,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     fd->getOverride() = Override();
     MemoryArchitecture *arch = s->arch.get();
     arch->max_instructions = max_insns;
+    arch->max_baddata = 64; // a few wrong entries of a jump table are no reason to give up
 
     // Pass 1: raw p-code walk.
     const Translate *trans = arch->translate;
@@ -1399,6 +1583,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     std::vector<uintb> work{entry.getOffset()};
     std::vector<uintb> tails, indirects;
     std::set<uintb> jumps, forwards, checks;
+    std::map<uintb, std::vector<uintb>> sites; // calls, and what they call if that is known
     bool plainReturn = false;
     uint64_t decisions = 0;
     bool anyBranch = false;
@@ -1444,6 +1629,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           else indirects.push_back(pc);
         }
         if (scan.ret) plainReturn = true;
+        if (scan.callind || !scan.calls.empty()) sites[pc] = scan.calls;
         bool stops = false;
         if (is_stub && scan.callind) {
           indirects.push_back(pc);
@@ -1557,6 +1743,38 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     }
     for (const auto &t : read) fd->installJumpTable(Address(spc, t.first))->setOverride(t.second, Address(), 0, 0);
 
+    // Near and far functions find their parameters in different places.
+    std::set<uintb> agreed;
+    auto agree = [&] {
+      if (!s->segmented) return;
+      for (const auto &c : sites) {
+        if (!agreed.insert(c.first).second) continue;
+        FuncProto *proto = s->callingConvention(c.first, c.second.empty() ? nullptr : &c.second[0]);
+        if (proto != nullptr) fd->getOverride().insertProtoOverride(Address(spc, c.first), proto);
+      }
+      for (uintb t : tails) {
+        if (!agreed.insert(t).second) continue;
+        scan.reset();
+        try {
+          trans->oneInstruction(scan, Address(spc, t));
+        } catch (const LowlevelError &) {
+          continue;
+        }
+        FuncProto *proto = s->callingConvention(t, scan.branch.empty() ? nullptr : &scan.branch[0]);
+        if (proto != nullptr) fd->getOverride().insertProtoOverride(Address(spc, t), proto);
+      }
+    };
+    agree();
+    if (s->segmented && !fd->getFuncProto().isInputLocked()) {
+      Session::Ending e = s->ending(entry.getOffset());
+      ProtoModel *m = s->model(e.far);
+      if (e.known && m != nullptr) {
+        fd->getFuncProto().setModel(m);
+        fd->getFuncProto().setModelLock(true);
+        fd->getFuncProto().setExtraPop(e.removes);
+      }
+    }
+
     // Pass 2: the real decompiler.
     Action *act = arch->allacts.getCurrent();
     act->reset(*fd);
@@ -1579,6 +1797,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     if (tails.size() > direct_tails) {
       // Cases that end in a jump to another function: that is a call, not more of this function.
       for (size_t i = direct_tails; i < tails.size(); ++i) fd->getOverride().insertFlowOverride(Address(spc, tails[i]), "callreturn");
+      agree();
       arch->clearAnalysis(fd);
       act->reset(*fd);
       act->perform(*fd);

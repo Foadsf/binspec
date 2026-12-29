@@ -113,6 +113,11 @@ pub fn render_model(m: &Model) -> String {
     } else {
         String::new()
     };
+    let res_tab = match &m.help {
+        Some(h) => format!("<button class=\"tab\" onclick=\"showTab('resources',this)\">Help ({} topics)</button>", h.topics.len()),
+        None if m.resources.is_empty() => String::new(),
+        None => format!("<button class=\"tab\" onclick=\"showTab('resources',this)\">Resources ({})</button>", m.resources.len()),
+    };
     let surf_tab = if m.surfaces.is_some() {
         "<button class=\"tab\" onclick=\"showTab('surfaces',this)\">Surfaces</button>"
     } else {
@@ -130,7 +135,7 @@ pub fn render_model(m: &Model) -> String {
 <button class=\"tab\" onclick=\"showTab('sections',this)\">Sections ({})</button>\
 <button class=\"tab\" onclick=\"showTab('ifaces',this)\">Imports &amp; Exports</button>\
 <button class=\"tab\" onclick=\"showTab('types',this)\">Types, Vtables &amp; Globals</button>\
-{ui_tab}{surf_tab}{sec_tab}\
+{ui_tab}{res_tab}{surf_tab}{sec_tab}\
 </nav>",
         m.functions.len(),
         m.sections.len()
@@ -341,6 +346,26 @@ pub fn render_model(m: &Model) -> String {
             }
             let _ = writeln!(o, "</div>");
         }
+        if !ui.menus.is_empty() {
+            fn render_menu(items: &[crate::ir::UiMenuItem], o: &mut String) {
+                let _ = writeln!(o, "<ul>");
+                for i in items.iter().filter(|i| !i.separator) {
+                    let key = i.shortcut.as_deref().map_or(String::new(), |k| format!(" <code>{}</code>", esc(k)));
+                    let _ = writeln!(o, "<li>{}{key}", esc(&i.label));
+                    if !i.children.is_empty() {
+                        render_menu(&i.children, o);
+                    }
+                    let _ = writeln!(o, "</li>");
+                }
+                let _ = writeln!(o, "</ul>");
+            }
+            let _ = writeln!(o, "<h3>Menus ({})</h3>", ui.menus.len());
+            for menu in &ui.menus {
+                let _ = writeln!(o, "<div class=\"card\" style=\"margin-bottom:14px;\"><strong>{}</strong>", esc(&menu.name));
+                render_menu(&menu.items, &mut o);
+                let _ = writeln!(o, "</div>");
+            }
+        }
         if !ui.shortcuts.is_empty() {
             let _ = writeln!(o, "<h3>Keyboard Shortcuts ({})</h3><table><thead><tr><th>Keys</th><th>Action</th><th>Command ID</th><th>Handler</th><th>View</th></tr></thead><tbody>", ui.shortcuts.len());
             for sc in &ui.shortcuts {
@@ -366,6 +391,34 @@ pub fn render_model(m: &Model) -> String {
                     esc(&tr.to_view),
                     esc(&tr.trigger),
                     esc(tr.via_function.as_deref().unwrap_or(""))
+                );
+            }
+            let _ = writeln!(o, "</tbody></table>");
+        }
+        let _ = writeln!(o, "</section>");
+    }
+
+    if m.help.is_some() || !m.resources.is_empty() {
+        let _ = writeln!(o, "<section id=\"tab-resources\" class=\"panel\">");
+        if let Some(h) = &m.help {
+            for t in &h.topics {
+                let _ = writeln!(o, "<div class=\"card\" style=\"margin-bottom:14px;\"><strong>{}</strong>", esc(t.title.as_deref().unwrap_or("")));
+                if !t.keywords.is_empty() {
+                    let _ = writeln!(o, "<div class=\"ui-meta\">{}</div>", esc(&t.keywords.join("; ")));
+                }
+                let _ = writeln!(o, "<pre style=\"white-space:pre-wrap;\">{}</pre></div>", esc(&t.text));
+            }
+        }
+        if !m.resources.is_empty() {
+            let _ = writeln!(o, "<table><thead><tr><th>Kind</th><th>Name</th><th>Size</th><th>Content</th></tr></thead><tbody>");
+            for r in &m.resources {
+                let _ = writeln!(
+                    o,
+                    "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                    esc(&r.kind),
+                    esc(&r.name),
+                    r.size,
+                    esc(r.value.as_deref().unwrap_or(""))
                 );
             }
             let _ = writeln!(o, "</tbody></table>");

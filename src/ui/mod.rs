@@ -10,6 +10,7 @@ pub mod bundle;
 pub mod containers;
 pub mod imperative;
 pub mod markup;
+pub mod ne_rsrc;
 pub mod pe_rsrc;
 
 use crate::ir::{Model, UiMenuItem, UiModel, UiWidget};
@@ -57,7 +58,8 @@ pub fn extract(data: &[u8], m: &Model) -> Option<UiModel> {
 /// Android APK/AXML, WinUI XBF/BAML), embedded declarative markup, optional beside-the-binary
 /// bundle artifacts (Electron ASAR, AppxManifest, sibling `.ui`/`.qml`), and imperative GUI/TUI IR.
 pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::BundleScanResult>) -> Option<UiModel> {
-    let pe = pe_rsrc::extract_pe_resources(data);
+    let sixteen = crate::dos::header(data, b"NE").is_some();
+    let pe = if sixteen { ne_rsrc::extract(data) } else { pe_rsrc::extract_pe_resources(data) };
     let cont = containers::extract_containers(data);
     let mk = markup::extract_embedded_markup(data, &pe.raw_html, &pe.raw_rcdata);
     let imp = imperative::extract_imperative_ui(m);
@@ -67,7 +69,7 @@ pub fn extract_with_bundle(data: &[u8], m: &Model, bundle: Option<&bundle::Bundl
     let tui_seen = imp.tui_detected;
 
     if !pe.views.is_empty() || !pe.menus.is_empty() || !pe.shortcuts.is_empty() {
-        frameworks.insert("Win32".into());
+        frameworks.insert(if sixteen { "Win16" } else { "Win32" }.into());
         gui_seen = true;
     }
     if !cont.frameworks.is_empty() || !cont.views.is_empty() {
