@@ -142,6 +142,26 @@ struct Discovery {
     thunks: BTreeMap<u64, u64>,
     noreturn: BTreeSet<u64>,
     known: BTreeSet<u64>,
+    /// On ARM: functions whose instruction set was only assumed.
+    guessed: BTreeSet<u64>,
+}
+
+impl Discovery {
+    /// Functions that this one calls with another instruction set than was assumed for them. The call
+    /// knows it, unless the code was not understood. Each is corrected only once.
+    fn corrected(&mut self, out: &Output, p: &Program) -> Vec<(u64, bool)> {
+        if self.guessed.is_empty() || out.error.is_some() || out.warnings.iter().any(|w| w.contains("Bad instruction")) {
+            return Vec::new();
+        }
+        let wrong = |c: &&(u64, Option<bool>)| c.1.is_some() && p.thumb.get(&c.0).is_some_and(|t| Some(*t) != c.1);
+        let wrong: Vec<(u64, bool)> = out.calls.iter().filter(wrong).map(|c| (c.0, c.1 == Some(true))).collect();
+        wrong.into_iter().filter(|c| self.guessed.remove(&c.0)).collect()
+    }
+}
+
+/// The instruction set of an ARM function that is only known by its address: that of the code before it.
+fn thumb_at(p: &Program, a: u64) -> Option<bool> {
+    p.thumb.range(..=a).next_back().map(|t| *t.1)
 }
 
 fn program(
@@ -214,7 +234,7 @@ fn program(
     // Seed C++ virtual method table slots so methods invoked only through vtables are discovered.
     let vtable_slots = scan_vtables(&mut p);
 
-    let mut d = Discovery { done: BTreeMap::new(), thunks: BTreeMap::new(), noreturn: BTreeSet::new(), known: BTreeSet::new() };
+    let mut d = Discovery { done: BTreeMap::new(), thunks: BTreeMap::new(), noreturn: BTreeSet::new(), known: BTreeSet::new(), guessed: p.guessed.clone() };
     if p.format == "WebAssembly" {
         crate::wasm::lift_module(data, &p, o, m)?;
         if o.skip_runtime {
@@ -485,7 +505,8 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     candidates.extend(&p.stubs);
     d.thunks.extend(&p.aliases);
     d.known.extend(p.aliases.keys());
-    pool.tell(candidates.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
+    let of_stub = |a: u64| if p.mapped { thumb_at(p, a) } else { p.thumb.get(&a).copied().or((p.format == "ELF").then_some(false)) };
+    pool.tell(candidates.iter().map(|&a| Known { addr: a, noreturn: false, thumb: of_stub(a), like: None, declare: None }));
     for out in pool.run(&candidates, true, &|_| ()) {
         if out.thunk && out.calls.len() == 1 && externals.contains_key(&out.calls[0].0) {
             d.thunks.insert(out.addr, out.calls[0].0);
@@ -555,6 +576,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                           starts: &mut Dependence| {
             let mut facts = pool.facts();
             let mut queued: BTreeSet<u64> = initial.iter().copied().collect();
+            let mut modes = Dependence::default();
             pool.run_streaming(initial, |out| {
                 queued.remove(&out.addr);
                 *completed_count += 1;
@@ -574,20 +596,21 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                     now_noreturn.insert(out.addr);
                     now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
                 }
+                let corrected = d.corrected(&out, p);
                 let addr = out.addr;
                 let mut out = out;
                 let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
                 d.done.insert(addr, Found { out, lifted });
                 if check_entries && entry_set.contains(&addr) {
-                    for a in code_pointers(d.done.get(&addr), p) {
+                    for (a, thumb) in code_pointers(d.done.get(&addr), p) {
                         if !d.known.contains(&a) {
-                            fresh.entry(a).or_insert(None);
+                            fresh.entry(a).or_insert(thumb);
                         }
                     }
                 }
                 let mut new_known: Vec<Known> = fresh
                     .iter()
-                    .map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(p.thumb.get(&a).copied()), like: None, declare: None })
+                    .map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(thumb_at(p, a)), like: None, declare: None })
                     .collect();
                 new_known.extend(now_noreturn.iter().map(|&a| Known { addr: a, noreturn: true, thumb: None, like: None, declare: None }));
                 d.known.extend(fresh.keys());
@@ -602,12 +625,23 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                     at.entry(k.addr).or_insert(facts + i);
                 }
                 facts += new_known.len();
+                // Only the function itself has to be read again when its instruction set was corrected.
+                for (a, on) in corrected {
+                    modes.told.insert(a, facts);
+                    facts += 1;
+                    new_known.push(Known { addr: a, noreturn: false, thumb: Some(on), like: None, declare: None });
+                    if d.done.contains_key(&a) && queued.insert(a) {
+                        more.push(a);
+                    }
+                }
                 let f = &d.done[&addr];
-                let named: Vec<u64> = f.out.lookups.iter().copied().chain(code_pointers(Some(f), p)).filter(|j| *j != addr).collect();
+                let named: Vec<u64> = f.out.lookups.iter().copied().chain(code_pointers(Some(f), p).into_iter().map(|c| c.0)).filter(|j| *j != addr).collect();
                 f.out.lookups.iter().for_each(|a| _ = ends.readers.entry(*a).or_default().insert(addr));
                 named.iter().for_each(|a| _ = starts.readers.entry(*a).or_default().insert(addr));
                 // Readings that were made without a fact that came up since, this one included.
-                let late = f.out.lookups.iter().any(|a| ends.outdated(*a, f.out.knew)) || named.iter().any(|a| starts.outdated(*a, f.out.knew));
+                let late = modes.outdated(addr, f.out.knew)
+                    || f.out.lookups.iter().any(|a| ends.outdated(*a, f.out.knew))
+                    || named.iter().any(|a| starts.outdated(*a, f.out.knew));
                 let mut again: BTreeSet<u64> = late.then_some(addr).into_iter().collect();
                 let older = |a: &&u64| d.done.get(a).is_some_and(|f| f.out.knew < facts);
                 again.extend(now_noreturn.iter().filter_map(|a| ends.readers.get(a)).flatten().filter(older));
@@ -641,13 +675,18 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             i > 0 && a < covered[i - 1].1
         };
         let mut weak: BTreeSet<u64> = p.pointers.iter().copied().filter(|a| p.is_code(*a)).collect();
-        for f in d.done.values() {
-            weak.extend(code_pointers(Some(f), p));
+        let mut thumb: BTreeMap<u64, Option<bool>> = BTreeMap::new();
+        for (a, known) in d.done.values().flat_map(|f| code_pointers(Some(f), p)) {
+            weak.insert(a);
+            if known.is_some() {
+                thumb.insert(a, known);
+            }
         }
+        let thumb = |a: u64| thumb.get(&a).copied().flatten().or(thumb_at(p, a));
         let weak_fresh: Vec<u64> = weak.into_iter().filter(|a| !d.known.contains(a) && !inside(*a)).collect();
         if !weak_fresh.is_empty() {
             starts.told.extend(weak_fresh.iter().enumerate().map(|(i, a)| (*a, pool.facts() + i)));
-            pool.tell(weak_fresh.iter().map(|&a| Known { addr: a, noreturn: false, thumb: p.thumb.get(&a).copied(), like: None, declare: None }));
+            pool.tell(weak_fresh.iter().map(|&a| Known { addr: a, noreturn: false, thumb: thumb(a), like: None, declare: None }));
             d.known.extend(&weak_fresh);
             let mut init_more: BTreeSet<u64> = weak_fresh.iter().filter_map(|a| starts.readers.get(a)).flatten().copied().collect();
             init_more.extend(weak_fresh);
@@ -670,7 +709,9 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
 
         let mut fresh: BTreeMap<u64, Option<bool>> = BTreeMap::new();
         let mut now_noreturn = BTreeSet::new();
+        let mut now_mode: BTreeMap<u64, bool> = BTreeMap::new();
         for out in outs {
+            now_mode.extend(d.corrected(&out, p));
             if out.thunk && out.calls.len() == 1 && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none())) {
                 d.thunks.insert(out.addr, out.calls[0].0);
             }
@@ -690,13 +731,13 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
         // `main` is only passed as a pointer to the C runtime's start routine.
         for &e in &p.entries {
-            for a in code_pointers(d.done.get(&e), p) {
+            for (a, thumb) in code_pointers(d.done.get(&e), p) {
                 if !d.known.contains(&a) {
-                    fresh.entry(a).or_insert(None);
+                    fresh.entry(a).or_insert(thumb);
                 }
             }
         }
-        if fresh.is_empty() && now_noreturn.is_empty() && !weak_done {
+        if fresh.is_empty() && now_noreturn.is_empty() && now_mode.is_empty() && !weak_done {
             // Pointers into code that no known function covers: callbacks and method tables.
             weak_done = true;
             // Start and largest end so far, as functions can enclose others.
@@ -710,17 +751,20 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                 let i = covered.partition_point(|c| c.0 <= a);
                 i > 0 && a < covered[i - 1].1
             };
-            let mut weak: BTreeSet<u64> = p.pointers.iter().copied().filter(|a| p.is_code(*a)).collect();
-            for f in d.done.values() {
-                weak.extend(code_pointers(Some(f), p));
+            let mut weak: BTreeMap<u64, Option<bool>> = p.pointers.iter().copied().filter(|a| p.is_code(*a)).map(|a| (a, None)).collect();
+            for (a, thumb) in d.done.values().flat_map(|f| code_pointers(Some(f), p)) {
+                let known = weak.entry(a).or_default();
+                *known = known.or(thumb);
             }
-            for a in weak {
+            for (a, thumb) in weak {
                 if !d.known.contains(&a) && !inside(a) {
-                    fresh.insert(a, None);
+                    fresh.insert(a, thumb);
                 }
             }
         }
-        pool.tell(fresh.iter().map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(p.thumb.get(&a).copied()), like: None, declare: None }));
+        pool.tell(fresh.iter().map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(thumb_at(p, a)), like: None, declare: None }));
+        pool.tell(now_mode.iter().map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: Some(t), like: None, declare: None }));
+        pending.extend(now_mode.keys().filter(|a| d.done.contains_key(a)));
         pool.tell(now_noreturn.iter().map(|&a| Known { addr: a, noreturn: true, thumb: None, like: None, declare: None }));
         d.known.extend(fresh.keys());
         // Functions that were read with outdated knowledge are read again.
@@ -784,7 +828,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         }
         if let Some(f) = d.done.get(&a) {
             work.extend(f.out.calls.iter().map(|c| c.0));
-            work.extend(code_pointers(Some(f), p));
+            work.extend(code_pointers(Some(f), p).into_iter().map(|c| c.0));
         }
         if let Some(&t) = d.thunks.get(&a) {
             work.push(t);
@@ -1013,8 +1057,9 @@ fn header(code: &str, addr: u64) -> Option<String> {
     Some(code[start..end].split_whitespace().collect::<Vec<_>>().join(" ")).filter(|h| !h.contains("/*"))
 }
 
-/// Constants in a function that are addresses of code.
-fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<u64> {
+/// Constants in a function that are addresses of code. On ARM, the lowest bit stands for Thumb code;
+/// without it, that may be a pointer to ARM code or the bit may have been removed before.
+fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<(u64, Option<bool>)> {
     let mut v = Vec::new();
     if let Some(l) = f.and_then(|f| f.lifted.as_ref()) {
         if p.kind == "raw_code" {
@@ -1024,7 +1069,7 @@ fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<u64> {
         let align = if matches!(p.arch.as_str(), "aarch64" | "mips" | "powerpc" | "powerpc64" | "sparc" | "loongarch64") { 3 } else { 0 };
         let mut check = |a: u64| {
             if a >= 0x1000 && a & align == 0 && p.is_code(a & mask) {
-                v.push(a & mask);
+                v.push((a & mask, (a & !mask != 0).then_some(true)));
             }
         };
         walk_ref(
@@ -1037,8 +1082,8 @@ fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<u64> {
             &mut |_| {},
         );
     }
-    v.sort_unstable();
-    v.dedup();
+    v.sort_unstable_by_key(|c| (c.0, c.1.is_none()));
+    v.dedup_by_key(|c| c.0);
     v
 }
 

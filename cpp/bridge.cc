@@ -327,6 +327,7 @@ public:
   std::vector<uint1> sla;
   std::vector<string> truncations;
   std::map<uintb, bool> extSlots; // import slots
+  enum { OTHER, ARM, POWERPC, RISCV } family = OTHER;
 
   MemoryArchitecture(const string &id, ostream *err)
     : SleighArchitecture("binspec", id, err), pending(new MemoryImage()), image(pending.get())
@@ -358,7 +359,12 @@ protected:
     allacts.resetDefaults(); // the others are made from this one
   }
   void buildLoader(DocumentStorage &) override { loader = pending.release(); }
-  void resolveArchitecture(void) override { archid = getTarget(); }
+  void resolveArchitecture(void) override
+  {
+    archid = getTarget();
+    auto is = [&](const char *name) { return archid.compare(0, std::strlen(name), name) == 0; };
+    family = is("ARM:") ? ARM : is("PowerPC:") ? POWERPC : is("RISCV:") ? RISCV : OTHER;
+  }
   void buildSpecFile(DocumentStorage &store) override
   {
     for (const string *text : {&pspec, &cspec}) {
@@ -387,6 +393,36 @@ protected:
     image->space = getDefaultCodeSpace();
   }
 };
+
+/// The instruction word at an address, or 0 where the file holds no code.
+uint4 wordAt(const MemoryArchitecture *arch, uintb at, int4 size)
+{
+  const Segment *s = arch->image->find(at);
+  if (s == nullptr || at - s->addr + size > s->bytes.size()) return 0;
+  const uint1 *p = &s->bytes[at - s->addr];
+  uint4 w = 0;
+  for (int4 i = 0; i < size; ++i) w |= (uint4)p[arch->getDefaultCodeSpace()->isBigEndian() ? size - 1 - i : i] << 8 * i;
+  return w;
+}
+
+/// RISC-V reaches a distant function in two steps: `auipc t1, high` and `jr low(t1)`, or with a return
+/// address `auipc ra, high` and `jalr low(ra)`. `at` is the second.
+bool farTarget(const MemoryArchitecture *arch, uintb at, bool call, uintb &target)
+{
+  if (arch->family != MemoryArchitecture::RISCV || at < 4) return false;
+  uint4 high = wordAt(arch, at - 4, 4), jump = wordAt(arch, at, 4), reg = jump >> 15 & 31;
+  if ((jump & 0x7fff) != (call ? 0xe7 : 0x67) || reg == 0 || (high & 0x7f) != 0x17 || (high >> 7 & 31) != reg) return false;
+  uintb t = at - 4 + (uintb)sign_extend((intb)(high & 0xfffff000), 31) + (uintb)sign_extend((intb)(jump >> 20), 11);
+  target = t & ~(uintb)1 & calc_mask(arch->getDefaultCodeSpace()->getAddrSize());
+  return true;
+}
+
+/// Does this call change between the ARM and the Thumb instruction set?
+bool isExchange(const MemoryArchitecture *arch, uintb at, bool thumb)
+{
+  if (!thumb) return wordAt(arch, at, 4) >> 25 == 0x7d;
+  return (wordAt(arch, at, 2) & 0xf800) == 0xf000 && (wordAt(arch, at + 2, 2) & 0xd000) == 0xc000;
+}
 
 /// Light control-flow walk over raw p-code. Finds jumps that are really tail calls, and
 /// measures the function, before the decompiler proper runs.
@@ -796,6 +832,7 @@ struct Session {
   uintb bytes(const Address &a) const { return AddrSpace::addressToByte(a.getOffset(), a.getSpace()->getWordSize()); }
   Scope *global(void) const { return arch->symboltab->getGlobalScope(); }
 
+  std::map<uintb, uint4> modes;             // the instruction set of functions, 1 for Thumb
   std::map<uintb, string> fixups, declared; // by word address of the function
 
   /// How a function of a 16-bit program returns. Its callers have to know: a far return takes the
@@ -1258,6 +1295,26 @@ enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, 
 
 } // namespace
 
+/// Is the invalid instruction at this address one that compilers and C libraries use to stop the
+/// program? Called by the decompiler, see PATCHES in build.rs. A function does not start with one,
+/// and memory that the file does not fill holds none.
+namespace ghidra {
+bool bs_stops(const Funcdata &data, const Address &addr)
+{
+  const auto *arch = dynamic_cast<const MemoryArchitecture *>(data.getArch());
+  if (arch == nullptr || addr == data.getAddress() || addr.getSpace() != arch->getDefaultCodeSpace()) return false;
+  const uintb at = addr.getOffset();
+  const Segment *s = arch->image->find(at);
+  const int4 size = arch->family == MemoryArchitecture::RISCV ? 2 : 4;
+  if (s == nullptr || at - s->addr + size > s->bytes.size()) return false;
+  switch (arch->family) {
+  case MemoryArchitecture::POWERPC: return wordAt(arch, at, 4) == 0; // .long 0
+  case MemoryArchitecture::RISCV: return wordAt(arch, at, 2) == 0 || wordAt(arch, at, 4) == 0xc0001073; // unimp
+  default: return false;
+  }
+}
+} // namespace ghidra
+
 // printc.cc registers the C printer from a static object. Linkers only keep that object file if
 // something refers to it, so refer to its constructor.
 static PrintLanguage *make_printer(Architecture *a) { return new PrintC(a); }
@@ -1379,7 +1436,10 @@ int bs_add_import_slot(Session *s, uint64_t slot, uint64_t target)
 
 int bs_set_context(Session *s, const char *var, uint64_t addr, uint32_t value)
 {
-  return guard(s, [&] { s->arch->context->setVariable(var, s->code(addr), value); });
+  return guard(s, [&] {
+    s->arch->context->setVariable(var, s->code(addr), value);
+    if (std::strcmp(var, "TMode") == 0) s->modes[s->code(addr).getOffset()] = value;
+  });
 }
 
 int bs_get_context(Session *s, const char *var, uint64_t addr, uint32_t *value)
@@ -1572,6 +1632,9 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     // Clearing a function keeps these, among them the calls an earlier reading resolved.
     fd->getOverride() = Override();
     MemoryArchitecture *arch = s->arch.get();
+    // A call in what another function was wrongly read as can have changed this.
+    auto mode = s->modes.find(entry.getOffset());
+    if (mode != s->modes.end()) arch->context->setVariable("TMode", entry, mode->second);
     arch->max_instructions = max_insns;
     arch->max_baddata = 64; // a few wrong entries of a jump table are no reason to give up
 
@@ -1589,6 +1652,13 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     bool anyBranch = false;
     std::map<uintb, std::vector<Address>> read; // jump tables found here, by position of the jump
     std::map<uintb, std::pair<uintb, int4>> bases; // where they start, and the size of an entry
+    std::map<uintb, uintb> far; // targets of jumps in two steps, by position of the second
+    // Jumps to other functions are calls, followed by a return.
+    auto end_in_call = [&](uintb at) {
+      auto f = far.find(at);
+      if (f != far.end()) fd->getOverride().insertDeindirect(Address(spc, at), Address(spc, f->second));
+      fd->getOverride().insertFlowOverride(Address(spc, at), "callreturn");
+    };
     auto follow = [&] {
     while (!work.empty() && seen.size() < max_insns) {
       uintb pc = work.back();
@@ -1610,6 +1680,16 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           anyBranch = true;
           checks.insert(pc);
           work.push_back(t);
+        }
+        for (auto v = scan.indirect.begin(); v != scan.indirect.end();) {
+          uintb t;
+          if (v->space == spc || !farTarget(arch, pc, false, t)) {
+            ++v;
+            continue;
+          }
+          far[pc] = t;
+          scan.branch.push_back(t);
+          v = scan.indirect.erase(v);
         }
         for (uintb t : scan.branch) {
           arch->lookups->asked.insert(Address(spc, t));
@@ -1635,8 +1715,19 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           indirects.push_back(pc);
           stops = true;
         }
+        uintb callee;
+        if (scan.callind && !is_stub && farTarget(arch, pc, true, callee)) {
+          scan.calls.push_back(callee);
+          // Known from the start, the decompiler does not read on behind a call that never returns.
+          if (s->functions.count(callee) != 0) fd->getOverride().insertDeindirect(Address(spc, pc), Address(spc, callee));
+        }
         for (uintb t : scan.calls) {
           arch->lookups->asked.insert(Address(spc, t));
+          if (arch->family == MemoryArchitecture::ARM && !s->modes.empty()) {
+            // The call itself says which instruction set its target uses.
+            bool thumb = arch->context->getVariable("TMode", Address(spc, pc)) != 0;
+            arch->context->setVariable("TMode", Address(spc, t), thumb != isExchange(arch, pc, thumb));
+          }
           auto f = s->functions.find(t);
           if (f != s->functions.end() && f->second) stops = true;
         }
@@ -1726,7 +1817,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     // A short straight run that ends in one computed jump is a linker or import stub.
     bool stub = brief && !table;
     if (stub) tails.push_back(indirects[0]);
-    for (uintb t : tails) fd->getOverride().insertFlowOverride(Address(spc, t), "callreturn");
+    for (uintb t : tails) end_in_call(t);
 
     if (!retry) s->cut.clear();
     else {
@@ -1796,7 +1887,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     follow();
     if (tails.size() > direct_tails) {
       // Cases that end in a jump to another function: that is a call, not more of this function.
-      for (size_t i = direct_tails; i < tails.size(); ++i) fd->getOverride().insertFlowOverride(Address(spc, tails[i]), "callreturn");
+      for (size_t i = direct_tails; i < tails.size(); ++i) end_in_call(tails[i]);
       agree();
       arch->clearAnalysis(fd);
       act->reset(*fd);
@@ -1923,10 +2014,15 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       emit(ctx, K_CALL, s->bytes(t), "", 0);
     }
     if (indirect) emit(ctx, K_INDIRECT, indirect, "", 0);
-    bool returns = false;
-    for (auto o = fd->beginOp(CPUI_RETURN); o != fd->endOp(CPUI_RETURN); ++o)
-      if (!(*o)->isDead() && (*o)->getHaltType() == 0) returns = true;
-    if (!returns && !fd->hasBadData() && !fd->hasUnimplemented()) emit(ctx, K_NORETURN, 1, "", 0);
+    // The function itself also remembers what an earlier attempt came across, before it was known where
+    // the calls lead that never return.
+    bool returns = false, damaged = false;
+    for (auto o = fd->beginOp(CPUI_RETURN); o != fd->endOp(CPUI_RETURN); ++o) {
+      if ((*o)->isDead()) continue;
+      if ((*o)->getHaltType() == 0) returns = true;
+      if ((*o)->getHaltType() & (PcodeOp::badinstruction | PcodeOp::unimplemented)) damaged = true;
+    }
+    if (!returns && !damaged) emit(ctx, K_NORETURN, 1, "", 0);
     if (!anyBranch && tails.size() == 1 && direct == 1 && indirect == 0 && seen.size() <= 8) emit(ctx, K_THUNK, 1, "", 0);
     uintb end = entry.getOffset();
     // Contiguous extent from the entry; out-of-line parts do not count towards the size.

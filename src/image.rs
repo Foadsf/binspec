@@ -81,6 +81,10 @@ pub struct Program {
     pub objects: BTreeMap<u64, (String, u64)>,
     /// (address, value) pairs for the ARM/Thumb state.
     pub thumb: BTreeMap<u64, bool>,
+    /// Those of them that nothing in the file says for sure.
+    pub guessed: BTreeSet<u64>,
+    /// Symbols say where ARM code, Thumb code and data start.
+    pub mapped: bool,
     /// Registers with a known value on entry to every function.
     pub registers: Vec<(&'static str, u64)>,
     /// Register that holds the function's own address on entry.
@@ -568,6 +572,7 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
             let kind = name.split('.').next().unwrap_or("");
             if kind == "$t" || kind == "$a" {
                 p.thumb.insert(sym_addr(&s) & !1, kind == "$t");
+                p.mapped = true;
                 continue;
             }
         }
@@ -837,7 +842,24 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
         p.write(s, a, n);
     }
     if p.arch == "arm" {
+        for a in p.pointers.iter().filter(|a| *a & 1 == 1).map(|a| a & !1).collect::<Vec<_>>() {
+            if p.is_code(a) {
+                p.thumb.entry(a).or_insert(true);
+            }
+        }
         p.pointers = p.pointers.iter().map(|a| a & !1).collect();
+        // The state counts from its address on, so each function needs its own.
+        if p.format == "ELF" {
+            for a in p.seeds.keys().copied().collect::<Vec<_>>() {
+                if !p.thumb.contains_key(&a) {
+                    let on = p.mapped && p.thumb.range(..a).next_back().is_some_and(|t| *t.1);
+                    p.thumb.insert(a, on);
+                    if !p.mapped {
+                        p.guessed.insert(a);
+                    }
+                }
+            }
+        }
     }
     const LOADER_ONLY: &[&str] = &[".got", ".data.rel.ro", ".init_array", ".fini_array", ".dynamic", ".toc", "__got", "__const", "__auth_got"];
     let fixed = |s: &&Section| s.size > 0 && s.mapped && (LOADER_ONLY.contains(&s.name.as_str()) || !s.write && s.kind != "debug");
@@ -1280,7 +1302,16 @@ fn arm_exidx(f: &object::File, p: &mut Program) {
         let off = ((w as u32) << 1) as i32 >> 1;
         let a = at.wrapping_add(off as i64 as u64) & 0xffff_ffff;
         // Unwind entries do not record the instruction set; trust symbols, else the entry point.
-        let known = p.thumb.range(..=a).next_back().map(|t| *t.1);
+        // A program without symbols may still have a few functions of the other kind; libraries have no
+        // entry point, so there the closest function that is known decides.
+        let known = match p.thumb.get(&a) {
+            Some(t) => Some(*t),
+            None if p.mapped || f.entry() == 0 => p.thumb.range(..a).next_back().map(|t| *t.1),
+            None => None,
+        };
+        if !p.mapped && !p.thumb.contains_key(&a) {
+            p.guessed.insert(a);
+        }
         p.seed(a | known.unwrap_or(thumb_entry) as u64, None, None, "unwind_table");
     }
 }

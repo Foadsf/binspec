@@ -233,6 +233,10 @@ impl Engine {
         }
         e.check(unsafe { bs_init(s) }).context("decompiler start-up")?;
 
+        // Old ARM processors have no Thumb instructions, and their specification no such state.
+        let mut v = 0;
+        e.arm = e.arm && unsafe { bs_get_context(s, c"TMode".as_ptr(), 0, &mut v) } == 0;
+
         // Helper functions the compiler specification can describe by effect (stack probes, PIC thunks).
         let cspec = String::from_utf8_lossy(&l.cspec);
         for part in cspec.split("<callfixup name=\"").skip(1) {

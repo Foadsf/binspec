@@ -27,6 +27,10 @@ fn names(list: &Value) -> Vec<&str> {
     list.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect()
 }
 
+fn names_of(list: &Value) -> Vec<&str> {
+    list.as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect()
+}
+
 fn temporary(name: &str, data: &[u8]) -> PathBuf {
     let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::write(&p, data).unwrap();
@@ -156,6 +160,72 @@ fn switches_over_every_value_are_recovered() {
         let f = find(name);
         assert_eq!(f["recovery"], "complete", "{name}: {}", f["warnings"]);
         assert!(f.get("warnings").is_none_or(|w| !w.to_string().contains("jump")), "{name}: {}", f["warnings"]);
+    }
+}
+
+/// Compilers stop a program with an instruction that is invalid on purpose. It ends the function, which
+/// then never returns, and so do those that call it: nothing behind the call belongs to them.
+#[test]
+fn stop_instructions_are_no_damage() {
+    for name in ["stops.riscv64-linux-gnu", "stops.powerpc64le-linux-gnu"] {
+        let m = json(&fixture(name), &[]);
+        let find = |wanted: &str| m["functions"].as_array().unwrap().iter().find(|f| f["name"] == wanted).unwrap_or_else(|| panic!("{name}: no {wanted}"));
+        for (wanted, ends) in [("stop", true), ("report", true), ("checked", false)] {
+            let f = find(wanted);
+            assert_eq!(f["recovery"], "complete", "{wanted} in {name}: {}", f["warnings"]);
+            assert_eq!(f["never_returns"] == true, ends, "{wanted} in {name}");
+        }
+        // PowerPC functions have a second entry point for calls from the same file, so go by what is called.
+        for (wanted, instructions) in [("report", 15), ("checked", 20)] {
+            let f = find(wanted);
+            let calls = names_of(&f["calls"]);
+            assert_eq!(calls.len(), 1, "{wanted} in {name}: {calls:?}");
+            assert_eq!(find(calls[0])["never_returns"], true, "{wanted} in {name}: {calls:?}");
+            assert!(f["instructions"].as_u64().unwrap() < instructions, "{wanted} in {name}: {}", f["instructions"]);
+        }
+        // Any other invalid instruction still means that something is missing.
+        let f = find("damaged");
+        assert_eq!(f["recovery"], "partial", "{name}");
+        assert!(f["warnings"].to_string().contains("Bad instruction"), "{name}: {}", f["warnings"]);
+    }
+}
+
+/// A distant function is reached with two instructions. The jump at the end of a function is a call all the same.
+#[test]
+fn far_jumps_lead_to_other_functions() {
+    let m = json(&fixture("stops.riscv64-linux-gnu"), &[]);
+    for name in ["drop", "drop_field"] {
+        let f = m["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap();
+        assert_eq!(f["calls"], serde_json::json!(["release"]), "{name}");
+        assert_eq!(f["recovery"], "complete", "{name}: {}", f["warnings"]);
+        assert!(f["instructions"].as_u64().unwrap() < 6, "{name}: {}", f["instructions"]);
+    }
+}
+
+/// One Thumb function does not make those behind it Thumb code, and the call to it says what it is.
+#[test]
+fn arm_and_thumb_code_are_told_apart() {
+    let file = fixture("modes.arm-linux-gnueabihf");
+    let whole = text(&file, &["-f", "json", "-j", "1"]);
+    let m: Value = serde_json::from_str(&whole).unwrap();
+    let functions = m["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 6);
+    for f in functions {
+        assert_eq!(f["recovery"], "complete", "{}: {}", f["name"], f["warnings"]);
+    }
+    // Each has a number of its own, in this order: before, short_code, after_1, after_2, after_3.
+    let c = text(&file, &["-f", "c"]);
+    let mut from = 0;
+    for number in ["11", "7", "13", "17", "19"] {
+        let found = c[from..].match_indices(number).find(|(i, _)| {
+            let digit = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+            !digit(c.as_bytes()[..from + i].last()) && !digit(c.as_bytes().get(from + i + number.len()))
+        });
+        from += found.unwrap_or_else(|| panic!("no {number} in\n{}", &c[from..])).0;
+    }
+    assert!(c.contains("1234") || c.contains("0x4d2"), "{c}");
+    for jobs in ["2", "4"] {
+        assert_eq!(text(&file, &["-f", "json", "-j", jobs]), whole, "with {jobs} workers");
     }
 }
 

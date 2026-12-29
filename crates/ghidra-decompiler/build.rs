@@ -43,6 +43,19 @@ const PATCHES: &[(&str, &[(&str, &str)])] = &[
             "    vn->lociter.settle();\n    vn->defiter.settle();\n    vn->def->setOutput((Varnode *)0);\n    vn->def = (PcodeOp *)0;\n",
         )],
     ),
+    // Compilers end a path that must not go on with an instruction that is invalid on purpose. That is
+    // the end of the path, and no sign of damage. bridge.cc knows these instructions.
+    (
+        "flow",
+        &[
+            ("namespace ghidra {\n", "namespace ghidra {\n\nextern bool bs_stops(const Funcdata &data,const Address &addr);\n"),
+            (
+                "    if ((flags & error_baddata)!=0)\n      throw err;\t\t// rethrow\n    else {\n      countBadData(err.explain);",
+                "    if (bs_stops(data,curaddr)) {\n      step = 1;\n      artificialHalt(curaddr,PcodeOp::halt);\n    }\n    \
+                 else if ((flags & error_baddata)!=0)\n      throw err;\t\t// rethrow\n    else {\n      countBadData(err.explain);",
+            ),
+        ],
+    ),
     // The tables that binspec installs can belong to jumps that are never reached, or not fit them. The
     // first have no jump, the others kept one of a function that no longer exists: both crashed.
     (
