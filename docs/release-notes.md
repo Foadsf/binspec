@@ -1,5 +1,20 @@
 Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user interface and UX flows, and algorithms as SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, interactive HTML, SysML v2 JSON-API, UI-XML, Slint, Qt QML, JSON or C-like pseudocode, link multi-binary systems with `--link`, compare two binaries semantically with `--diff`, or connect AI agents over stdio MCP (`--mcp`). Each file below is the complete program: download the one for your computer and run it.
 
+### Fixes and speed in v0.9.1
+
+This version has no new commands. binspec was run on its own executables, on tens of thousands of damaged files and with sanitizers, and what that showed is fixed. It is a recommended update, above all for 32-bit Windows programs and for files you do not trust.
+
+- **32-bit Windows programs**: functions that only pointers name are now found. In binspec's own 32-bit executable, compared with its debug symbols, that is 87.6 % of the functions instead of 3.7 %.
+- **Fewer partly recovered functions**: more jump tables are read, and tail calls through a pointer and jumps that are never reached no longer count as missing ones. Of the 13,338 functions in binspec's Linux executable, 57 are partial instead of 124, and 37 fail instead of 42.
+- **Speed**: very large functions are read less often and faster. A complete analysis of that executable took 13 minutes on four cores instead of 41. Programs without such functions gain less.
+- **Damaged files**: wrong sizes, deep nesting and broken jump tables no longer crash the analysis or fill the memory. 87,744 damaged files gave no crash and no hang.
+- **Memory**: a decompiler process may take 4 GB. A function that needs more is reported, and the others are still read. `BINSPEC_MEMORY` changes the limit, in KB. There is none on macOS.
+- **Security audit**: the stack of Mach-O programs is judged by the right flag, and format strings are also checked in the `_FORTIFY_SOURCE` functions.
+- **Fewer false findings** of window messages, BAML, certificates and plugin paths.
+- The MCP server reads a file again when it has changed, and the Linux executables are position-independent.
+
+Known limits: many functions of large ppc64le programs are only partly recovered, 12 % of the functions in that 32-bit executable are still not found, and binspec still sees a graphical interface in its own macOS and FreeBSD executables, which have none.
+
 ### Highlights in v0.9.0
 
 binspec now also helps to find out why a program crashes, is slow, or calculates imprecisely, even without its source or symbols.
