@@ -1,5 +1,17 @@
 Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user interface and UX flows, and algorithms as SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, interactive HTML, SysML v2 JSON-API, UI-XML, Slint, Qt QML, JSON or C-like pseudocode, link multi-binary systems with `--link`, compare two binaries semantically with `--diff`, or connect AI agents over stdio MCP (`--mcp`). Each file below is the complete program: download the one for your computer and run it.
 
+### Not yet released
+
+- **Programs for 16-bit Windows** (NE: programs, libraries, drivers, screen savers, Control Panel modules), MS-DOS programs (MZ) and virtual device drivers (LE) are read, with relocations, exports and decompiled functions. Imports by number get their names, and about 560 functions of Windows 3.1 their parameters. Before, all of these were taken for data.
+- **Their user interface**: menus, dialogs, shortcuts and message boxes go into the same model as those of 32-bit programs, so that every output format has them. Menu entries now also have their underlined letter and state, and controls more of their styles, for 32-bit programs too.
+- **Resources**: all texts, icons, pointers, bitmaps and versions of 16-bit and 32-bit programs are listed, and `--resources DIR` writes them to files.
+- **Windows help files** (`.hlp`): titles, index words and text of all topics.
+- **Setup disks**: files compressed with `COMPRESS.EXE` (SZDD, SZ, KWAJ with all its methods, as in `CALC.EX_`) are unpacked on their own, and `--unpack FILE` writes the original. `expand.exe` of today's Windows copies KWAJ files without a word instead of unpacking them.
+- **Fixed**: a crash of the decompiler when it left out a branch that can never run, after it had solved the stack pointer. It hit the start of most 16-bit C programs, and can happen on any processor.
+- **Fixed**: functions with long chains of conditions were reported as failed with an unreadable answer.
+- **Fixed**: code that goes on beyond the end of its segment, or a jump table with a few wrong entries, no longer costs the whole function.
+- Measured on the 479 files of a Windows 3.1 setup: 24,339 functions, 99 % of them complete, 11 failed.
+
 ### Fixes and speed in v0.9.1
 
 This version has no new commands. binspec was run on its own executables, on tens of thousands of damaged files and with sanitizers, and what that showed is fixed. It is a recommended update, above all for 32-bit Windows programs and for files you do not trust.

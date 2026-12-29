@@ -1451,6 +1451,7 @@ pub fn render(m: &Model) -> String {
     if let Some(ui) = &m.ui {
         emit_sysml_ui(ui, &mut o);
     }
+    emit_sysml_resources(m, &mut o);
     if let Some(surf) = &m.surfaces {
         emit_sysml_surfaces(surf, &mut o);
     }
@@ -1491,6 +1492,54 @@ fn emit_sysml_widget(w: &UiWidget, names: &mut Names, pad: &str, o: &mut String,
         }
     }
     let _ = writeln!(o, "{pad}}}");
+}
+
+/// The commands of a menu, those of a submenu in brackets behind its name.
+fn commands(items: &[UiMenuItem]) -> String {
+    let one = |i: &UiMenuItem| {
+        let key = i.shortcut.as_ref().map_or(String::new(), |k| format!(" ({k})"));
+        let inner = if i.children.is_empty() { String::new() } else { format!(" [{}]", commands(&i.children)) };
+        format!("{}{key}{inner}", i.label)
+    };
+    items.iter().filter(|i| !i.separator).map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// What the program carries besides code, and the pages of a help file.
+fn emit_sysml_resources(m: &Model, o: &mut String) {
+    let names = || {
+        let mut n = Names::default();
+        n.used.extend(TAKEN.iter().copied().chain(LIBRARY.split_whitespace()).map(String::from));
+        n
+    };
+    if !m.resources.is_empty() {
+        let mut n = names();
+        let _ = writeln!(o, "\n    part def Resources {{");
+        for r in &m.resources {
+            let name = n.add(&format!("{}_{}", r.kind, r.name));
+            let value = r.value.as_ref().map_or(String::new(), |v| format!(" = {}", string(v)));
+            let _ = writeln!(o, "        attribute {name} : String{value} {{ doc /* {} {}, {} bytes */ }}", comment(&r.kind), comment(&r.name), r.size);
+        }
+        let _ = writeln!(o, "    }}");
+    }
+    if let Some(h) = &m.help {
+        let mut n = names();
+        let _ = writeln!(o, "\n    part def Help {{");
+        let about: Vec<String> = [&h.title, &h.copyright].into_iter().flatten().cloned().collect();
+        if !about.is_empty() {
+            doc(o, "        ", &about);
+        }
+        for (i, t) in h.topics.iter().enumerate() {
+            let _ = writeln!(o, "        part {} {{", n.add(&format!("topic_{}", i + 1)));
+            let mut lines: Vec<String> = t.title.iter().cloned().collect();
+            if !t.keywords.is_empty() {
+                lines.push(format!("Index: {}.", t.keywords.join("; ")));
+            }
+            lines.extend(t.text.lines().map(String::from));
+            doc(o, "            ", &lines);
+            let _ = writeln!(o, "        }}");
+        }
+        let _ = writeln!(o, "    }}");
+    }
 }
 
 fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
@@ -1540,9 +1589,8 @@ fn emit_sysml_ui(ui: &UiModel, o: &mut String) {
     }
     for menu in &ui.menus {
         let mname = top_names.add(&format!("menu_{}", menu.id));
-        let labels: Vec<String> = menu.items.iter().filter(|i| !i.separator).map(|i| i.label.clone()).collect();
         let _ = writeln!(o, "        part {mname} {{");
-        doc(o, "            ", &[format!("Menu '{}' ({}): {}.", menu.name, menu.source, labels.join(", "))]);
+        doc(o, "            ", &[format!("Menu '{}' ({}): {}.", menu.name, menu.source, commands(&menu.items))]);
         let _ = writeln!(o, "        }}");
     }
     if !ui.shortcuts.is_empty() {

@@ -64,6 +64,8 @@ pub fn empty_model() -> Model {
         security: None,
         protocols: None,
         data: None,
+        resources: Vec::new(),
+        help: None,
         code_map: Vec::new(),
     }
 }
@@ -71,9 +73,17 @@ pub fn empty_model() -> Model {
 pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
     let specs = Specs::open()?;
     let t = stats::phase("read file");
+    let size = data.len() as u64;
+    let (unpacked, note) = if o.data_only { (std::borrow::Cow::Borrowed(data), None) } else { crate::unpack::open(data)? };
+    let data = &*unpacked;
     let loaded = if o.data_only { Loaded::Data } else { image::load(data, &specs, &o.job.options())? };
     drop(t);
-    let mut m = Model { sha256: o.job.sha256.clone(), size: data.len() as u64, ..empty_model() };
+    let mut m = Model { sha256: o.job.sha256.clone(), size, ..empty_model() };
+    m.diagnostics.extend(note);
+    if !o.data_only {
+        m.resources = crate::resources::list(data);
+        m.help = crate::winhelp::read(data);
+    }
     let bundle = if o.bundle && !o.job.path.is_empty() {
         Some(crate::ui::bundle::scan_bundle(std::path::Path::new(&o.job.path)))
     } else {
@@ -104,7 +114,7 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
                         "{} firmware image detected; pass --arch (for example --arch arm-cortex) to analyse",
                         fw.format
                     ));
-                } else if m.ui.is_none() && m.protocols.is_none() {
+                } else if m.ui.is_none() && m.protocols.is_none() && m.help.is_none() {
                     m.diagnostics.push("not a recognised program; use --arch (and --base) if this is raw machine code".into());
                 }
             }
@@ -246,6 +256,54 @@ fn program(
     m.protocols = crate::protocols::extract(data);
     drop(t);
     Ok(())
+}
+
+/// Far pointers are put together from a segment and an offset. Where the segment is the one of the
+/// stack or of the variables, the offset alone says what is meant.
+fn far_pointers(body: &mut [Stmt], p: &Program) {
+    let data = p.registers.iter().find(|r| r.0 == "DS").map(|r| r.1);
+    let is_stack = |e: &Expr| matches!(e, Expr::Var(n) if n == "unaff_SS" || n == "in_SS");
+    fn local(e: &Expr) -> bool {
+        match e {
+            Expr::Cast { value, .. } => local(value),
+            Expr::Binary { left, right, .. } => local(left) || local(right),
+            Expr::AddressOf(v) => matches!(&**v, Expr::Var(_) | Expr::Index { .. } | Expr::Field { .. }),
+            Expr::Var(n) => n.contains("Stack_"),
+            _ => false,
+        }
+    }
+    walk(
+        body,
+        &mut |e| {
+            if let Expr::Cast { value, .. } = e {
+                if matches!(&**value, Expr::Call(c) if matches!(&c.target, Target::Primitive(n) | Target::Function(n) if n == "CONCAT22")) {
+                    *e = std::mem::replace(&mut **value, Expr::Bool(false));
+                }
+            }
+            let Expr::Call(c) = e else { return };
+            if !matches!(&c.target, Target::Primitive(n) | Target::Function(n) if n == "CONCAT22") || c.arguments.len() != 2 {
+                return;
+            }
+            let own = matches!(&c.arguments[0], Expr::Int(n) if n.parse::<u64>().ok() == data);
+            if let (true, Expr::Int(o)) = (own, &c.arguments[1]) {
+                // Both are known: this is an address.
+                let (Some(d), Ok(o)) = (data, o.parse::<u64>()) else { return };
+                *e = Expr::Int((d << 16 | (o & 0xffff)).to_string());
+            } else if is_stack(&c.arguments[0]) || own && local(&c.arguments[1]) {
+                let value = Box::new(c.arguments.swap_remove(1));
+                *e = Expr::Cast { to: "void far *".into(), value };
+            }
+        },
+        &mut |_| {},
+    );
+}
+
+/// Result and parameter types of a function of the system or of the C library.
+fn signature(p: &Program, name: &str) -> Option<(String, Vec<String>)> {
+    if p.format == "NE" {
+        return crate::win16::signature(name);
+    }
+    libc::signature(name, p.bits, p.format == "PE" || p.format == "COFF")
 }
 
 fn is_weak_type(ty: &str) -> bool {
@@ -1027,7 +1085,9 @@ impl Resolver<'_> {
 
     fn text(&self, a: u64, min: usize) -> Option<String> {
         self.p.segment_at(a)?;
-        if self.p.is_writable(a) || self.p.is_code(a) {
+        // Programs of 16-bit Windows have their texts next to the variables. The address says what the
+        // text is at the start.
+        if self.p.is_writable(a) && self.p.format != "NE" || self.p.is_code(a) {
             return None;
         }
         // Must begin at the start of a string, not in the middle of one.
@@ -1674,7 +1734,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     let field_map = crate::lower::build_field_map(&info.types);
     let mut returned: BTreeMap<String, String> = BTreeMap::new();
     for i in &p.imports {
-        if let Some((ret, _)) = libc::signature(&i.name, p.bits, p.format == "PE" || p.format == "COFF") {
+        if let Some((ret, _)) = signature(p, &i.name) {
             returned.insert(i.name.clone(), ret);
         }
     }
@@ -1723,6 +1783,9 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             }
         }
         strip_register_inits(&mut body, &p.registers);
+        if p.format == "NE" {
+            far_pointers(&mut body, p);
+        }
         let map = o.job.locate.then(|| {
             let line = clift::take_lines(&mut body);
             let mut statements: Vec<(u64, u32)> =
@@ -1763,6 +1826,9 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                             let k = local_arity.entry(n.clone()).or_default();
                             *k = (*k).max(c.arguments.len());
                             uses.insert(n.clone());
+                            if p.format == "NE" && crate::win16::is_reversed(&n) {
+                                c.arguments.reverse();
+                            }
                             Target::Import(n)
                         }
                     },
@@ -1921,7 +1987,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
 
     const KNOWN_DATA_IMPORTS: &[&str] = &["stdin", "stdout", "stderr", "__stdinp", "__stdoutp", "__stderrp", "environ", "optarg", "optind", "opterr", "optopt", "__progname"];
     let called_imports: BTreeSet<&str> = m.functions.iter().flat_map(|f| f.uses.iter().map(String::as_str)).collect();
-    let signature = |n: &str| libc::signature(n, p.bits, p.format == "PE" || p.format == "COFF");
+    let signature = |n: &str| signature(p, n);
     m.imports = p
         .imports
         .iter()

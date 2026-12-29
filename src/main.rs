@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, profile, redact, sha256, specs, stats, system, whereis};
+use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, profile, redact, resources, sha256, specs, stats, system, unpack, whereis};
 use clap::{Parser, ValueEnum};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Turn any binary into a deterministic specification of its architecture and algorithms.
 ///
-/// Reads ELF, PE, COFF, Mach-O, WebAssembly, static libraries, raw machine code (with --arch)
+/// Reads ELF, PE, COFF, 16-bit Windows and MS-DOS programs, Windows help and setup files, Mach-O, WebAssembly, static libraries, raw machine code (with --arch)
 /// and arbitrary data. Nothing is executed and nothing else needs to be installed.
 #[derive(Parser)]
 #[command(name = "binspec", version, max_term_width = 100)]
@@ -151,6 +151,14 @@ struct Cli {
     #[arg(long)]
     mcp: bool,
 
+    /// Only write what a compressed setup file (CALC.EX_) contains to a file
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["output", "output_dir", "diff", "links", "places", "data", "bottlenecks", "profile"])]
+    unpack: Option<PathBuf>,
+
+    /// Only write the icons, pointers, bitmaps, texts and other resources of a Windows program to a directory
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["output", "output_dir", "diff", "links", "places", "data", "bottlenecks", "profile", "unpack"])]
+    resources: Option<PathBuf>,
+
     /// Treat the file as plain data
     #[arg(long)]
     data: bool,
@@ -287,6 +295,19 @@ fn run() -> Result<()> {
         }
         r
     };
+    if let (Some(to), Some(from)) = (&cli.unpack, &cli.binary) {
+        let data = std::fs::read(from).with_context(|| format!("cannot read '{}'", from.display()))?;
+        let u = unpack::unpack(&data)?.with_context(|| format!("'{}' is not a compressed setup file", from.display()))?;
+        return std::fs::write(to, &u.data).with_context(|| format!("cannot write '{}'", to.display()));
+    }
+    if let (Some(to), Some(from)) = (&cli.resources, &cli.binary) {
+        let data = std::fs::read(from).with_context(|| format!("cannot read '{}'", from.display()))?;
+        let (data, _) = unpack::open(&data)?;
+        if resources::export(&data, to)? == 0 {
+            anyhow::bail!("'{}' has no resources", from.display());
+        }
+        return Ok(());
+    }
     let mut frames = Vec::new();
     for place in &cli.places {
         if place == "-" {
@@ -416,6 +437,7 @@ fn run() -> Result<()> {
     let model = build_model(&path, cli.pdb.as_deref(), cli.dsym.as_deref())?;
     if locate {
         let data = std::fs::read(&path).with_context(|| format!("cannot read '{}'", path.display()))?;
+        let (data, _) = unpack::open(&data)?;
         let file = whereis::File {
             data: &data,
             path: &text(&path)?,

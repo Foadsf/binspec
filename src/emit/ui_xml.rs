@@ -75,6 +75,12 @@ fn render_menu_item(item: &UiMenuItem, depth: usize, o: &mut String) {
         return;
     }
     let _ = write!(o, "{pad}<item label=\"{}\"", esc_attr(&item.label));
+    if let Some(k) = &item.mnemonic {
+        let _ = write!(o, " mnemonic=\"{}\"", esc_attr(k));
+    }
+    if !item.traits.is_empty() {
+        let _ = write!(o, " traits=\"{}\"", esc_attr(&item.traits.join(" ")));
+    }
     if let Some(cid) = &item.command_id {
         let _ = write!(o, " command-id=\"{}\"", esc_attr(cid));
     }

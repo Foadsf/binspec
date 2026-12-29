@@ -132,9 +132,18 @@ impl Specs {
     pub fn load(&self, lang: &str, compiler: &str) -> Result<Loaded> {
         let l = self.languages.get(lang).with_context(|| format!("unknown language {lang}"))?;
         let c = l.compilers.iter().find(|c| c.0 == compiler).context("unknown compiler specification")?;
+        let mut cspec = self.file(&c.1)?;
+        if c.1.ends_with("x86-16.cspec") {
+            // Ghidra leaves out how large values are aligned, and then assumes too much. In 16-bit
+            // programs a parameter of 32 bits may start at every other byte.
+            let at = "</data_organization>";
+            let map = "<size_alignment_map><entry size=\"1\" alignment=\"1\"/><entry size=\"2\" alignment=\"2\"/>\
+                       <entry size=\"4\" alignment=\"2\"/><entry size=\"8\" alignment=\"2\"/></size_alignment_map>";
+            cspec = String::from_utf8_lossy(&cspec).replacen(at, &format!("{map}{at}"), 1).into_bytes();
+        }
         Ok(Loaded {
             pspec: self.file(&l.pspec)?,
-            cspec: self.file(&c.1)?,
+            cspec,
             sla: self.blob(&format!("sla:{}", l.sla))?,
             truncate: l.truncate.clone(),
         })

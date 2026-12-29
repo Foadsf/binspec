@@ -41,6 +41,7 @@ extern "C" {
     fn bs_address_ok(s: *mut c_void, addr: u64) -> c_int;
     fn bs_add_function(s: *mut c_void, addr: u64, noreturn: c_int, fixup: *const c_char) -> c_int;
     fn bs_add_import_slot(s: *mut c_void, slot: u64, target: u64) -> c_int;
+    fn bs_set_ending(s: *mut c_void, addr: u64, is_far: c_int, removes: c_int) -> c_int;
     fn bs_set_context(s: *mut c_void, var: *const c_char, addr: u64, value: u32) -> c_int;
     fn bs_get_context(s: *mut c_void, var: *const c_char, addr: u64, value: *mut u32) -> c_int;
     fn bs_set_entry_register(s: *mut c_void, addr: u64, reg: *const c_char, value: u64) -> c_int;
@@ -173,6 +174,9 @@ extern "C" fn collect(ctx: *mut c_void, kind: c_int, value: u64, text: *const c_
 }
 
 fn prototype(p: &Program, name: &str, addr: u64) -> Option<String> {
+    if p.format == "NE" {
+        return crate::win16::prototype(name, addr);
+    }
     let d = crate::libc::prototype(crate::libc::bare(name), addr, p.bits, p.format == "PE" || p.format == "COFF")?;
     // With these calling conventions the decompiler finds variable arguments only when it is not
     // told about the fixed ones.
@@ -255,6 +259,10 @@ impl Engine {
                     continue;
                 }
                 e.check(unsafe { bs_add_import_slot(s, slot, i.addr) })?;
+            }
+            if !i.is_data && p.format == "NE" {
+                let bytes = crate::win16::parameter_bytes(i.library.as_deref().unwrap_or(""), &i.name);
+                e.check(unsafe { bs_set_ending(s, i.addr, 1, bytes.map_or(0, |n| 4 + n as c_int)) })?;
             }
             if !i.is_data {
                 if let Some(d) = prototype(p, &i.name, i.addr) {
@@ -686,6 +694,7 @@ fn worker_loop() -> Result<()> {
         if crate::sha256(&data) != job.sha256 {
             bail!("the input changed while it was being analysed");
         }
+        let (data, _) = crate::unpack::open(&data)?;
         let Loaded::Program(p) = crate::image::load(&data, &specs, &job.options())? else { bail!("not a program") };
         let mut p = *p;
         let mut debug = crate::debug::read(&data, &mut p, &job.options(), job.pdb.as_deref(), job.dsym.as_deref(), Some(&job.path))?;
@@ -742,6 +751,11 @@ fn worker_loop() -> Result<()> {
 fn answer(out: &mut impl Write, r: Output) -> Result<()> {
     let payload = serde_json::to_vec(&r)?;
     Ok(write_frame(out, &payload)?)
+}
+
+/// A thread that reads deeply nested functions back.
+fn reader() -> std::thread::Builder {
+    std::thread::Builder::new().stack_size(16 << 20)
 }
 
 enum WorkerTransport {
@@ -830,6 +844,7 @@ impl Worker {
                         read_snapshot(snap)?
                     } else {
                         let data = std::fs::read(&job_clone.path)?;
+        let (data, _) = crate::unpack::open(&data)?;
                         let Loaded::Program(p) = crate::image::load(&data, &specs, &job_clone.options())? else {
                             bail!("not a program");
                         };
@@ -924,7 +939,7 @@ impl Worker {
                 write_frame(stdin, &payload).map_err(|_| crash)?;
                 match frames.recv_timeout(limit) {
                     // What such a function leaves behind stays in the process, so a new one takes over.
-                    Ok(b) => match serde_json::from_slice::<Output>(&b) {
+                    Ok(b) => match crate::ir::read_json::<Output>(&b) {
                         Ok(out) if out.out_of_memory() => Err(MEMORY),
                         r => r.map_err(|_| "unreadable decompiler answer"),
                     },
@@ -1100,7 +1115,7 @@ impl Pool {
         std::thread::scope(|s| {
             for slot in self.workers.iter_mut().take(n) {
                 let (queue_state, known_lock, tx) = (&queue_state, &known_lock, tx.clone());
-                s.spawn(move || loop {
+                let _ = reader().spawn_scoped(s, move || loop {
                     let addr = {
                         let (lock, cvar) = queue_state;
                         let mut guard = lock.lock().unwrap();
@@ -1194,7 +1209,7 @@ impl Pool {
         std::thread::scope(|s| {
             for slot in self.workers.iter_mut().take(n) {
                 let (next, done, results) = (&next, &done, &results);
-                s.spawn(move || loop {
+                let _ = reader().spawn_scoped(s, move || loop {
                     let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                     if slot.is_none() {
                         *slot = Worker::start(job).ok();

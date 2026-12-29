@@ -172,6 +172,8 @@ fn extract_electron_js_hints(fpath: &str, js: &str, out: &mut BundleScanResult) 
                         }
                     });
                     items.push(UiMenuItem {
+                        mnemonic: None,
+                        traits: Vec::new(),
                         label: lbl,
                         command_id: None,
                         shortcut: acc,

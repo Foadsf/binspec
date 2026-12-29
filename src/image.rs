@@ -177,7 +177,7 @@ impl Program {
         s.data.get(o..o.checked_add(n)?)
     }
 
-    fn write(&mut self, a: u64, v: u64, n: usize) {
+    pub(crate) fn write(&mut self, a: u64, v: u64, n: usize) {
         /// Relocations may lie behind what the file holds of a segment, but its size is only a claim.
         const BEYOND: usize = 256 << 20;
         let big = self.big;
@@ -358,6 +358,11 @@ pub fn load(data: &[u8], specs: &Specs, o: &LoadOptions) -> Result<Loaded> {
     }
     if let Ok(f) = object::File::parse(data) {
         return Ok(Loaded::Program(Box::new(load_object(&f, data, specs, o)?)));
+    }
+    if o.arch.is_none() {
+        if let Some(p) = crate::dos::load(data, specs, o) {
+            return Ok(Loaded::Program(Box::new(p?)));
+        }
     }
     match o.arch {
         Some(a) => Ok(Loaded::Program(Box::new(load_raw(data, specs, a, o)?))),

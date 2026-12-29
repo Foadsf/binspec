@@ -11,6 +11,8 @@ pub struct ImperativeUiResult {
     pub gui_detected: bool,
     /// Can the program get window messages? Otherwise 0x111 is a number like any other.
     pub win32_messages: bool,
+    /// The functions have the names and parameters of 16-bit Windows.
+    pub sixteen: bool,
     pub views: Vec<UiView>,
     pub menus: Vec<UiMenu>,
     pub shortcuts: Vec<UiShortcut>,
@@ -56,6 +58,28 @@ fn call_name(c: &Call) -> Option<&str> {
 fn norm_sym(raw: &str) -> String {
     let bare = raw.split('@').next().unwrap_or(raw);
     bare.trim_start_matches('_').to_string()
+}
+
+impl ImperativeUiResult {
+    fn windows(&mut self) -> &'static str {
+        let name = if self.sixteen { "Win16" } else { "Win32" };
+        self.frameworks.insert(name.into());
+        self.gui_detected = true;
+        name
+    }
+}
+
+/// What became of a function of 16-bit Windows.
+fn win32_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "CreateWindow" | "CreateWindowEx" => "CreateWindowExA",
+        "MessageBox" => "MessageBoxA",
+        "DialogBox" | "DialogBoxParam" => "DialogBoxParamA",
+        "CreateDialog" | "CreateDialogParam" => "CreateDialogParamA",
+        "AppendMenu" => "AppendMenuA",
+        "DefWindowProc" => "DefWindowProcA",
+        _ => return None,
+    })
 }
 
 /// Detect GUI and TUI frameworks from libraries, imports, symbols, demangled names, and vtables.
@@ -844,6 +868,8 @@ fn parse_box_dropdown_items(text: &str) -> Vec<UiMenuItem> {
             let sc = parts[1];
             if is_word_key_token(sc) {
                 items.push(UiMenuItem {
+                    mnemonic: None,
+                    traits: Vec::new(),
                     label: parts[0].to_string(),
                     command_id: None,
                     shortcut: Some(normalize_word_key(sc)),
@@ -867,6 +893,8 @@ fn parse_underlined_menubar(raw: &str) -> Vec<UiMenuItem> {
                 let label = strip_ansi_escapes(token);
                 if label.len() >= 2 && label.len() <= 24 {
                     items.push(UiMenuItem {
+                        mnemonic: None,
+                        traits: Vec::new(),
                         label,
                         command_id: None,
                         shortcut: Some(format!("Alt+{}", ch.to_ascii_uppercase())),
@@ -885,7 +913,11 @@ fn parse_underlined_menubar(raw: &str) -> Vec<UiMenuItem> {
 pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
     let mut out = ImperativeUiResult::default();
     detect_frameworks(m, &mut out);
-    out.win32_messages = out.frameworks.contains("Win32")
+    out.sixteen = m.format == "NE";
+    if out.sixteen && m.libraries.iter().any(|l| l == "USER") {
+        out.windows();
+    }
+    out.win32_messages = ["Win16", "Win32"].iter().any(|w| out.frameworks.contains(*w))
         || m.libraries.iter().map(|l| l.to_ascii_lowercase()).any(|l| ["user32", "win32u", "mfc"].iter().any(|n| l.contains(n)));
 
     let demangled_by_name: BTreeMap<&str, &str> = m
@@ -1010,12 +1042,10 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
 
                         // Win32 `if (msg == 0x111)` or inverted `if (msg != 0x111)` (`WM_COMMAND`) dispatch
                         if out.win32_messages && is_eq_const(condition, 0x111) {
-                            out.frameworks.insert("Win32".into());
-                            out.gui_detected = true;
+                            out.windows();
                             extract_wm_command_handlers(then, f, out);
                         } else if out.win32_messages && is_neq_const(condition, 0x111) {
-                            out.frameworks.insert("Win32".into());
-                            out.gui_detected = true;
+                            out.windows();
                             if !otherwise.is_empty() {
                                 extract_wm_command_handlers(otherwise, f, out);
                             } else if crate::clift::diverges(then) {
@@ -1067,8 +1097,7 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                         // Check if this is a Win32 WndProc message switch (`case 0x111:` WM_COMMAND, `case 0x100:` WM_KEYDOWN)
                         let has_wm_command = out.win32_messages && cases.iter().any(|c| c.values.iter().any(|v| eval_int(v) == Some(0x111)));
                         if has_wm_command {
-                            out.frameworks.insert("Win32".into());
-                            out.gui_detected = true;
+                            out.windows();
                             for c in cases {
                                 if c.values.iter().any(|v| eval_int(v) == Some(0x111)) {
                                     extract_wm_command_handlers(&c.body, f, out);
@@ -1315,7 +1344,8 @@ fn handle_call(
     menu_items: &mut Vec<UiMenuItem>,
     seq: &mut usize,
 ) -> Option<String> {
-    let raw = call_name(c)?;
+    let name = call_name(c)?;
+    let raw = if out.sixteen { win32_name(name).unwrap_or(name) } else { name };
     let dm = demangled_by_name.get(raw).copied();
 
     // 1. End of immediate-mode window scope
@@ -1328,23 +1358,24 @@ fn handle_call(
 
     // 2. Win32 CreateWindowExA/W
     if matches!(raw, "CreateWindowExA" | "CreateWindowExW") {
-        out.frameworks.insert("Win32".into());
-        out.gui_detected = true;
-        let cls = c.arguments.get(1).and_then(eval_text).unwrap_or_default();
-        let title = c.arguments.get(2).and_then(eval_text);
-        let style = c.arguments.get(3).and_then(eval_int).unwrap_or(0);
+        let windows = out.windows();
+        // The style of the first version has no extension in front.
+        let first = (name != "CreateWindow") as usize;
+        let cls = c.arguments.get(first).and_then(eval_text).unwrap_or_default();
+        let title = c.arguments.get(first + 1).and_then(eval_text);
+        let style = c.arguments.get(first + 2).and_then(eval_int).unwrap_or(0);
         let bounds = match (
-            c.arguments.get(4).and_then(eval_int),
-            c.arguments.get(5).and_then(eval_int),
-            c.arguments.get(6).and_then(eval_int),
-            c.arguments.get(7).and_then(eval_int),
+            c.arguments.get(first + 3).and_then(eval_int),
+            c.arguments.get(first + 4).and_then(eval_int),
+            c.arguments.get(first + 5).and_then(eval_int),
+            c.arguments.get(first + 6).and_then(eval_int),
         ) {
             (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 && w < 10000 && h < 10000 => {
                 Some(UiRect { x: x as i32, y: y as i32, width: w as i32, height: h as i32, units: "px".into() })
             }
             _ => None,
         };
-        let res_id = c.arguments.get(9).and_then(eval_int).filter(|&id| id > 0 && id <= 0xffff).map(|id| id.to_string());
+        let res_id = c.arguments.get(first + 8).and_then(eval_int).filter(|&id| id > 0 && id <= 0xffff).map(|id| id.to_string());
         *seq += 1;
         if let Some(role) = win32_class_role(&cls, style) {
             let wid = format!("w32_{}", *seq);
@@ -1375,7 +1406,7 @@ fn handle_call(
                 title,
                 kind: "window".into(),
                 source: "imperative_ir".into(),
-                framework: Some("Win32".into()),
+                framework: Some(windows.into()),
                 builder_function: Some(f.name.clone()),
                 bounds,
                 widgets: Vec::new(),
@@ -1386,8 +1417,7 @@ fn handle_call(
 
     // 3. Win32 MessageBoxA/W
     if matches!(raw, "MessageBoxA" | "MessageBoxW") {
-        out.frameworks.insert("Win32".into());
-        out.gui_detected = true;
+        let windows = out.windows();
         let msg = c.arguments.get(1).and_then(eval_text);
         let cap = c.arguments.get(2).and_then(eval_text);
         let mb_type = c.arguments.get(3).and_then(eval_int).unwrap_or(0) & 0x0f;
@@ -1435,7 +1465,7 @@ fn handle_call(
             title: cap,
             kind: "dialog".into(),
             source: "imperative_ir".into(),
-            framework: Some("Win32".into()),
+            framework: Some(windows.into()),
             builder_function: Some(f.name.clone()),
             bounds: None,
             widgets,
@@ -1451,8 +1481,7 @@ fn handle_call(
 
     // 4. Win32 DialogBoxParamA/W -> transition to RT_DIALOG resource
     if matches!(raw, "DialogBoxParamA" | "DialogBoxParamW" | "CreateDialogParamA" | "CreateDialogParamW") {
-        out.frameworks.insert("Win32".into());
-        out.gui_detected = true;
+        out.windows();
         let target = c
             .arguments
             .get(1)
@@ -1469,14 +1498,15 @@ fn handle_call(
 
     // 5. Win32 AppendMenuA/W
     if matches!(raw, "AppendMenuA" | "AppendMenuW") {
-        out.frameworks.insert("Win32".into());
-        out.gui_detected = true;
+        out.windows();
         let flags = c.arguments.get(1).and_then(eval_int).unwrap_or(0);
         let cmd_id = c.arguments.get(2).and_then(eval_int).filter(|&v| v > 0 && v <= 0xffff).map(|v| v.to_string());
         let label = c.arguments.get(3).and_then(eval_text).unwrap_or_default();
         let is_sep = flags & 0x0800 != 0;
         if !label.is_empty() || is_sep {
             menu_items.push(UiMenuItem {
+                mnemonic: None,
+                traits: Vec::new(),
                 label: if is_sep { "---".into() } else { label.replace('&', "") },
                 command_id: cmd_id,
                 shortcut: None,
@@ -1679,6 +1709,8 @@ fn handle_call(
         if role == "menu_item" {
             let sc = c.arguments.get(label_idx + 1).and_then(eval_text);
             menu_items.push(UiMenuItem {
+                mnemonic: None,
+                traits: Vec::new(),
                 label: label.clone().unwrap_or_else(|| "Item".into()),
                 command_id: None,
                 shortcut: sc,

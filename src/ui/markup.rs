@@ -731,6 +731,8 @@ pub fn parse_html_payload(html: &str, out: &mut MarkupUiResult, seq: &mut usize)
                 if ch.tag.eq_ignore_ascii_case("a") || ch.tag.eq_ignore_ascii_case("button") {
                     if !ch.text.is_empty() {
                         nav_items.push(UiMenuItem {
+                            mnemonic: None,
+                            traits: Vec::new(),
                             label: ch.text.clone(),
                             command_id: ch.attrs.get("href").cloned(),
                             shortcut: None,

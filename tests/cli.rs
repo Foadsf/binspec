@@ -1019,3 +1019,181 @@ fn a_profile_shows_where_the_time_went() {
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(why), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
     }
 }
+
+fn words(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn pascal(s: &str) -> Vec<u8> {
+    let mut b = vec![s.len() as u8];
+    b.extend(s.as_bytes());
+    b
+}
+
+/// A program for 16-bit Windows: far calls at these places to these functions of USER by number, and
+/// resources by type and number.
+fn new_executable(code: &[u8], entry: u16, data: &[u8], calls: &[(u16, u16)], resources: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+    let types: std::collections::BTreeSet<u16> = resources.iter().map(|r| r.0).collect();
+    let names = [pascal("SAMPLE"), vec![0; 3]].concat();
+    let title = [pascal("A sample"), vec![0; 3]].concat();
+    let imports = [vec![0], pascal("USER")].concat();
+    let resource_table = 0x40 + 2 * 8;
+    let resident = resource_table + 2 + 8 * types.len() + 12 * resources.len() + 2;
+    let modules = resident + names.len();
+    let imported = modules + 2;
+    let entries = imported + imports.len();
+    let titles = 0x40 + entries + 2;
+    let base = (titles + title.len()).next_multiple_of(16);
+    let mut body: Vec<u8> = Vec::new();
+    let mut put = |b: &[u8]| {
+        let at = (base + body.len()) / 16;
+        body.extend(b);
+        body.resize(body.len().next_multiple_of(16), 0);
+        at as u16
+    };
+    let mut segment = code.to_vec();
+    segment.extend(words(&[calls.len() as u16]));
+    for (at, number) in calls {
+        segment.extend([3, 1]);
+        segment.extend(words(&[*at, 1, *number]));
+    }
+    let first = put(&segment);
+    let second = put(data);
+    let mut table = words(&[4]);
+    for t in &types {
+        let of: Vec<_> = resources.iter().filter(|r| r.0 == *t).collect();
+        table.extend(words(&[0x8000 | t, of.len() as u16, 0, 0]));
+        for r in of {
+            table.extend(words(&[put(&r.2), r.2.len().div_ceil(16) as u16, 0x1c30, 0x8000 | r.1, 0, 0]));
+        }
+    }
+    table.extend(words(&[0]));
+    let mut f = b"MZ".to_vec();
+    f.resize(0x3c, 0);
+    f.extend(0x40u32.to_le_bytes());
+    f.extend(b"NE\x05\x0a");
+    f.extend(words(&[entries as u16, 2, 0, 0, 0x302, 2, 0x400, 0x1000, entry, 1, 0, 2, 2, 1, title.len() as u16]));
+    f.extend(words(&[0x40, resource_table as u16, resident as u16, modules as u16, imported as u16]));
+    f.extend((titles as u32).to_le_bytes());
+    f.extend(words(&[0, 4, types.len() as u16, 2, 0, 0, 0, 0x30a]));
+    f.extend(words(&[first, code.len() as u16, 0x100, code.len() as u16, second, data.len() as u16, 1, 0x400]));
+    f.extend([table, names, words(&[1]), imports, vec![0; 2], title].concat());
+    f.resize(base, 0);
+    f.extend(body);
+    f
+}
+
+/// MessageBox(0, "Hello", "Sample", MB_YESNO), then the end.
+fn hello() -> Vec<u8> {
+    let code = [
+        &[0x6a, 0, 0x1e, 0x68, 2, 0, 0x1e, 0x68, 8, 0, 0x6a, 4][..],
+        &[0x9a, 0xff, 0xff, 0, 0],
+        &[0xb8, 0, 0x4c, 0xcd, 0x21, 0xcb],
+    ]
+    .concat();
+    let menu = [
+        &words(&[0, 0, 0x10 | 0x80])[..],
+        b"&File\0",
+        &words(&[0, 7]),
+        b"&Open...\tCtrl+O\0",
+        &words(&[0x80, 8]),
+        b"E&xit\0",
+    ]
+    .concat();
+    let dialog = [
+        &0x80c8_0000u32.to_le_bytes()[..],
+        &[1],
+        &words(&[10, 10, 120, 40]),
+        b"\0\0Go To\0",
+        &words(&[4, 8, 40, 12, 1]),
+        &0x5001_0001u32.to_le_bytes(),
+        b"\x80&OK\0\0",
+    ]
+    .concat();
+    let keys = [&[0x00][..], &words(&[15, 7]), &[0x81], &words(&[0x70, 9])].concat();
+    let texts = [&[0][..], &pascal("Not enough memory"), &[0; 14]].concat();
+    new_executable(&code, 0, b"\0\0Hello\0Sample\0", &[(13, 1)], &[(4, 1, menu), (5, 2, dialog), (6, 1, texts), (9, 3, keys)])
+}
+
+#[test]
+fn programs_for_16_bit_windows_are_read() {
+    let program = hello();
+    let file = temporary("hello16.exe", &program);
+    let m = json(&file, &[]);
+    assert_eq!((m["format"].as_str(), m["bits"].as_i64(), m["os"].as_str()), (Some("NE"), Some(16), Some("windows")));
+    assert_eq!(names(&m["imports"]), ["MessageBox"]);
+    assert_eq!(m["functions"][0]["recovery"], "complete", "{m:#}");
+    let c = text(&file, &["-f", "c"]);
+    assert!(c.contains(r#"MessageBox(0, "Hello", "Sample", 4)"#), "{c}");
+
+    let ui = &m["ui"];
+    assert_eq!(ui["frameworks"], serde_json::json!(["Win16"]));
+    let entries = &ui["menus"][0]["items"][0]["children"];
+    assert_eq!((entries[0]["label"].as_str(), entries[0]["mnemonic"].as_str()), (Some("Open..."), Some("O")));
+    assert_eq!((entries[0]["shortcut"].as_str(), entries[0]["command_id"].as_str()), (Some("Ctrl+O"), Some("7")));
+    let views = ui["views"].as_array().unwrap();
+    let dialog = views.iter().find(|v| v["source"] == "ne_resource").unwrap();
+    assert_eq!((dialog["title"].as_str(), dialog["widgets"][0]["label"].as_str()), (Some("Go To"), Some("OK")));
+    let shown = views.iter().find(|v| v["source"] == "imperative_ir").unwrap();
+    assert_eq!((shown["title"].as_str(), shown["framework"].as_str()), (Some("Sample"), Some("Win16")));
+    let keys: Vec<&str> = ui["shortcuts"].as_array().unwrap().iter().map(|k| k["keys"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["Ctrl+O", "F1"]);
+    let texts: Vec<&Value> = m["resources"].as_array().unwrap().iter().filter(|r| r["kind"] == "string").collect();
+    assert_eq!((texts[0]["name"].as_str(), texts[0]["value"].as_str()), (Some("1"), Some("Not enough memory")));
+
+    let s = text(&file, &[]);
+    assert!(s.contains("part def Resources") && s.contains("File [Open... (Ctrl+O), Exit]"), "{s}");
+
+    // The same file as setup disks hold it: eight characters after every byte of ones.
+    let mut packed = [&b"SZDD\x88\xf0\x27\x33A\0"[..], &(program.len() as u32).to_le_bytes()].concat();
+    for c in program.chunks(8) {
+        packed.push(0xff);
+        packed.extend(c);
+    }
+    let packed = temporary("hello16.ex_", &packed);
+    assert_eq!(json(&packed, &[])["functions"], m["functions"]);
+    let unpacked = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hello16.unpacked");
+    let o = run(&packed, &["--unpack", unpacked.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read(&unpacked).unwrap(), program);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hello16.resources");
+    let o = run(&packed, &["--resources", dir.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(std::fs::read_to_string(dir.join("strings.txt")).unwrap().contains("Not enough memory"));
+}
+
+/// The C library starts like this: take the return address from the stack, ask for the version in one
+/// of two ways, of which a constant says which, and make room for the arguments.
+#[test]
+fn a_solved_stack_pointer_leaves_the_merges_in_order() {
+    let code = [
+        &[1, 0][..],
+        &[0x8f, 0x06, 0x10, 0, 0x8f, 0x06, 0x12, 0, 0xb4, 0x30],
+        &[0x2e, 0xf7, 0x06, 0, 0, 1, 0, 0x74, 7],
+        &[0x9a, 0xff, 0xff, 0, 0, 0xeb, 2, 0xcd, 0x21],
+        &[0xa3, 0, 3, 0xba, 1, 0, 0x3c, 2, 0x74, 3, 0xba, 5, 0, 0x89, 0x16, 2, 3],
+        &[0x2b, 0xe2, 0x8b, 0xc4, 0xa3, 4, 3, 0xff, 0x2e, 0x10, 0],
+    ]
+    .concat();
+    let file = temporary("startup16.exe", &new_executable(&code, 2, &[0; 0x400], &[(22, 1)], &[]));
+    let m = json(&file, &[]);
+    assert_eq!(m["functions"][0]["recovery"], "partial", "{m:#}");
+    assert!(text(&file, &["-f", "c"]).contains("== 2") || text(&file, &["-f", "c"]).contains("!= 2"));
+}
+
+#[test]
+fn dos_programs_are_loaded_with_their_relocations() {
+    // The code addresses its data segment, which the loader has to correct.
+    let code = [0xb8, 1, 0, 0x8e, 0xd8, 0xba, 0, 0, 0xb4, 9, 0xcd, 0x21, 0xb8, 0, 0x4c, 0xcd];
+    let mut f = b"MZ".to_vec();
+    let size = 0x40 + 16 + 16;
+    f.extend(words(&[size as u16, 1, 1, 4, 0, 0xffff, 2, 0x100, 0, 0, 0, 0x1c, 0]));
+    f.extend(words(&[1, 0]));
+    f.resize(0x40, 0);
+    f.extend(code);
+    f.extend(b"\x21Hello from DOS$");
+    f.truncate(size);
+    let m = json(&temporary("hello.com.exe", &f), &[]);
+    assert_eq!((m["format"].as_str(), m["os"].as_str(), m["bits"].as_i64()), (Some("MZ"), Some("dos"), Some(16)));
+    assert_eq!(m["functions"].as_array().unwrap().len(), 1);
+}

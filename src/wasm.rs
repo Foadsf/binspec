@@ -1645,6 +1645,8 @@ mod tests {
             security: None,
             protocols: None,
             data: None,
+            resources: Vec::new(),
+            help: None,
             code_map: Vec::new(),
         };
         let opts = Options {

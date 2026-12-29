@@ -116,7 +116,7 @@ pub fn file_sha256(path: &Path) -> Option<String> {
 
 pub fn get(dir: &Path, key: &str) -> Option<Model> {
     let text = std::fs::read_to_string(dir.join(format!("{key}.json"))).ok()?;
-    let m: Model = serde_json::from_str(&text).ok()?;
+    let m: Model = crate::ir::read_json(text.as_bytes()).ok()?;
     (m.schema == crate::ir::SCHEMA).then_some(m)
 }
 
@@ -139,7 +139,7 @@ pub fn fn_digest(context: &str, addr: u64) -> String {
 }
 pub fn get_fn(dir: &Path, key: &str) -> Option<crate::engine::Output> {
     let text = std::fs::read_to_string(dir.join("fns").join(format!("{key}.json"))).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::ir::read_json(text.as_bytes()).ok()
 }
 
 pub fn put_fn(dir: &Path, key: &str, out: &crate::engine::Output) -> Result<()> {
@@ -219,6 +219,8 @@ mod tests {
             security: None,
             protocols: None,
             data: None,
+            resources: Vec::new(),
+            help: None,
             code_map: Vec::new(),
         };
         put(&dir, &key, &m).unwrap();
