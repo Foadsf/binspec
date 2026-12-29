@@ -401,7 +401,8 @@ fn stub_candidates(p: &Program) -> Vec<u64> {
             ("__stubs" | "__auth_stubs", _) => 4,
             _ => continue,
         };
-        v.extend((0..s.size / step).map(|i| s.addr + i * step));
+        // The size is only a claim. There is no stub where the file holds no code.
+        v.extend((0..s.size / step).map_while(|i| s.addr.checked_add(i * step).filter(|&a| p.bytes(a, 4).is_some())));
     }
     v
 }
@@ -1122,6 +1123,11 @@ pub fn demangle_name(name: &str) -> Option<String> {
     demangle(name)
 }
 
+/// Functions that share a name carry their address behind it, which is not part of the symbol.
+fn demangle_at(name: &str, addr: u64) -> Option<String> {
+    demangle(name.strip_suffix(&format!("_{addr:x}")).unwrap_or(name))
+}
+
 fn demangle(name: &str) -> Option<String> {
     let bare = name.split('@').next().unwrap_or(name);
     let clean = |s: String| (s != name).then_some(s);
@@ -1129,6 +1135,11 @@ fn demangle(name: &str) -> Option<String> {
         return clean(format!("{d:#}"));
     }
     if bare.starts_with('?') {
+        // Compilers replace longer names with a hash. The demangler has no limit of its own for
+        // the nesting, and needs a time that grows with the square of it.
+        if name.len() > 4096 {
+            return None;
+        }
         return msvc_demangler::demangle(name, msvc_demangler::DemangleFlags::llvm()).ok().and_then(clean);
     }
     let itanium = bare.strip_prefix('_').filter(|b| b.starts_with("_Z")).unwrap_or(bare);
@@ -1801,7 +1812,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         let name = functions[&a].clone();
         let seed = p.seeds.get(&a);
         let mut func = Function {
-            demangled: demangle(&name),
+            demangled: demangle_at(&name, a),
             source: info.functions.get(&a).and_then(|f| f.source.clone()),
             recognized: None,
             name,
@@ -1978,10 +1989,28 @@ mod tests {
     }
 
     #[test]
+    fn stubs_are_only_where_there_is_code() {
+        let section = |name: &str, addr, size| image::Section { name: name.into(), addr, size, kind: "code", write: false, exec: true, entropy: 0.0, mapped: true };
+        let p = Program {
+            arch: "x86_64".into(),
+            segments: vec![image::Segment { addr: 0x1000, size: 1 << 50, data: vec![0x90; 0x40], write: false, exec: true }],
+            sections: vec![section(".plt", 0x1010, 1 << 50), section("__stubs", 1 << 60, u64::MAX)],
+            ..Default::default()
+        };
+        assert_eq!(stub_candidates(&p), [0x1010, 0x1020, 0x1030]);
+    }
+
+    #[test]
     fn demangling() {
         assert_eq!(demangle("_ZN3foo3barEv").unwrap(), "foo::bar()");
         assert_eq!(demangle("_ZN4core3fmt9Formatter3pad17h0123456789abcdefE").unwrap(), "core::fmt::Formatter::pad");
         assert!(demangle("printf").is_none());
+        assert_eq!(demangle_at("_ZN3foo3barEv.isra.0_4010f0", 0x4010f0), demangle("_ZN3foo3barEv.isra.0"));
+        assert_eq!(demangle_at("_ZN3foo3barEv_4010f0", 0x4010f0).unwrap(), "foo::bar()");
+        let pointers = |n: usize| format!("?x@@3{}HEA", "PEA".repeat(n));
+        assert_eq!(demangle(&pointers(3)).unwrap(), "int ***x");
+        assert!(demangle(&pointers(100)).is_some());
+        assert!(demangle(&pointers(1_000_000)).is_none());
     }
 
     #[test]

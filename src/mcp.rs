@@ -12,9 +12,12 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Size and time of change of the files a model was made from.
+type Stamp = [Option<(u64, std::time::SystemTime)>; 4];
+
 #[derive(Default)]
 pub struct ServerState {
-    cache: HashMap<(String, Option<String>, Option<String>, Option<String>, bool, bool, bool), Model>,
+    cache: HashMap<(String, Option<String>, Option<String>, Option<String>, bool, bool, bool), (Stamp, Model)>,
     disk_cache: Option<PathBuf>,
 }
 
@@ -43,7 +46,9 @@ impl ServerState {
             bundle,
             redact_secrets,
         );
-        if !self.cache.contains_key(&key) {
+        // The usual reason for a second question is that the program was built again.
+        let stamp: Stamp = [Some(path), pdb, dsym, svd].map(|f| std::fs::metadata(f?).and_then(|m| Ok((m.len(), m.modified()?))).ok());
+        if self.cache.get(&key).is_none_or(|(at, _)| *at != stamp) {
             let bin = Path::new(path);
             let data = std::fs::read(bin).with_context(|| format!("cannot read '{path}'"))?;
             let bin_sha = sha256(&data);
@@ -75,8 +80,8 @@ impl ServerState {
             });
             if let (Some(dir), Some(dk)) = (&self.disk_cache, &disk_key) {
                 if let Some(hit) = cache::get(dir, dk) {
-                    self.cache.insert(key.clone(), hit);
-                    return Ok(self.cache.get(&key).unwrap());
+                    self.cache.insert(key.clone(), (stamp, hit));
+                    return Ok(&self.cache[&key].1);
                 }
             }
             let full = std::path::absolute(bin)?;
@@ -128,9 +133,9 @@ impl ServerState {
             if let (Some(dir), Some(dk)) = (&self.disk_cache, &disk_key) {
                 let _ = cache::put(dir, dk, &m);
             }
-            self.cache.insert(key.clone(), m);
+            self.cache.insert(key.clone(), (stamp, m));
         }
-        Ok(self.cache.get(&key).unwrap())
+        Ok(&self.cache[&key].1)
     }
 }
 
@@ -499,6 +504,20 @@ pub fn serve_stdio() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_file_is_read_again() {
+        let file = std::env::temp_dir().join(format!("binspec_mcp_{}", std::process::id()));
+        let mut st = ServerState::default();
+        let mut size = |data: &[u8]| {
+            std::fs::write(&file, data).unwrap();
+            let text = call_tool(&mut st, "analyze_binary", &json!({ "path": file.to_str().unwrap() })).unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["size"].as_u64().unwrap()
+        };
+        assert_eq!((size(&[7; 300]), size(&[7; 300]), size(&[7; 400])), (300, 300, 400));
+        assert_eq!(st.cache.len(), 1, "the model of the old file is gone");
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn mcp_handshake_and_tools_list() {

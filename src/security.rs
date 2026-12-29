@@ -158,7 +158,7 @@ fn inspect_macho_hardening(data: &[u8], h: &mut HardeningInfo) {
     };
     if let Some(fl) = flags {
         h.pie = Some((fl & 0x0020_0000) != 0); // MH_PIE
-        h.nx = Some((fl & 0x0010_0000) != 0); // MH_NO_HEAP_EXECUTION
+        h.nx = Some((fl & 0x0002_0000) == 0); // MH_ALLOW_STACK_EXECUTION
     }
 }
 
@@ -246,6 +246,12 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
                     "fprintf" | "sprintf" | "vsprintf" | "dprintf" | "syslog" => Some(1usize),
                     "snprintf" | "vsnprintf" | "stdio_common_vfprintf" | "stdio_common_vfwprintf" => Some(2usize),
                     "stdio_common_vsprintf" | "stdio_common_vswprintf" => Some(3usize),
+                    // With _FORTIFY_SOURCE: a flag comes first, and the size of the buffer. glibc then
+                    // only refuses %n in a format that can be written to.
+                    "printf_chk" | "vprintf_chk" | "wprintf_chk" => Some(1usize),
+                    "fprintf_chk" | "dprintf_chk" | "syslog_chk" => Some(2usize),
+                    "sprintf_chk" | "vsprintf_chk" => Some(3usize),
+                    "snprintf_chk" | "vsnprintf_chk" => Some(4usize),
                     _ => None,
                 };
                 if let Some(idx) = fmt_idx {
@@ -347,6 +353,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mach_o_stacks_are_executable_only_on_request() {
+        let nx = |flags: u32| {
+            let mut h = HardeningInfo::default();
+            let mut file = vec![0u8; 32];
+            file[..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes());
+            file[24..28].copy_from_slice(&flags.to_le_bytes());
+            inspect_macho_hardening(&file, &mut h);
+            h.nx
+        };
+        assert_eq!(nx(0x0020_0085), Some(true)); // without MH_NO_REEXPORTED_DYLIBS, 0x100000
+        assert_eq!(nx(0x0030_0085), Some(true));
+        assert_eq!(nx(0x0032_0085), Some(false));
+    }
+
+    #[test]
     fn detects_format_string_command_injection_unbounded_copy_and_pe_hardening() {
         let mut m = crate::analyze::empty_model();
         m.format = "PE".into();
@@ -358,6 +379,9 @@ mod tests {
   printf(user_input);
   strcpy(buf, user_input);
   system(user_input);
+  __fprintf_chk(stderr, 1, user_input);
+  __snprintf_chk(buf, 64, 1, 64, user_input);
+  __sprintf_chk(buf, 1, 64, "%d", user_input);
 }"#,
         )
         .unwrap();
@@ -400,7 +424,8 @@ mod tests {
         assert_eq!(h.pie, Some(true));
         assert_eq!(h.nx, Some(true));
         assert_eq!(h.cfg, Some(true));
-        assert!(sec.findings.iter().any(|f| f.rule_id == "BSSEC001"));
+        let formats: Vec<&str> = sec.findings.iter().filter(|f| f.rule_id == "BSSEC001").map(|f| f.message.split('\'').nth(3).unwrap()).collect();
+        assert_eq!(formats, ["fprintf_chk", "printf", "snprintf_chk"]);
         assert!(sec.findings.iter().any(|f| f.rule_id == "BSSEC002"));
         assert!(sec.findings.iter().any(|f| f.rule_id == "BSSEC003"));
         assert!(sec.findings.iter().any(|f| f.rule_id == "BSSEC004"));

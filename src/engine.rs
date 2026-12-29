@@ -8,7 +8,7 @@ use crate::image::{LoadOptions, Loaded, Program};
 use crate::specs::Specs;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
@@ -31,6 +31,7 @@ extern "C" {
     fn bs_new(id: *const c_char, p: *const u8, pn: usize, c: *const u8, cn: usize, s: *const u8, sn: usize) -> *mut c_void;
     fn bs_free(s: *mut c_void);
     fn bs_cpu_time() -> u64;
+    fn bs_limit_memory(bytes: u64);
     fn bs_error(s: *mut c_void) -> *const c_char;
     fn bs_add_truncation(s: *mut c_void, xml: *const c_char);
     fn bs_add_segment(s: *mut c_void, addr: u64, size: u64, data: *const u8, n: usize, readonly: c_int);
@@ -111,6 +112,15 @@ pub struct Output {
     /// How many facts the workers had been told when this function was read.
     #[serde(skip)]
     pub knew: usize,
+}
+
+/// The text of the exception in bridge.cc.
+const MEMORY: &str = "memory limit reached";
+
+impl Output {
+    fn out_of_memory(&self) -> bool {
+        self.error.as_deref().is_some_and(|e| e.contains(MEMORY))
+    }
 }
 
 struct Engine {
@@ -241,8 +251,8 @@ impl Engine {
                 e.function(&Known { addr: i.addr, noreturn: crate::libc::never_returns(bare), thumb: None, like: None, declare: None }, false)?;
             }
             for &slot in &i.slots {
-                if p.constant.contains(&(slot, p.bits as u64 / 8)) {
-                    continue; // its contents, the import's address, say the same
+                if p.plain_slots.contains(&slot) {
+                    continue;
                 }
                 e.check(unsafe { bs_add_import_slot(s, slot, i.addr) })?;
             }
@@ -431,7 +441,7 @@ impl Engine {
         // Compilers leave out the bounds check when a switch covers all values of an enumeration.
         // The end of the table is then only known from where its entries lead.
         let lost = |o: &Output| o.error.is_some() as usize * 100 + o.warnings.iter().filter(|w| LOST.iter().any(|l| w.contains(l))).count();
-        if let Some(end) = end.filter(|_| lost(&out) > 0) {
+        if let Some(end) = end.filter(|_| lost(&out) > 0 && !out.out_of_memory()) {
             let mut again = self.attempt(addr, max_insns, stub, end, true);
             let both: std::collections::BTreeSet<u64> = out.lookups.iter().chain(&again.lookups).copied().collect();
             if lost(&again) < lost(&out) {
@@ -509,6 +519,7 @@ struct SnapshotHeader {
     compiler: String,
     segments: Vec<SegMeta>,
     constant: Vec<(u64, u64)>,
+    plain_slots: BTreeSet<u64>,
     imports: Vec<crate::image::Import>,
     seeds: BTreeMap<u64, crate::image::Seed>,
     thumb: BTreeMap<u64, bool>,
@@ -541,6 +552,7 @@ fn write_snapshot(p: &Program, debug: &DebugInfo) -> Result<PathBuf> {
         compiler: p.compiler.clone(),
         segments: p.segments.iter().map(|s| SegMeta { addr: s.addr, size: s.size, data_len: s.data.len(), write: s.write, exec: s.exec }).collect(),
         constant: p.constant.clone(),
+        plain_slots: p.plain_slots.clone(),
         imports: p
             .imports
             .iter()
@@ -605,6 +617,7 @@ fn read_snapshot(path: &str) -> Result<(Program, DebugInfo)> {
         compiler: hdr.compiler,
         segments,
         constant: hdr.constant,
+        plain_slots: hdr.plain_slots,
         imports: hdr.imports,
         seeds: hdr.seeds,
         thumb: hdr.thumb,
@@ -699,6 +712,9 @@ fn worker_loop() -> Result<()> {
         }
     }
     let engine = engine?;
+    if let Some(kilobytes) = std::env::var("BINSPEC_MEMORY").ok().and_then(|v| v.parse::<u32>().ok()) {
+        unsafe { bs_limit_memory((kilobytes as u64) << 10) };
+    }
     let mut told = 0;
     let now = || unsafe { bs_cpu_time() };
     while let Some(frame) = read_frame(&mut input)? {
@@ -907,7 +923,11 @@ impl Worker {
                 let payload = serde_json::to_vec(&req).map_err(|_| crash)?;
                 write_frame(stdin, &payload).map_err(|_| crash)?;
                 match frames.recv_timeout(limit) {
-                    Ok(b) => serde_json::from_slice(&b).map_err(|_| "unreadable decompiler answer"),
+                    // What such a function leaves behind stays in the process, so a new one takes over.
+                    Ok(b) => match serde_json::from_slice::<Output>(&b) {
+                        Ok(out) if out.out_of_memory() => Err(MEMORY),
+                        r => r.map_err(|_| "unreadable decompiler answer"),
+                    },
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("time limit reached (raise it with --timeout)"),
                     Err(_) => Err(crash),
                 }

@@ -273,93 +273,83 @@ pub fn extract_embedded_markup(data: &[u8], extra_html: &[String], extra_rcdata:
     out
 }
 
+/// The next place of a text. Asked for rising positions, all answers together read the data once.
+struct Next<'a> {
+    data: &'a [u8],
+    text: &'static str,
+    at: Option<usize>,
+}
+
+impl<'a> Next<'a> {
+    fn new(data: &'a [u8], text: &'static str) -> Self {
+        Next { data, text, at: None }
+    }
+
+    /// Where the text ends for the first time in `from..to`.
+    fn end(&mut self, from: usize, to: usize) -> Option<usize> {
+        if self.at.is_none_or(|at| at < from) {
+            let (rest, text) = (&self.data[from..], self.text.as_bytes());
+            let found = if self.text == "</html>" {
+                memchr::memmem::find_iter(rest, b"</").find(|&o| rest.get(o..o + text.len()).is_some_and(|w| w.eq_ignore_ascii_case(text)))
+            } else {
+                memchr::memmem::find(rest, text)
+            };
+            self.at = Some(found.map_or(usize::MAX, |o| from + o));
+        }
+        self.at?.checked_add(self.text.len()).filter(|&end| end <= to)
+    }
+}
+
 fn scan_bytes(data: &[u8], out: &mut MarkupUiResult, seq: &mut usize) {
-    // Extract contiguous printable UTF-8/ASCII runs of length >= 48 (fast linear scan).
-    let mut i = 0usize;
+    type Parse = fn(&str, &mut MarkupUiResult, &mut usize);
+    // How a document starts, how it ends, and what reads it. Files can have many starts without an
+    // end, so nothing may be searched again for each of them.
+    let next = |text| Next::new(data, text);
+    let mut kinds: [(&[&str], Next, Parse); 7] = [
+        (&["<interface"], next("</interface>"), parse_gtk_builder),
+        (&["<ui "], next("</ui>"), parse_qt_ui),
+        (&["<Window"], next("</Window>"), parse_xaml),
+        (&["<UserControl"], next("</UserControl>"), parse_xaml),
+        (&["<Page "], next("</Page>"), parse_xaml),
+        (&["<document "], next("</document>"), parse_xib),
+        (&["<!DOCTYPE html", "<!doctype html", "<html"], next("</html>"), parse_html_payload),
+    ];
+    let (mut builder, mut open, mut close) = (next("InterfaceBuilder"), next("{"), next("}"));
     let n = data.len();
+    let mut i = 0usize;
+    let mut stop = 0usize; // the end of the text that i is in
+    let mut broken = None; // a place in it that is no UTF-8
     while i < n {
         // Quick skip over non-markup bytes
-        if !matches!(data[i], b'<' | b'i' | b'A' | b'W') {
+        if !matches!(data[i], b'<' | b'i') {
             i += 1;
             continue;
         }
-        // Check concrete declarative UI markers before allocating/scanning.
-        let tail = &data[i..n.min(i + 64)];
-        let matched = tail.starts_with(b"<interface")
-            || tail.starts_with(b"<ui ")
-            || tail.starts_with(b"<Window")
-            || tail.starts_with(b"<UserControl")
-            || tail.starts_with(b"<Page ")
-            || tail.starts_with(b"<document ")
-            || tail.starts_with(b"<!DOCTYPE html")
-            || tail.starts_with(b"<!doctype html")
-            || tail.starts_with(b"<html")
-            || tail.starts_with(b"import QtQuick");
-        if !matched {
+        let kind = kinds.iter().position(|k| k.0.iter().any(|s| data[i..].starts_with(s.as_bytes())));
+        if kind.is_none() && !data[i..].starts_with(b"import QtQuick") {
             i += 1;
             continue;
         }
-        let max_end = n.min(i + 256 * 1024);
-        let mut end = i;
-        while end < max_end {
-            let b = data[end];
-            if b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) {
-                break;
-            }
-            end += 1;
+        if stop <= i {
+            stop = (i..n).find(|&k| data[k] < 0x20 && !matches!(data[k], b'\t' | b'\n' | b'\r')).unwrap_or(n);
         }
-        if end - i >= 32 {
-            if let Ok(text) = std::str::from_utf8(&data[i..end]) {
-                if text.starts_with("<interface") && text.contains("</interface>") {
-                    if let Some(c) = text.find("</interface>") {
-                        parse_gtk_builder(&text[..c + 12], out, seq);
-                        i += c + 12;
-                        continue;
-                    }
-                } else if text.starts_with("<ui ") && text.contains("</ui>") {
-                    if let Some(c) = text.find("</ui>") {
-                        parse_qt_ui(&text[..c + 5], out, seq);
-                        i += c + 5;
-                        continue;
-                    }
-                } else if (text.starts_with("<Window") || text.starts_with("<UserControl") || text.starts_with("<Page "))
-                    && (text.contains("schemas.microsoft.com/winfx/2006/xaml")
-                        || text.contains("avaloniaui.net")
-                        || text.contains("</Window>")
-                        || text.contains("</UserControl>")
-                        || text.contains("</Page>"))
-                {
-                    let close = if text.starts_with("<Window") {
-                        "</Window>"
-                    } else if text.starts_with("<UserControl") {
-                        "</UserControl>"
-                    } else {
-                        "</Page>"
-                    };
-                    if let Some(c) = text.find(close) {
-                        parse_xaml(&text[..c + close.len()], out, seq);
-                        i += c + close.len();
-                        continue;
-                    }
-                } else if text.starts_with("<document ") && text.contains("InterfaceBuilder") && text.contains("</document>") {
-                    if let Some(c) = text.find("</document>") {
-                        parse_xib(&text[..c + 11], out, seq);
-                        i += c + 11;
-                        continue;
-                    }
-                } else if (text.starts_with("<!DOCTYPE html") || text.starts_with("<!doctype html") || text.starts_with("<html"))
-                    && text.to_ascii_lowercase().contains("</html>")
-                {
-                    if let Some(c) = text.to_ascii_lowercase().find("</html>") {
-                        parse_html_payload(&text[..c + 7], out, seq);
-                        i += c + 7;
-                        continue;
-                    }
-                } else if text.starts_with("import QtQuick") && text.contains('{') && text.contains('}') {
-                    parse_qml(text, out, seq);
-                    i = end;
+        let end = stop.min(i + 256 * 1024);
+        let upto = match kind {
+            _ if end - i < 32 => None,
+            Some(5) if builder.end(i, end).is_none() => None,
+            Some(k) => kinds[k].1.end(i, end),
+            None => open.end(i, end).and(close.end(i, end)).map(|_| end),
+        };
+        let upto = upto.filter(|_| !broken.is_some_and(|b| i <= b && b < end));
+        if let Some(upto) = upto {
+            match std::str::from_utf8(&data[i..end]) {
+                Ok(text) => {
+                    kind.map_or(parse_qml as Parse, |k| kinds[k].2)(&text[..upto - i], out, seq);
+                    i = upto;
                     continue;
                 }
+                Err(e) if e.error_len().is_some() => broken = Some(i + e.valid_up_to()),
+                Err(_) => {}
             }
         }
         i += 1;
@@ -1029,6 +1019,24 @@ fn parse_qml(src: &str, out: &mut MarkupUiResult, seq: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starts_without_an_end_do_not_add_up() {
+        let mut blob = Vec::new();
+        for start in ["<html ", "<ui x ", "<Window ", "import QtQuick "] {
+            blob.extend(start.repeat((1 << 20) / start.len()).bytes());
+            blob.push(0);
+        }
+        let page = r#"<html><head><title>Login</title></head><body><button onclick="go()">Go</button></body></HTML>"#;
+        blob.extend(page.bytes());
+        // An end tag that belongs to no start before it, and a text that is broken in the middle.
+        blob.extend(b"\0</html><html><p>\xff</p></html>\0");
+        blob.extend(page.bytes());
+        let started = std::time::Instant::now();
+        let res = extract_embedded_markup(&blob, &[], &[]);
+        assert_eq!(res.views.len(), 2, "{:?}", res.views);
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn extracts_gtk_builder_qt_ui_xaml_qml_and_html() {

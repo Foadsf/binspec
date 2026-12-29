@@ -18,6 +18,7 @@ jobs:
         with: { targets: x86_64-unknown-linux-musl }
       - run: pip install --user --break-system-packages ziglang==0.15.1 cargo-zigbuild
       - run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl --config 'profile.release.strip=false'
+        env: { RUSTFLAGS: -C relocation-model=pic -C link-arg=-pie }
       - run: |
           mkdir b && cp target/x86_64-unknown-linux-musl/release/binspec b/binspec-symbols
           strip -s -o b/binspec-new b/binspec-symbols && ls -l b

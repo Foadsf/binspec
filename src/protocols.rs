@@ -59,6 +59,13 @@ const MD5_IV_LE: [u8; 16] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xf
 const CHACHA_SIGMA: &[u8; 16] = b"expand 32-byte k";
 const CHACHA_TAU: &[u8; 16] = b"expand 16-byte k";
 
+/// Base64 of an ASN.1 sequence, which starts with an M. Line breaks may be written as `\\n` in a text.
+fn is_pem_body(b: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(b).replace("\\n", "").replace("\\r", "");
+    let mut code = text.bytes().filter(|c| !c.is_ascii_whitespace()).peekable();
+    code.peek() == Some(&b'M') && code.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+}
+
 /// Scan raw binary bytes for crypto constants, embedded PEM certificates, and Protobuf schemas.
 pub fn extract(data: &[u8]) -> Option<ProtocolArtifacts> {
     if data.len() < 16 {
@@ -97,6 +104,11 @@ pub fn extract(data: &[u8]) -> Option<ProtocolArtifacts> {
             let start = from + rel;
             let search = &data[start..data.len().min(start + 32 * 1024)];
             if let Some(erel) = memmem::find(search, end) {
+                // Programs that look for certificates have the markers without one between them.
+                if !is_pem_body(&search[begin.len()..erel.max(begin.len())]) {
+                    from = start + begin.len();
+                    continue;
+                }
                 let len = erel + end.len();
                 certificates.push(CertificateInfo { kind: kind.into(), offset: start as u64, bytes: len as u64 });
                 from = start + len;
@@ -434,6 +446,18 @@ mod tests {
         scanner.extend_from_slice(&words(&crc32_table(), false)[..16]);
         scanner.extend_from_slice(&[0xaa; 1024]);
         assert!(extract(&scanner).is_none());
+    }
+
+    #[test]
+    fn markers_without_a_certificate_are_none() {
+        let (begin, end) = ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
+        let count = |s: String| extract(s.as_bytes()).map_or(0, |p| p.certificates.len());
+        assert_eq!(count(format!("{begin}{end}-----BEGIN PUBLIC KEY----------END PUBLIC KEY-----")), 0);
+        assert_eq!(count(format!("expected {begin} before {end} in the file")), 0);
+        assert_eq!(count(format!("{begin}\nMIIB+/8=\n{end}")), 1);
+        assert_eq!(count(format!("{begin}\\nMIIB\\nAAAA\\n{end}")), 1);
+        // Markers alone do not hide the certificate behind them.
+        assert_eq!(count(format!("{begin}{end}{begin}\nMIIB\n{end}")), 1);
     }
 
     #[test]

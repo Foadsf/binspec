@@ -26,6 +26,7 @@
 extern "C" {
 void *mi_malloc(size_t size);
 void mi_free(void *p);
+size_t mi_usable_size(const void *p);
 }
 #endif
 #ifdef _WIN32
@@ -48,23 +49,55 @@ extern "C" uint64_t bs_cpu_time(void)
 #endif
 }
 #ifndef __APPLE__
+/// Some functions make the decompiler take all memory of the computer within seconds, long before
+/// their time is over. What it holds is counted, because that is the same on every system.
+static int64_t memoryLimit = sizeof(void *) > 4 ? (int64_t)4 << 30 : INT64_MAX;
+static thread_local int64_t held = 0;
+struct TooMuchMemory : std::bad_alloc {
+  const char *what() const noexcept override { return "memory limit reached"; }
+};
 static void *obtain(size_t n)
 {
+  if ((int64_t)n > memoryLimit - held) throw TooMuchMemory();
   void *p = mi_malloc(n);
   if (p == nullptr) throw std::bad_alloc();
+  held += (int64_t)mi_usable_size(p);
   return p;
+}
+static void *obtain(size_t n, const std::nothrow_t &) noexcept
+{
+  try {
+    return obtain(n);
+  } catch (const std::bad_alloc &) {
+    return nullptr;
+  }
+}
+static void release(void *p) noexcept
+{
+  if (p == nullptr) return;
+  held -= (int64_t)mi_usable_size(p);
+  mi_free(p);
 }
 void *operator new(size_t n) { return obtain(n); }
 void *operator new[](size_t n) { return obtain(n); }
-void *operator new(size_t n, const std::nothrow_t &) noexcept { return mi_malloc(n); }
-void *operator new[](size_t n, const std::nothrow_t &) noexcept { return mi_malloc(n); }
-void operator delete(void *p) noexcept { mi_free(p); }
-void operator delete[](void *p) noexcept { mi_free(p); }
-void operator delete(void *p, size_t) noexcept { mi_free(p); }
-void operator delete[](void *p, size_t) noexcept { mi_free(p); }
-void operator delete(void *p, const std::nothrow_t &) noexcept { mi_free(p); }
-void operator delete[](void *p, const std::nothrow_t &) noexcept { mi_free(p); }
+void *operator new(size_t n, const std::nothrow_t &t) noexcept { return obtain(n, t); }
+void *operator new[](size_t n, const std::nothrow_t &t) noexcept { return obtain(n, t); }
+void operator delete(void *p) noexcept { release(p); }
+void operator delete[](void *p) noexcept { release(p); }
+void operator delete(void *p, size_t) noexcept { release(p); }
+void operator delete[](void *p, size_t) noexcept { release(p); }
+void operator delete(void *p, const std::nothrow_t &) noexcept { release(p); }
+void operator delete[](void *p, const std::nothrow_t &) noexcept { release(p); }
 #endif
+/// Allow this many bytes on top of what is held now. macOS has no limit, see above.
+extern "C" void bs_limit_memory(uint64_t bytes)
+{
+#ifndef __APPLE__
+  memoryLimit = held + (int64_t)bytes;
+#else
+  (void)bytes;
+#endif
+}
 
 using namespace ghidra;
 
@@ -113,12 +146,16 @@ public:
 
   void getReadonly(RangeList &list) const override
   {
+    // The decompiler never comes to the end of a range that goes beyond the last address.
+    auto add = [&](uintb first, uintb size) {
+      uintb last = first + std::min(size - 1, ~first);
+      first /= space->getWordSize();
+      last = std::min(last / space->getWordSize(), space->getHighest());
+      if (size != 0 && first <= last) list.insertRange(space, first, last);
+    };
     for (const Segment &s : segs)
-      if (s.readonly && s.size != 0)
-        list.insertRange(space, s.addr / space->getWordSize(), (s.addr + s.size - 1) / space->getWordSize());
-    for (const auto &c : constant)
-      if (c.second != 0)
-        list.insertRange(space, c.first / space->getWordSize(), (c.first + c.second - 1) / space->getWordSize());
+      if (s.readonly) add(s.addr, s.size);
+    for (const auto &c : constant) add(c.first, c.second);
   }
 
   string getArchType(void) const override { return "binspec"; }
@@ -349,10 +386,31 @@ class TableReader : public PcodeEmit {
     bool extended = false, negative = false; // negative: entries are signed
     bool byte = false;    // came from an unknown value of one byte
     bool limited = false; // came from a value that was limited by calculation
+    bool scaled = false;  // contains a multiple of something unknown, as the place of an entry does
   };
   typedef std::pair<AddrSpace *, uintb> Place;
   std::map<Place, std::pair<int4, Value>> state;
   const std::map<Place, std::set<uintb>> *elsewhere = nullptr;
+  const MemoryImage *image;
+  Address current;           // the instruction being read
+  bool conditional = false;  // the rest of it may be skipped, or was already executed several times
+  std::vector<Place> places; // what it has written so far
+  std::vector<Place> unsure; // what may have its old value afterwards
+
+  /// Instructions such as `cmov` and `tzcnt` branch within themselves, and those of 32-bit ARM can
+  /// be skipped as a whole. What they write is certain only until the next instruction.
+  void settle(void)
+  {
+    for (const Place &p : unsure) {
+      auto it = state.find(p);
+      if (it == state.end()) continue;
+      it->second.second = Value();
+      it->second.second.limited = true;
+    }
+    unsure.clear();
+    places.clear();
+    conditional = false;
+  }
 
   Value read(const VarnodeData &v) const
   {
@@ -381,9 +439,11 @@ class TableReader : public PcodeEmit {
       else ++it;
     }
     state[Place(v.space, v.offset)] = {(int4)v.size, x};
+    (conditional ? unsure : places).push_back(Place(v.space, v.offset));
   }
 
 public:
+  explicit TableReader(const MemoryImage *img) : image(img) {}
   std::map<Place, std::set<uintb>> constants; ///< addresses that single instructions put into registers
   bool found = false;
   Value target;
@@ -391,11 +451,28 @@ public:
   void begin(const std::map<Place, std::set<uintb>> *all)
   {
     state.clear();
+    places.clear();
+    unsure.clear();
+    current = Address();
+    conditional = false;
     elsewhere = all;
     found = false;
   }
-  void dump(const Address &, OpCode opc, VarnodeData *out, VarnodeData *in, int4 n) override
+  void dump(const Address &at, OpCode opc, VarnodeData *out, VarnodeData *in, int4 n) override
   {
+    if (at != current) {
+      settle();
+      current = at;
+    }
+    if (opc == CPUI_CBRANCH || opc == CPUI_BRANCH) {
+      bool within = in[0].space->getType() == IPTR_CONSTANT;
+      if (within && sign_extend(in[0].offset, in[0].size, 8) >> 63 != 0) {
+        // A loop: what it has written so far was written more than once.
+        unsure.insert(unsure.end(), places.begin(), places.end());
+        conditional = true;
+      }
+      if (opc == CPUI_CBRANCH) conditional = true;
+    }
     if (opc == CPUI_BRANCHIND) {
       target = read(in[0]);
       found = target.kind == Value::entry;
@@ -454,7 +531,9 @@ public:
       break;
     }
     case CPUI_LOAD:
-      if (b.kind == Value::offset) {
+      // A field of a structure is read in the same way. Its distance is small and nothing is scaled,
+      // but in a library that starts at address 0 even that can be the address of something.
+      if (b.kind == Value::offset && (b.scaled || b.byte || b.base >= 0x1000) && isReadonlyAddr(image, b.base)) {
         r.kind = Value::entry;
         r.base = b.base;
         r.size = out->size;
@@ -466,11 +545,84 @@ public:
     if (opc == CPUI_LOAD || opc == CPUI_INT_ADD || opc == CPUI_INT_LEFT || opc == CPUI_INT_MULT) {
       r.byte = a.byte || b.byte;
       r.limited = a.limited || b.limited;
+      r.scaled = opc == CPUI_INT_ADD ? a.scaled || b.scaled : opc != CPUI_LOAD && !ca;
     }
     write(*out, r);
     if (r.kind == Value::constant && out->space->getType() == IPTR_PROCESSOR && r.base >= 0x1000) constants[Place(out->space, out->offset)].insert(r.base);
   }
 };
+
+/// Does this address contain an index, as in `table + i * 8`? Constant distances are no index.
+/// What was itself read from memory, or came from a call, is taken as it is.
+bool isIndexed(const Varnode *start)
+{
+  std::set<const Varnode *> seen;
+  std::vector<const Varnode *> work{start};
+  while (!work.empty()) {
+    const Varnode *vn = work.back();
+    work.pop_back();
+    if (!vn->isWritten() || !seen.insert(vn).second) continue;
+    if (seen.size() > 64) return true;
+    const PcodeOp *op = vn->getDef();
+    switch (op->code()) {
+    case CPUI_LOAD:
+    case CPUI_CALL:
+    case CPUI_CALLIND:
+      break;
+    case CPUI_COPY:
+    case CPUI_CAST:
+    case CPUI_INDIRECT:
+      work.push_back(op->getIn(0));
+      break;
+    case CPUI_MULTIEQUAL:
+      for (int4 i = 0; i < op->numInput(); ++i) work.push_back(op->getIn(i));
+      break;
+    case CPUI_INT_ADD:
+    case CPUI_PTRADD:
+    case CPUI_PTRSUB:
+      if (!op->getIn(1)->isConstant()) return true;
+      work.push_back(op->getIn(0));
+      break;
+    default:
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Does a computed jump go to a pointer as it was found, instead of to an entry of a table? That is
+/// how a function ends in a call through a method table or a callback.
+bool isPlainPointer(const Varnode *start)
+{
+  std::set<const Varnode *> seen;
+  std::vector<const Varnode *> work{start};
+  while (!work.empty()) {
+    const Varnode *vn = work.back();
+    work.pop_back();
+    if (!vn->isWritten() || !seen.insert(vn).second) continue;
+    if (seen.size() > 64) return false;
+    const PcodeOp *op = vn->getDef();
+    switch (op->code()) {
+    case CPUI_CALL:
+    case CPUI_CALLIND:
+      break;
+    case CPUI_COPY:
+    case CPUI_CAST:
+    case CPUI_INDIRECT:
+      work.push_back(op->getIn(0));
+      break;
+    case CPUI_MULTIEQUAL:
+      for (int4 i = 0; i < op->numInput(); ++i) work.push_back(op->getIn(i));
+      break;
+    case CPUI_LOAD:
+      if (isIndexed(op->getIn(1))) return false;
+      break;
+    default:
+      return false;
+    }
+  }
+  return true;
+}
 
 struct FormatSpec {
   char ret;
@@ -1311,15 +1463,19 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     // On a retry, read the tables the decompiler found no end for. The first time, only those with
     // an index of one byte that nothing tests: the decompiler takes them to have 256 entries, and
     // following what lies behind the real ones can take minutes.
-    if (last != 0 && !is_stub && spc->getWordSize() == 1) {
+    // Likewise in a function that is nothing but such a jump so far. It looks like an import stub, and
+    // nobody would notice that all its cases are missing.
+    const bool brief = !anyBranch && indirects.size() == 1 && seen.size() <= 8;
+    bool table = false; // it is a table, whether its end is known or not
+    if ((last != 0 || brief) && !is_stub && spc->getWordSize() == 1) {
       uintb end = s->code(last).getOffset();
       std::set<uintb> tried, scanned;
-      TableReader all; // for the addresses that the function names
+      TableReader all(arch->image); // for the addresses that the function names
       for (size_t next = 0; next < indirects.size(); ++next) {
         uintb at = indirects[next];
         auto known = s->tables.find(at);
         if (!tried.insert(at).second || (retry && known != s->tables.end() && !known->second.empty())) continue;
-        TableReader reader;
+        TableReader reader(arch->image);
         for (const auto &i : seen) {
           if (!scanned.insert(i.first).second) continue;
           all.begin(nullptr); // one instruction at a time
@@ -1343,8 +1499,9 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           continue;
         }
         if (!reader.found) continue;
+        table = true;
         bool checked = reader.target.limited || std::any_of(path.begin(), path.end(), [&](uintb p) { return checks.count(p) != 0; });
-        if (!retry && (checked || !reader.target.byte)) continue;
+        if (!retry && !brief && (checked || !reader.target.byte)) continue;
         const auto &t = reader.target;
         std::set<uintb> starts; // other tables and texts end this one
         for (const auto &c : all.constants) starts.insert(c.second.begin(), c.second.end());
@@ -1381,7 +1538,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       }
     }
     // A short straight run that ends in one computed jump is a linker or import stub.
-    bool stub = !anyBranch && indirects.size() == 1 && seen.size() <= 8;
+    bool stub = brief && !table;
     if (stub) tails.push_back(indirects[0]);
     for (uintb t : tails) fd->getOverride().insertFlowOverride(Address(spc, t), "callreturn");
 
@@ -1522,9 +1679,18 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     text = globals.str();
     emit(ctx, K_GLOBALS, 0, text.data(), text.size());
 
+    // Jumps behind which something may be missing. Those that end the function in a call are not among
+    // them, nor are those that turned out to be never reached.
+    std::set<Address> open;
+    for (int4 i = 0; i < fd->numCalls(); ++i) {
+      const FuncCallSpecs *c = fd->getCallSpecs(i);
+      const PcodeOp *op = c->getOp();
+      if (c->isBadJumpTable() && op->code() == CPUI_CALLIND && !isPlainPointer(op->getIn(0))) open.insert(op->getAddr());
+    }
     for (auto c = arch->commentdb->beginComment(entry); c != arch->commentdb->endComment(entry); ++c) {
       if (((*c)->getType() & (Comment::warning | Comment::warningheader)) == 0) continue;
       const string &t = (*c)->getText();
+      if (open.count((*c)->getAddr()) == 0 && (t.find("Could not recover jumptable") != string::npos || t.find("Treating indirect jump as call") != string::npos)) continue;
       emit(ctx, K_WARNING, s->bytes((*c)->getAddr()), t.data(), t.size());
     }
     int4 direct = 0, indirect = 0;

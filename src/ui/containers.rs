@@ -684,7 +684,9 @@ fn extract_xbf_and_baml(data: &[u8], out: &mut ContainerUiResult) {
     }
 
     // .NET WPF BAML: the length-prefixed UTF-16 signature, or `.baml` resource names in a CLR PE
-    let has_baml = memchr::memmem::find(data, b"\x0c\0\0\0M\0S\0B\0A\0M\0L\0").is_some()
+    // Here too the versions of the reader, updater and writer must follow, as major and minor number.
+    let is_baml = |at: usize| (0..3).all(|i| r32le(data, at + 16 + 4 * i).is_some_and(|v| v & 0xffff == 0 && (1..=0x100).contains(&(v >> 16))));
+    let has_baml = memchr::memmem::find_iter(data, b"\x0c\0\0\0M\0S\0B\0A\0M\0L\0").any(is_baml)
         || (memchr::memmem::find(data, b".baml").is_some() && crate::dotnet::is_dotnet_pe(data));
     if has_baml {
         out.frameworks.insert("WPF/BAML".into());
@@ -696,6 +698,16 @@ fn extract_xbf_and_baml(data: &[u8], out: &mut ContainerUiResult) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baml_is_more_than_its_signature() {
+        let signature = b"\x0c\0\0\0M\0S\0B\0A\0M\0L\0";
+        let found = |data: &[u8]| extract_containers(data).frameworks.contains("WPF/BAML");
+        // A program that looks for the signature has it between other constants.
+        assert!(!found(&[signature.as_slice(), b".baml and other text that follows"].concat()));
+        assert!(!found(signature));
+        assert!(found(&[signature.as_slice(), &[0, 0, 0x60, 0].repeat(3), &[1; 16]].concat()));
+    }
 
     fn build_minimal_axml() -> Vec<u8> {
         // Minimal valid RES_XML_TYPE with UTF-8 string pool + LinearLayout -> Button(text="Launch", onClick="doLaunch")

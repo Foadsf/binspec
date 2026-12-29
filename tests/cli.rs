@@ -134,6 +134,66 @@ fn unoptimised_switch_is_a_switch() {
     }
 }
 
+/// Rust and C compilers leave out the test of the index where a switch covers every value.
+#[test]
+fn switches_over_every_value_are_recovered() {
+    let m = json(&fixture("tables.x86_64-linux-gnu"), &[]);
+    let functions = m["functions"].as_array().unwrap();
+    let find = |name: &str| functions.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name}"));
+    for name in ["by_field", "by_niche", "by_size"] {
+        let f = find(name);
+        assert_eq!(f["recovery"], "complete", "{name}: {}", f["warnings"]);
+        assert!(f["cyclomatic_complexity"].as_u64().unwrap() >= 6, "{name}: {}", f["cyclomatic_complexity"]);
+        let c = text(&fixture("tables.x86_64-linux-gnu"), &["-f", "c", "--function", name]);
+        assert!(c.contains("switch") && c.contains("case 4:"), "{name}:\n{c}");
+    }
+    // The decompiler used to crash on tables of jumps that it does not reach.
+    let c = text(&fixture("tables.x86_64-linux-gnu"), &["-f", "c", "--function", "by_two"]);
+    assert!(c.contains("complete") && c.contains("param_2 + 1") && c.contains("param_2 + 2") && !c.contains("param_2 + 4"), "{c}");
+    // The last thing it does is to call a method. No table is missing there.
+    assert_eq!(find("by_method")["calls_through_pointers"], true);
+    for name in ["by_method", "by_hook", "by_slot", "by_start"] {
+        let f = find(name);
+        assert_eq!(f["recovery"], "complete", "{name}: {}", f["warnings"]);
+        assert!(f.get("warnings").is_none_or(|w| !w.to_string().contains("jump")), "{name}: {}", f["warnings"]);
+    }
+}
+
+/// A function that needs too much is reported, and the others are read all the same.
+#[test]
+#[cfg(not(target_vendor = "apple"))]
+fn memory_has_a_limit() {
+    let read = |kilobytes: u32| -> Vec<Value> {
+        let o = Command::new(env!("CARGO_BIN_EXE_binspec"))
+            .arg(fixture("sample.x86_64-linux-gnu"))
+            .args(["-j", "2", "-f", "json"])
+            .env("BINSPEC_MEMORY", kilobytes.to_string())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["functions"].as_array().unwrap().clone()
+    };
+    let hit = |l: &[Value]| l.iter().filter(|f| f["warnings"].to_string().contains("memory limit reached")).count();
+    assert_eq!(hit(&read(1 << 20)), 0);
+    // How much is enough for some of them depends on the system, so look for it.
+    let sizes: Vec<(usize, usize)> = (4..16).map(|n| read(1 << n)).map(|l| (hit(&l), l.len())).collect();
+    assert!(sizes.iter().any(|(hit, all)| *hit > 0 && hit < all), "{sizes:?}");
+}
+
+/// The size of a segment is only a claim. Ranges that go around the end of the memory never ended.
+#[test]
+fn segments_may_claim_any_size() {
+    let elf = std::fs::read(fixture("tables.x86_64-linux-gnu")).unwrap();
+    // The second LOAD entry of the program headers, which holds the code.
+    let at = (0..8).map(|i| 64 + 56 * i).filter(|&o| elf[o..o + 4] == [1, 0, 0, 0]).nth(1).unwrap();
+    for size in [u64::MAX, u64::MAX - 0x1000, 1 << 47] {
+        let mut damaged = elf.clone();
+        damaged[at + 40..at + 48].copy_from_slice(&size.to_le_bytes());
+        let c = text(&temporary("claims", &damaged), &["-f", "c", "--function", "by_two"]);
+        assert!(c.contains("param_2 + 1"), "{size:#x}: {c}");
+    }
+}
+
 /// A wrapper that jumps to another function never touches what it passes on.
 #[test]
 fn forwarded_arguments_and_results_are_kept() {
@@ -651,7 +711,7 @@ fn jvm_security_protocols_and_incremental_cache() {
     }
     assert!(json(&temporary("proto_prefix.bin", &sbox[..16]), &[])["protocols"].is_null());
     pblob.extend_from_slice(&sbox);
-    pblob.extend_from_slice(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    pblob.extend_from_slice(b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
     let pfile = temporary("proto_crypto.bin", &pblob);
     let pm = json(&pfile, &[]);
     assert_eq!(pm["protocols"]["crypto"][0]["algorithm"], "AES");

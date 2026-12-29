@@ -76,7 +76,8 @@ pub fn extract_asar(data: &[u8], out: &mut BundleScanResult) -> bool {
     }
     let header_pickle_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
     let json_len = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
-    if json_len < 2 || 16 + json_len > data.len() || 8 + header_pickle_size > data.len() {
+    // Without additions that could wrap around in the 32-bit builds.
+    if json_len < 2 || json_len > data.len() - 16 || header_pickle_size > data.len() - 8 {
         return false;
     }
     let Ok(json_str) = std::str::from_utf8(&data[16..16 + json_len]) else { return false };

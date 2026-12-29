@@ -9,6 +9,8 @@ pub struct ImperativeUiResult {
     pub frameworks: BTreeSet<String>,
     pub tui_detected: bool,
     pub gui_detected: bool,
+    /// Can the program get window messages? Otherwise 0x111 is a number like any other.
+    pub win32_messages: bool,
     pub views: Vec<UiView>,
     pub menus: Vec<UiMenu>,
     pub shortcuts: Vec<UiShortcut>,
@@ -883,6 +885,8 @@ fn parse_underlined_menubar(raw: &str) -> Vec<UiMenuItem> {
 pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
     let mut out = ImperativeUiResult::default();
     detect_frameworks(m, &mut out);
+    out.win32_messages = out.frameworks.contains("Win32")
+        || m.libraries.iter().map(|l| l.to_ascii_lowercase()).any(|l| ["user32", "win32u", "mfc"].iter().any(|n| l.contains(n)));
 
     let demangled_by_name: BTreeMap<&str, &str> = m
         .functions
@@ -1005,11 +1009,11 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                         }
 
                         // Win32 `if (msg == 0x111)` or inverted `if (msg != 0x111)` (`WM_COMMAND`) dispatch
-                        if is_eq_const(condition, 0x111) {
+                        if out.win32_messages && is_eq_const(condition, 0x111) {
                             out.frameworks.insert("Win32".into());
                             out.gui_detected = true;
                             extract_wm_command_handlers(then, f, out);
-                        } else if is_neq_const(condition, 0x111) {
+                        } else if out.win32_messages && is_neq_const(condition, 0x111) {
                             out.frameworks.insert("Win32".into());
                             out.gui_detected = true;
                             if !otherwise.is_empty() {
@@ -1061,7 +1065,7 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
                     }
                     Stmt::Switch { cases, .. } => {
                         // Check if this is a Win32 WndProc message switch (`case 0x111:` WM_COMMAND, `case 0x100:` WM_KEYDOWN)
-                        let has_wm_command = cases.iter().any(|c| c.values.iter().any(|v| eval_int(v) == Some(0x111)));
+                        let has_wm_command = out.win32_messages && cases.iter().any(|c| c.values.iter().any(|v| eval_int(v) == Some(0x111)));
                         if has_wm_command {
                             out.frameworks.insert("Win32".into());
                             out.gui_detected = true;

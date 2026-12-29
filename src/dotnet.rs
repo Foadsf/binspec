@@ -137,6 +137,20 @@ fn read_us_string(us: &[u8], off: usize) -> Option<String> {
 }
 
 fn cil_elem_type(b: &[u8], p: &mut usize) -> String {
+    // The depth comes from the file, so it must not decide how much stack or time this takes.
+    let from = *p;
+    while b.get(*p) == Some(&0x1d) {
+        *p += 1;
+    }
+    let depth = *p - from;
+    let inner = cil_scalar_type(b, p);
+    if depth > 32 {
+        return "void *".into();
+    }
+    inner + &" *".repeat(depth)
+}
+
+fn cil_scalar_type(b: &[u8], p: &mut usize) -> String {
     let Some(&code) = b.get(*p) else { return "int32_t".into() };
     *p += 1;
     match code {
@@ -161,10 +175,6 @@ fn cil_elem_type(b: &[u8], p: &mut usize) -> String {
         0x18 => "intptr_t".into(),
         0x19 => "uintptr_t".into(),
         0x1c => "void *".into(),
-        0x1d => {
-            let inner = cil_elem_type(b, p);
-            format!("{inner} *")
-        }
         _ => "int32_t".into(),
     }
 }
@@ -949,6 +959,18 @@ mod tests {
 
         pe[0x280..0x280 + meta.len()].copy_from_slice(&meta);
         pe
+    }
+
+    #[test]
+    fn nested_arrays_take_neither_stack_nor_time() {
+        let mut p = 0;
+        assert_eq!(cil_elem_type(&[0x1d, 0x1d, 0x08, 0x0e], &mut p), "int32_t * *");
+        assert_eq!((cil_elem_type(&[0x1d, 0x1d, 0x08, 0x0e], &mut p), p), ("char *".into(), 4));
+        // Recursion needs far more than the 64 MB of stack that the program gives itself.
+        let mut deep = vec![0x1d; 8_000_000];
+        deep.push(0x08);
+        p = 0;
+        assert_eq!((cil_elem_type(&deep, &mut p), p), ("void *".into(), deep.len()));
     }
 
     #[test]

@@ -90,6 +90,8 @@ pub struct Program {
     pub pointers: BTreeSet<u64>,
     /// Memory that is only written by the loader.
     pub constant: Vec<(u64, u64)>,
+    /// Import slots that need no name of their own: their contents, the import's address, say the same.
+    pub plain_slots: BTreeSet<u64>,
     /// Import stubs outside of the usual sections.
     pub stubs: Vec<u64>,
     /// Second entry points of functions, for callers that already share the callee's globals.
@@ -97,6 +99,8 @@ pub struct Program {
     pub notes: Vec<String>,
     /// Name -> indices in `imports` for O(1) amortized deduplication during loading.
     pub import_index: HashMap<String, Vec<usize>>,
+    /// Bytes added to segments because a relocation lies behind what the file holds.
+    pub filled: usize,
 }
 
 pub struct LoadOptions<'a> {
@@ -169,17 +173,22 @@ impl Program {
 
     pub fn bytes(&self, a: u64, n: usize) -> Option<&[u8]> {
         let s = self.segment_at(a)?;
-        let o = (a - s.addr) as usize;
+        let o = usize::try_from(a - s.addr).ok()?;
         s.data.get(o..o.checked_add(n)?)
     }
 
     fn write(&mut self, a: u64, v: u64, n: usize) {
+        /// Relocations may lie behind what the file holds of a segment, but its size is only a claim.
+        const BEYOND: usize = 256 << 20;
         let big = self.big;
         for s in &mut self.segments {
             if a >= s.addr && a - s.addr < s.size {
-                let o = (a - s.addr) as usize;
-                if s.data.len() < o + n && (o + n) as u64 <= s.size {
-                    s.data.resize(o + n, 0);
+                let Some(end) = usize::try_from(a - s.addr).ok().and_then(|o| o.checked_add(n)) else { return };
+                let o = end - n;
+                let more = end.saturating_sub(s.data.len());
+                if more > 0 && end as u64 <= s.size && more <= BEYOND - self.filled {
+                    s.data.resize(end, 0);
+                    self.filled += more;
                 }
                 if let Some(d) = s.data.get_mut(o..o + n) {
                     let le = v.to_le_bytes();
@@ -600,8 +609,14 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
         p.libraries = libs.flatten().map(|l| lossy(l.name())).collect();
     }
     match f {
-        object::File::Pe32(x) => pe_imports(x, &mut p)?,
-        object::File::Pe64(x) => pe_imports(x, &mut p)?,
+        object::File::Pe32(x) => {
+            pe_imports(x, &mut p)?;
+            pe_relocations(x, &mut p);
+        }
+        object::File::Pe64(x) => {
+            pe_imports(x, &mut p)?;
+            pe_relocations(x, &mut p);
+        }
         object::File::MachO32(x) => macho_fixups(x, data, &mut p),
         object::File::MachO64(x) => macho_fixups(x, data, &mut p),
         _ => {}
@@ -826,9 +841,10 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
         // `jalr` clears bit 0 of its target, which hides that the target is an import.
         let tables: Vec<(u64, u64)> = p.sections.iter().filter(|s| s.name == ".got.plt" || s.name == ".got").map(|s| (s.addr, s.size)).collect();
         for i in &p.imports {
-            p.constant.extend(i.slots.iter().filter(|s| tables.iter().any(|t| **s >= t.0 && **s - t.0 < t.1)).map(|s| (*s, n as u64)));
+            p.plain_slots.extend(i.slots.iter().filter(|s| tables.iter().any(|t| **s >= t.0 && **s - t.0 < t.1)));
         }
     }
+    p.constant.extend(p.plain_slots.iter().map(|s| (*s, n as u64)));
     p.entries.sort_unstable();
     p.entries.dedup();
     p.libraries.sort();
@@ -1269,9 +1285,8 @@ fn init_arrays(f: &object::File, p: &mut Program) {
     for name in [".preinit_array", ".init_array", ".fini_array"] {
         let Some(s) = f.section_by_name(name) else { continue };
         for i in 0..s.size() / n as u64 {
-            if let Some(a) = p.read(s.address() + i * n as u64, n) {
-                p.seed(a, None, None, "init_array");
-            }
+            let Some(a) = p.read(s.address() + i * n as u64, n) else { break };
+            p.seed(a, None, None, "init_array");
         }
     }
     for name in [".init", ".fini"] {
@@ -1291,7 +1306,10 @@ fn pdata(f: &object::File, p: &mut Program) {
     };
     for i in 0..s.size() / step {
         let at = s.address() + i * step;
-        let Some(begin) = p.read(at, 4).filter(|&b| b != 0) else { continue };
+        let Some(begin) = p.read(at, 4) else { break };
+        if begin == 0 {
+            continue;
+        }
         let mut size = None;
         if step == 12 {
             let (end, info) = (p.read(at + 4, 4).unwrap_or(0), p.read(at + 8, 4).unwrap_or(0));
@@ -1648,6 +1666,65 @@ fn pe_imports<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) -> Result<()>
     Ok(())
 }
 
+/// The places that hold an address, which the loader adjusts when it moves the program.
+fn pe_relocations<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) {
+    use object::pe::{IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW};
+    let base = f.relative_address_base();
+    let want = if f.is_64() { IMAGE_REL_BASED_DIR64 } else { IMAGE_REL_BASED_HIGHLOW };
+    let Ok(Some(blocks)) = f.data_directories().relocation_blocks(f.data(), &f.section_table()) else { return };
+    let places = blocks.map_while(|b| b.ok()).flatten().filter(|r| r.typ == want).map(|r| base + r.virtual_address as u64).collect();
+    pointers_at(p, places);
+}
+
+/// Which of the addresses that the program holds are functions?
+///
+/// In 32-bit x86 code they also are the cases of switches, so there the tables behind computed jumps
+/// are left out, and what remains has to lie where compilers let functions start.
+fn pointers_at(p: &mut Program, places: Vec<u64>) {
+    let n = p.ptr();
+    let held: BTreeMap<u64, u64> = places.into_iter().filter_map(|at| Some((at, p.read(at, n)?))).collect();
+    let mut found: BTreeSet<u64> = held.values().copied().filter(|v| p.is_code(*v)).collect();
+    if p.arch == "x86" {
+        let named: BTreeSet<u64> = held.values().copied().collect();
+        for (&at, &table) in &held {
+            // jmp [table + index * 4]
+            let jump = p.is_code(at) && at.checked_sub(3).and_then(|a| p.bytes(a, 3)).is_some_and(|b| b[..2] == [0xff, 0x24] && b[2] & 7 == 5);
+            if !jump {
+                continue;
+            }
+            for slot in (table..).step_by(4) {
+                match held.get(&slot) {
+                    Some(case) if slot == table || !named.contains(&slot) => found.remove(case),
+                    _ => break,
+                };
+            }
+        }
+        // What C++ and Rust clean up when an exception passes through a function belongs to that function.
+        let describes = |a: u64| p.read(a, 4).is_some_and(|m| (0x1993_0520..=0x1993_0522).contains(&(m & 0x1fff_ffff)));
+        for (&at, &map) in &held {
+            if !at.checked_sub(8).is_some_and(describes) {
+                continue;
+            }
+            for i in 0..p.read(at - 4, 4).unwrap_or(0) {
+                let slot = map + 8 * i + 4;
+                match held.get(&slot) {
+                    Some(cleanup) => _ = found.remove(cleanup),
+                    None if p.read(slot, 4) == Some(0) => {}
+                    None => break,
+                }
+            }
+        }
+        // mov eax, description; jmp handler. With /GS it first checks the stack.
+        let hands_over = |a: u64| {
+            let Some(b) = p.bytes(a, 10).map(|b| if b[..2] == [0x90; 2] { 2 } else { 0 }).and_then(|skip| p.bytes(a + skip, 48)) else { return false };
+            let checks = b.starts_with(&[0x8b, 0x54, 0x24, 0x08, 0x8d, 0x42]);
+            (0..if checks { b.len() - 5 } else { 1 }).any(|i| b[i] == 0xb8 && b[i + 5] == 0xe9 && describes(u32::from_le_bytes(b[i + 1..i + 5].try_into().unwrap()) as u64))
+        };
+        found.retain(|&a| (a % 16 == 0 || p.bytes(a.wrapping_sub(1), 1) == Some(&[0xcc])) && !hands_over(a));
+    }
+    p.pointers.extend(found);
+}
+
 fn pe_import_name(i: object::read::pe::Import) -> String {
     match i {
         object::read::pe::Import::Ordinal(o) => format!("ordinal_{o}"),
@@ -1832,6 +1909,68 @@ mod tests {
 
         let got = parse_gopclntab(&buf, false, 0);
         assert_eq!(got, vec![(0x401000, Some(0x40), "main.alpha".into()), (0x401040, Some(0x50), "main.beta".into())]);
+    }
+
+    #[test]
+    fn cleaning_up_after_exceptions_is_no_function() {
+        let mut code = vec![0x90u8; 0x200];
+        code[0x20..0x2a].copy_from_slice(&[0xb8, 0x00, 0x20, 0, 0, 0xe9, 0, 0, 0, 0]); // the handler of a function
+        code[0x82..0x88].copy_from_slice(&[0x8b, 0x54, 0x24, 0x08, 0x8d, 0x42]); // one that checks the stack
+        code[0x98..0xa2].copy_from_slice(&[0xb8, 0x00, 0x20, 0, 0, 0xe9, 0, 0, 0, 0]);
+        code[0xc0..0xca].copy_from_slice(&[0xb8, 0x04, 0x20, 0, 0, 0xe9, 0, 0, 0, 0]); // puts something else into eax
+        let mut data = Vec::new();
+        // FuncInfo with three states, the unwind map behind it, and a method table.
+        for v in [0x1993_0522u32, 3, 0x2010, 0, u32::MAX, 0x1040, 0, 0, 1, 0x1060, 0x1100] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let segment = |addr, data: Vec<u8>, exec| Segment { addr, size: data.len() as u64, data, write: false, exec };
+        let mut p = Program { arch: "x86".into(), bits: 32, segments: vec![segment(0x1000, code, true), segment(0x2000, data, false)], ..Default::default() };
+        p.segments[0].data[0x100..0x10c].copy_from_slice(&[0x20, 0x10, 0, 0, 0x80, 0x10, 0, 0, 0xc0, 0x10, 0, 0]);
+        pointers_at(&mut p, vec![0x1100, 0x1104, 0x1108, 0x2008, 0x2014, 0x2024, 0x2028]);
+        assert_eq!(p.pointers.into_iter().collect::<Vec<_>>(), [0x10c0, 0x1100]);
+    }
+
+    #[test]
+    fn a_claimed_size_takes_no_memory() {
+        let mut p = Program {
+            bits: 64,
+            segments: vec![Segment { addr: 0x1000, size: 1 << 50, data: vec![0; 16], write: true, exec: false }],
+            ..Default::default()
+        };
+        p.write(0x1000 + (1 << 45), 7, 8);
+        assert_eq!(p.segments[0].data.len(), 16);
+        p.write(0x1000 + (200 << 20), 7, 8);
+        p.write(0x1000 + (400 << 20), 7, 8);
+        assert!(p.segments[0].data.len() < 256 << 20, "each may be near, but not all together");
+        (p.segments[0].data, p.filled) = (vec![0; 16], 0);
+        p.write(0x1100, 7, 8);
+        assert_eq!((p.read(0x1100, 8), p.segments[0].data.len()), (Some(7), 0x108));
+    }
+
+    #[test]
+    fn pointers_to_functions_are_told_from_the_cases_of_a_switch() {
+        let mut code = vec![0x90u8; 0x100];
+        code[0x10..0x17].copy_from_slice(&[0xff, 0x24, 0x85, 0x00, 0x20, 0, 0]); // jmp [0x2000 + eax * 4]
+        code[0x30..0x35].copy_from_slice(&[0x68, 0x80, 0x10, 0, 0]); // push 0x1080
+        code[0x90] = 0xcc;
+        let mut data = Vec::new();
+        for v in [0x1020u32, 0x1040, 0x1050, /* a method table */ 0x1060, 0x1091, 0x1077, 0x2000] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let segment = |addr, data: Vec<u8>, exec| Segment { addr, size: data.len() as u64, data, write: false, exec };
+        let mut p = Program {
+            format: "PE".into(),
+            arch: "x86".into(),
+            bits: 32,
+            segments: vec![segment(0x1000, code, true), segment(0x2000, data, false)],
+            ..Default::default()
+        };
+        // Something names the method table, which ends the one of the switch.
+        p.segments[0].data[0x38..0x3c].copy_from_slice(&0x200cu32.to_le_bytes());
+        let places = [0x1013, 0x1031, 0x1038].into_iter().chain((0x2000..0x201c).step_by(4)).collect();
+        pointers_at(&mut p, places);
+        // 0x1077 is neither aligned nor behind padding.
+        assert_eq!(p.pointers.into_iter().collect::<Vec<_>>(), [0x1060, 0x1080, 0x1091]);
     }
 
     #[test]

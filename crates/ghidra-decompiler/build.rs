@@ -43,6 +43,21 @@ const PATCHES: &[(&str, &[(&str, &str)])] = &[
             "    vn->lociter.settle();\n    vn->defiter.settle();\n    vn->def->setOutput((Varnode *)0);\n    vn->def = (PcodeOp *)0;\n",
         )],
     ),
+    // The tables that binspec installs can belong to jumps that are never reached, or not fit them. The
+    // first have no jump, the others kept one of a function that no longer exists: both crashed.
+    (
+        "funcdata_block",
+        &[
+            (
+                "    if (mode != JumpTable::success)\n      return (JumpTable *)0;\n    jt->setIndirectOp(op);\t// Relink table back to original op\n",
+                "    if (mode != JumpTable::success) {\n      jumpvec.erase(std::find(jumpvec.begin(),jumpvec.end(),jt));\n      delete jt;\n      return (JumpTable *)0;\n    }\n    jt->setIndirectOp(op);\n",
+            ),
+            (
+                "  for(iter=jumpvec.begin();iter!=jumpvec.end();++iter)\n    (*iter)->switchOver(flow);\n",
+                "  for(int4 i=(int4)jumpvec.size()-1;i>=0;--i)\n    if (jumpvec[i]->getIndirectOp() == (PcodeOp *)0 || jumpvec[i]->numEntries() == 0) removeJumpTable(jumpvec[i]);\n  for(iter=jumpvec.begin();iter!=jumpvec.end();++iter)\n    (*iter)->switchOver(flow);\n",
+            ),
+        ],
+    ),
 ];
 
 fn main() {

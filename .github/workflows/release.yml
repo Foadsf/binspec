@@ -31,6 +31,9 @@ jobs:
           - { name: armv7,   target: armv7-unknown-linux-musleabihf,   platform: linux/arm/v7 }
           - { name: riscv64, target: riscv64gc-unknown-linux-musl,     platform: linux/riscv64 }
           - { name: ppc64le, target: powerpc64le-unknown-linux-musl,   platform: linux/ppc64le }
+    env:
+      # Loaded at another address each time. Rust's own option for that, -static-pie, has no effect with this linker.
+      RUSTFLAGS: -C relocation-model=pic -C link-arg=-pie
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -40,6 +43,8 @@ jobs:
       - run: |
           mkdir dist && cp target/${{ matrix.target }}/release/binspec dist/binspec-linux-${{ matrix.name }}
           file dist/* && ! readelf -d dist/* | grep NEEDED
+          readelf -hW dist/* | grep 'Type: *DYN'
+          readelf -dW dist/* | grep 'NOW'
       - uses: docker/setup-qemu-action@v4
       - name: Test on ${{ matrix.platform }}, with nothing else installed
         run: docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/w:ro" -w /w alpine:3.21 sh scripts/smoke.sh dist/binspec-linux-${{ matrix.name }}

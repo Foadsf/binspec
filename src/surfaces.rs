@@ -173,15 +173,13 @@ fn looks_like_plugin_path(s: &str) -> bool {
         return false;
     }
     let low = s.to_ascii_lowercase();
-    let has_kw = low.contains("/plugin")
-        || low.contains("\\plugin")
-        || low.contains("/plug-in")
-        || low.contains("/extension")
-        || low.contains("\\extension")
-        || low.contains("/addon")
-        || low.contains("/add-on")
-        || low.contains("/scripts");
-    has_kw && (s.contains('/') || s.contains('\\'))
+    // Texts without an end marker run into each other: "response/scripts" and "comctl32" are two.
+    ["/plugin", "\\plugin", "/plug-in", "/extension", "\\extension", "/addon", "/add-on", "/scripts"].iter().any(|word| {
+        low.match_indices(word).any(|(at, _)| {
+            let rest = &low[at + word.len()..];
+            !rest.strip_prefix('s').unwrap_or(rest).starts_with(|c: char| c.is_ascii_alphanumeric())
+        })
+    })
 }
 
 fn scan_exit_codes(s: &str, out: &mut BTreeMap<i32, String>) {
@@ -594,6 +592,16 @@ mod tests {
         assert!(cli.notable_flags.contains(&"--headless".to_string()));
         assert!(cli.notable_flags.contains(&"--json".to_string()));
         assert!(s.network_endpoints.iter().any(|e| e.host.as_deref() == Some("api.myapp.io") && e.path == "/v1/projects"));
+    }
+
+    #[test]
+    fn plugin_paths_are_whole_names() {
+        for yes in ["/usr/lib/app/plugins", r"C:\ProgramData\MyApp\Plugins\", "lib/plugin.so", "share/scripts/run.lua", "/opt/x/plug-ins/a", "ext/extension_1"] {
+            assert!(looks_like_plugin_path(yes), "{yes}");
+        }
+        for no in ["response/scriptscomctl32winformsSimpleId", "/usr/lib/plugged", "https://a.b/plugins/", "plugins"] {
+            assert!(!looks_like_plugin_path(no), "{no}");
+        }
     }
 
     #[test]

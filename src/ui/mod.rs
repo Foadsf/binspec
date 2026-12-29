@@ -262,6 +262,43 @@ mod tests {
     }
 
     #[test]
+    fn a_number_is_a_window_message_only_where_there_are_windows() {
+        for code in ["if (n == 0x111) {\n    save();\n  }", "if (n != 0x111) {\n    save();\n  }", "switch (n) {\n  case 0x111:\n    save();\n  }"] {
+            let mut m = crate::analyze::empty_model();
+            (m.format, m.os) = ("ELF".into(), "linux".into());
+            m.functions.push(Function {
+                name: "f".into(),
+                demangled: None,
+                source: None,
+                recognized: None,
+                address: 0x1000,
+                size: 64,
+                instructions: 16,
+                cyclomatic_complexity: 2,
+                found_by: "symbol",
+                entry_point: false,
+                exported: false,
+                never_returns: false,
+                recovery: "complete",
+                warnings: Vec::new(),
+                returns: "void".into(),
+                parameters: Vec::new(),
+                declared: None,
+                locals: Vec::new(),
+                globals: Vec::new(),
+                calls: vec!["save".into()],
+                uses: Vec::new(),
+                calls_through_pointers: false,
+                strings: Vec::new(),
+                body: crate::clift::lift(&format!("void f(int4 n)\n{{\n  {code}\n}}")).unwrap().body,
+            });
+            assert!(extract(&[], &m).is_none(), "{code}");
+            m.libraries.push("USER32.dll".into());
+            assert_eq!(extract(&[], &m).map(|u| u.frameworks), Some(vec!["Win32".to_string()]), "{code}");
+        }
+    }
+
+    #[test]
     fn tui_ansi_and_keyboard_switch_extraction() {
         let mut m = crate::analyze::empty_model();
         let lifted = crate::clift::lift(
