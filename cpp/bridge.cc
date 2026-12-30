@@ -212,9 +212,39 @@ public:
 class MemorySleigh : public Sleigh {
   const uint1 *sla;
   size_t slaLen;
+  LoadImage *img;
+  ContextDatabase *ctx;
+  bool keepContext = false;
+  mutable bool used = false, stale = false;
+
+  void refresh(void) const
+  {
+    used = true;
+    if (!stale || !isInitialized()) return;
+    stale = false;
+    auto *self = const_cast<MemorySleigh *>(this);
+    DocumentStorage empty;
+    self->keepContext = true;
+    try {
+      self->reset(img, ctx);
+      self->Sleigh::initialize(empty);
+    } catch (...) {
+      self->keepContext = false;
+      throw;
+    }
+    self->keepContext = false;
+  }
 
 public:
-  MemorySleigh(LoadImage *ld, ContextDatabase *c, const uint1 *p, size_t n) : Sleigh(ld, c), sla(p), slaLen(n) {}
+  MemorySleigh(LoadImage *ld, ContextDatabase *c, const uint1 *p, size_t n) : Sleigh(ld, c), sla(p), slaLen(n), img(ld), ctx(c) {}
+  void invalidate(void) const
+  {
+    if (used) stale = true;
+  }
+  void registerContext(const string &name, int4 sbit, int4 ebit) override
+  {
+    if (!keepContext) Sleigh::registerContext(name, sbit, ebit);
+  }
   void initialize(DocumentStorage &store) override
   {
     if (!isInitialized()) {
@@ -224,10 +254,21 @@ public:
     }
     Sleigh::initialize(store);
   }
+  int4 instructionLength(const Address &a) const override
+  {
+    refresh();
+    return Sleigh::instructionLength(a);
+  }
+  int4 printAssembly(AssemblyEmit &emit, const Address &a) const override
+  {
+    refresh();
+    return Sleigh::printAssembly(emit, a);
+  }
   /// Code that goes on where the program has ended is bad code, and no reason to give up on what comes
   /// before it: a function whose last call does not return may well be the last one in its segment.
   int4 oneInstruction(PcodeEmit &emit, const Address &a) const override
   {
+    refresh();
     try {
       return Sleigh::oneInstruction(emit, a);
     } catch (const DataUnavailError &e) {
@@ -1855,6 +1896,8 @@ int bs_set_context(Session *s, const char *var, uint64_t addr, uint32_t value)
 {
   return guard(s, [&] {
     s->arch->context->setVariable(var, s->code(addr), value);
+    // SLEIGH caches both decoded instructions and the last context range without watching ContextDatabase.
+    if (auto *sl = dynamic_cast<const MemorySleigh *>(s->arch->translate)) sl->invalidate();
     if (std::strcmp(var, "TMode") == 0) s->modes[s->code(addr).getOffset()] = value;
   });
 }
@@ -2050,9 +2093,12 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     // Clearing a function keeps these, among them the calls an earlier reading resolved.
     fd->getOverride() = Override();
     MemoryArchitecture *arch = s->arch.get();
-    // A call in what another function was wrongly read as can have changed this.
+    // A SLEIGH context commit in an earlier function can have changed this.
     auto mode = s->modes.find(entry.getOffset());
-    if (mode != s->modes.end()) arch->context->setVariable("TMode", entry, mode->second);
+    if (mode != s->modes.end() && arch->context->getVariable("TMode", entry) != mode->second) {
+      arch->context->setVariable("TMode", entry, mode->second);
+      if (auto *sl = dynamic_cast<const MemorySleigh *>(arch->translate)) sl->invalidate();
+    }
     arch->max_instructions = max_insns;
     arch->max_baddata = 64; // a few wrong entries of a jump table are no reason to give up
 
@@ -2066,6 +2112,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     std::vector<uintb> tails, indirects;
     std::set<uintb> jumps, forwards, checks, targets;
     std::map<uintb, std::vector<uintb>> sites; // calls, and what they call if that is known
+    std::map<uintb, bool> callModes; // on ARM: Thumb state of direct call targets from the call instruction
     bool plainReturn = false;
     uint64_t decisions = 0;
     bool anyBranch = false;
@@ -2145,9 +2192,10 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         for (uintb t : scan.calls) {
           arch->lookups->asked.insert(Address(spc, t));
           if (arch->family == MemoryArchitecture::ARM && !s->modes.empty()) {
-            // The call itself says which instruction set its target uses.
+            // The call itself says which instruction set its target uses. Keep it out of arch->context
+            // so a misdecoded function cannot leave split points behind for later functions.
             bool thumb = arch->context->getVariable("TMode", Address(spc, pc)) != 0;
-            arch->context->setVariable("TMode", Address(spc, t), thumb != isExchange(arch, pc, thumb));
+            callModes[t] = thumb != isExchange(arch, pc, thumb);
           }
           auto f = s->functions.find(t);
           if (f != s->functions.end() && f->second) stops = true;
@@ -2441,7 +2489,9 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         continue;
       }
       direct += 1;
-      emit(ctx, K_CALL, s->bytes(t), "", 0);
+      auto cm = callModes.find(t.getOffset());
+      const char *tag = cm == callModes.end() ? "" : (cm->second ? "T" : "A");
+      emit(ctx, K_CALL, s->bytes(t), tag, *tag ? 1 : 0);
     }
     if (indirect) emit(ctx, K_INDIRECT, indirect, "", 0);
     // The function itself also remembers what an earlier attempt came across, before it was known where

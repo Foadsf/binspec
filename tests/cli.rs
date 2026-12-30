@@ -81,6 +81,8 @@ fn every_platform_yields_the_same_facts() {
 fn output_does_not_depend_on_scheduling() {
     for name in [
         "sample.x86_64-windows-gnu",
+        "sample.arm-linux-gnueabihf",
+        "modes.arm-linux-gnueabihf",
         "sample.mips-linux-gnueabi",
         "sample.aarch64-macos",
         "sample.riscv64-linux-gnu",
@@ -104,6 +106,9 @@ fn nothing_survives_in_a_worker() {
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(!said.contains("not the same"), "{name}, with places: {said}");
     }
+    let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture("modes.arm-linux-gnueabihf")).args(["-q", "-f", "json", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && !said.contains("not the same"), "modes.arm-linux-gnueabihf: {said}");
 }
 
 #[test]

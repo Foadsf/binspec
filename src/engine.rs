@@ -164,7 +164,7 @@ extern "C" fn collect(ctx: *mut c_void, kind: c_int, value: u64, text: *const c_
     match kind {
         0 => out.code = text(),
         1 => out.warnings.push(text()),
-        2 => out.calls.push((value, None)),
+        2 => out.calls.push((value, match text().as_str() { "T" => Some(true), "A" => Some(false), _ => None })),
         3 => out.noreturn = true,
         4 => out.instructions = value,
         5 => out.end = value,
@@ -495,9 +495,11 @@ impl Engine {
         out.calls.dedup();
         if self.arm {
             for c in &mut out.calls {
-                let mut v = 0;
-                if unsafe { bs_get_context(self.s, c"TMode".as_ptr(), c.0, &mut v) } == 0 {
-                    c.1 = Some(v != 0);
+                if c.1.is_none() {
+                    let mut v = 0;
+                    if unsafe { bs_get_context(self.s, c"TMode".as_ptr(), c.0, &mut v) } == 0 {
+                        c.1 = Some(v != 0);
+                    }
                 }
             }
         }
@@ -1251,5 +1253,124 @@ impl Pool {
             }
         });
         results.into_inner().unwrap().into_iter().map(|r| r.unwrap()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ghidra's XML parser uses process-global state, so in-process unit tests serialize Engine::new.
+    static ENGINE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn raw_engine(lang: &str, base: u64, code: &[u8], thumb: &[(u64, bool)]) -> Engine {
+        let specs = Specs::open().unwrap();
+        let compiler = specs.compiler(lang, "default").unwrap().to_string();
+        let mut p = Program {
+            format: "raw".into(),
+            kind: "raw_code".into(),
+            os: "none".into(),
+            arch: lang.split(':').next().unwrap().to_ascii_lowercase(),
+            bits: 32,
+            language: Some(lang.into()),
+            compiler,
+            segments: vec![crate::image::Segment { addr: base, size: code.len() as u64, data: code.to_vec(), write: false, exec: true }],
+            thumb: thumb.iter().copied().collect(),
+            ..Default::default()
+        };
+        p.seeds.insert(base, crate::image::Seed { name: None, size: None, source: "test" });
+        Engine::new(&p, &DebugInfo::default(), &specs, false).unwrap()
+    }
+
+    /// Changing TMode on the same worker must invalidate SLEIGH's DisassemblyCache when the same
+    /// address is decoded again.
+    #[test]
+    fn arm_disassembly_cache_clears_on_tmode_change() {
+        let _lock = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 0x1000: Thumb `adds r0, r0, r1; bx lr` (4 bytes). As ARM, 1 instruction (`strbmi`) falling
+        // off the end of the segment, so 0x1000 stays in ARM's 2-slot DisassemblyCache.
+        let code = [0x40, 0x18, 0x70, 0x47];
+        let e = raw_engine("ARM:LE:32:v8", 0x1000, &code, &[(0x1000, false)]);
+        e.function(&Known { addr: 0x1000, noreturn: false, thumb: Some(false), like: None, declare: None }, true).unwrap();
+        // As a stub, because a full reading decodes more addresses at its end, which can push 0x1000 out.
+        let wrong = e.decompile(0x1000, 200, true);
+        assert!(wrong.warnings.iter().any(|w| w.contains("Bad instruction")) && wrong.instructions == 1, "expected ARM misdecode: insns={} warns={:?}\n{}", wrong.instructions, wrong.warnings, wrong.code);
+        e.thumb(0x1000, true).unwrap();
+        let right = e.decompile(0x1000, 200, false);
+        assert!(right.warnings.is_empty() && right.instructions == 2 && right.code.contains("param_1 + param_2"), "stale DisassemblyCache: insns={} warns={:?}\n{}", right.instructions, right.warnings, right.code);
+    }
+
+    /// Splitting a range with bs_set_context must invalidate SLEIGH's ContextCache even when the
+    /// target address has never been decoded before (not in DisassemblyCache).
+    #[test]
+    fn arm_context_cache_clears_on_tmode_split() {
+        let _lock = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 0x1000: ARM `bx lr` (4 bytes)
+        // 0x1004: Thumb `adds r0, r0, r1; bx lr` (4 bytes)
+        // 0x1008: ARM `add r0, r0, r1; bx lr` (8 bytes)
+        let code = [
+            0x1e, 0xff, 0x2f, 0xe1,
+            0x40, 0x18, 0x70, 0x47,
+            0x01, 0x00, 0x80, 0xe0, 0x1e, 0xff, 0x2f, 0xe1,
+        ];
+        let e = raw_engine("ARM:LE:32:v8", 0x1000, &code, &[(0x1000, false)]);
+        for a in [0x1000, 0x1004, 0x1008] {
+            e.function(&Known { addr: a, noreturn: false, thumb: None, like: None, declare: None }, true).unwrap();
+        }
+        let first = e.decompile(0x1000, 200, false);
+        assert!(first.warnings.is_empty() && first.instructions == 1, "{:?}", first.warnings);
+        e.thumb(0x1004, true).unwrap();
+        e.thumb(0x1008, false).unwrap();
+        let second = e.decompile(0x1004, 200, false);
+        assert!(second.warnings.is_empty() && second.instructions == 2 && second.code.contains("param_1 + param_2"), "stale ContextCache: insns={} warns={:?}\n{}", second.instructions, second.warnings, second.code);
+        // Neighbouring ARM function at 0x1008 must stay ARM.
+        let arm = e.decompile(0x1008, 200, false);
+        assert!(arm.warnings.is_empty() && arm.instructions == 2 && arm.code.contains("param_1 + param_2"), "ARM neighbour broken: insns={} warns={:?}\n{}", arm.instructions, arm.warnings, arm.code);
+    }
+
+    /// The same cache invalidation applies to other processors' context variables (MIPS16 ISA_MODE).
+    #[test]
+    fn mips16_isa_mode_clears_sleigh_caches() {
+        let _lock = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 0x1000: MIPS32 `jr $ra; nop` (8 bytes)
+        // 0x1008: MIPS16 `jr $ra` (0xe820) with delay-slot `li $v0, 42` (0x6a2a).
+        //         As MIPS32 word 0x6a2ae820 (opcode 0x1a, MIPS64 `ldl`), 0x1008 is invalid.
+        let code = [
+            0x08, 0x00, 0xe0, 0x03, 0x00, 0x00, 0x00, 0x00,
+            0x20, 0xe8, 0x2a, 0x6a,
+        ];
+        // ContextCache on MIPS16 ISA_MODE: 0x1000 caches [0x1000, max] with ISA_MODE=0; splitting
+        // at 0x1008 to ISA_MODE=1 must invalidate ContextCache before 0x1008 is decoded.
+        let e = raw_engine("MIPS:LE:32:default", 0x1000, &code, &[]);
+        for a in [0x1000, 0x1008] {
+            e.function(&Known { addr: a, noreturn: false, thumb: None, like: None, declare: None }, true).unwrap();
+        }
+        let first = e.decompile(0x1000, 200, false);
+        assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+        e.check(unsafe { bs_set_context(e.s, c"ISA_MODE".as_ptr(), 0x1008, 1) }).unwrap();
+        let second = e.decompile(0x1008, 200, false);
+        assert!(second.warnings.is_empty() && (second.code.contains("42") || second.code.contains("0x2a")), "stale MIPS ContextCache: insns={} warns={:?}\n{}", second.instructions, second.warnings, second.code);
+        // DisassemblyCache on MIPS16 ISA_MODE: 0x1008 + 0x100a are now in MIPS's 2-slot cache as
+        // MIPS16; switching ISA_MODE back to 0 must clear DisassemblyCache.
+        e.check(unsafe { bs_set_context(e.s, c"ISA_MODE".as_ptr(), 0x1008, 0) }).unwrap();
+        let third = e.decompile(0x1008, 200, false);
+        assert!(third.warnings.iter().any(|w| w.contains("Bad instruction")), "stale MIPS DisassemblyCache: insns={} warns={:?}\n{}", third.instructions, third.warnings, third.code);
+    }
+
+    /// Tracked entry registers live in ContextInternal::trackbase (outside ContextCache/DisassemblyCache),
+    /// so changing one on the same worker already takes effect on the next decompilation.
+    #[test]
+    fn changed_entry_register_takes_effect_on_same_worker() {
+        let _lock = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 0x1000: MIPS32 `addiu $v0, $gp, 0x10; jr $ra; nop` (12 bytes)
+        let code = [0x10, 0x00, 0x82, 0x27, 0x08, 0x00, 0xe0, 0x03, 0x00, 0x00, 0x00, 0x00];
+        let e = raw_engine("MIPS:LE:32:default", 0x1000, &code, &[]);
+        e.function(&Known { addr: 0x1000, noreturn: false, thumb: None, like: None, declare: None }, true).unwrap();
+        e.check(unsafe { bs_set_entry_register(e.s, 0x1000, c"gp".as_ptr(), 0x10000) }).unwrap();
+        let r1 = e.decompile(0x1000, 200, false);
+        assert!(r1.code.contains("0x10010") || r1.code.contains("65552"), "gp=0x10000:\n{}", r1.code);
+        e.check(unsafe { bs_set_entry_register(e.s, 0x1000, c"gp".as_ptr(), 0x20000) }).unwrap();
+        let r2 = e.decompile(0x1000, 200, false);
+        assert!(r2.code.contains("0x20010") || r2.code.contains("131088"), "gp=0x20000:\n{}", r2.code);
     }
 }
