@@ -202,6 +202,9 @@ pub struct CodeMap {
     pub ranges: Vec<(u64, u64)>,
     /// Address of an instruction, and the statement it belongs to: its position in the body, see [`statement`].
     pub statements: Vec<(u64, u32)>,
+    /// Instructions that multiply and add with a single rounding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fused: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

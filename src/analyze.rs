@@ -74,7 +74,7 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
     let specs = Specs::open()?;
     let t = stats::phase("read file");
     let size = data.len() as u64;
-    let (unpacked, note) = if o.data_only { (std::borrow::Cow::Borrowed(data), None) } else { crate::unpack::open(data)? };
+    let (unpacked, note) = if o.data_only { (std::borrow::Cow::Borrowed(data), None) } else { crate::unpack::open(data, o.job.member.as_deref())? };
     let data = &*unpacked;
     let loaded = if o.data_only { Loaded::Data } else { image::load(data, &specs, &o.job.options())? };
     drop(t);
@@ -123,9 +123,16 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
             m.kind = "archive".into();
             m.format = "ar archive".into();
             m.members = members.into_iter().map(|(name, size)| Member { name, size: size as u64 }).collect();
-            m.diagnostics.push("use --member NAME to analyse one member of this archive".into());
+            m.diagnostics.push("the files in this archive hold no code that can be read together; try one of them with --member NAME".into());
         }
-        Loaded::Program(p) => program(*p, data, o, &specs, &mut m, bundle.as_ref())?,
+        Loaded::Program(p) => {
+            program(*p, data, o, &specs, &mut m, bundle.as_ref())?;
+            if m.kind == "archive" {
+                m.format = "ar archive".into();
+            } else if let Some(p) = crate::pyinstaller::find(data) {
+                m.members = p.entries.into_iter().filter(|e| e.is_file()).map(|e| Member { name: e.name, size: e.size as u64 }).collect();
+            }
+        }
     }
     Ok(m)
 }
@@ -196,6 +203,7 @@ fn program(
     m.bits = p.bits;
     m.endianness = if p.big { "big" } else { "little" };
     m.stripped = p.stripped;
+    m.members = p.members.iter().map(|(name, size)| Member { name: name.clone(), size: *size as u64 }).collect();
     m.entry_points = p.entries.clone();
     m.libraries = p.libraries.clone();
     m.diagnostics.append(&mut p.notes);
@@ -249,7 +257,9 @@ fn program(
     }
     if let Some(l) = &p.language {
         m.processor_specification = Some(format!("{l}:{}", p.compiler));
-        if !p.seeds.is_empty() {
+        if o.max_functions == 0 {
+            m.diagnostics.push("functions were not looked for (--detail structure)".into());
+        } else if !p.seeds.is_empty() {
             discover(&p, &info, o, &mut d, m)?;
         }
     } else {
@@ -270,7 +280,7 @@ fn program(
     m.surfaces = crate::surfaces::discover(data, m, bundle);
     drop(t);
     let t = stats::phase("security");
-    m.security = crate::security::audit(data, m);
+    m.security = crate::security::audit(image::object_bytes(data, &o.job.options()).unwrap_or(data), m);
     drop(t);
     let t = stats::phase("protocols");
     m.protocols = crate::protocols::extract(data);
@@ -1093,9 +1103,10 @@ fn function_address(name: &str) -> Option<u64> {
     u64::from_str_radix(h, 16).ok()
 }
 
-/// The decompiler names a global after its type and address: `uRam00404028`.
+/// The decompiler names a global after its type and address: `uRam00404028`. The descriptions of some
+/// small processors write the name of their memory in capitals: `uRAM0308`.
 fn ram_address(name: &str) -> Option<u64> {
-    let i = name.find("Ram")?;
+    let i = name.find("Ram").or_else(|| name.find("RAM"))?;
     let (prefix, digits) = (&name[..i], &name[i + 3..]);
     let ok = prefix.len() <= 8 && prefix.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && digits.len() >= 4;
     if ok { u64::from_str_radix(digits, 16).ok() } else { None }
@@ -1262,7 +1273,8 @@ fn hex(b: &[u8]) -> String {
 fn strings(p: &Program, quoted: &BTreeSet<&str>) -> Vec<StringRef> {
     let mut out = Vec::new();
     let mut seen_addrs = BTreeSet::new();
-    let is_pe = p.format == "PE" || p.format == "COFF";
+    // Windows and Qt have texts of 16-bit characters.
+    let wide = p.format == "PE" || p.format == "COFF" || p.libraries.iter().any(|l| l.contains("Qt"));
     for s in p.sections.iter().filter(|s| s.size > 0 && p.is_table(s.addr)) {
         let Some(b) = p.bytes(s.addr, s.size as usize) else { continue };
         let mut start = 0;
@@ -1277,8 +1289,8 @@ fn strings(p: &Program, quoted: &BTreeSet<&str>) -> Vec<StringRef> {
             }
             start = end + 1;
         }
-        if is_pe {
-            // Also scan 2-byte aligned UTF-16LE strings in read-only PE data.
+        if wide {
+            // Also scan 2-byte aligned UTF-16LE strings in read-only data.
             let align_off = (s.addr & 1) as usize;
             let mut i = align_off;
             while i + 1 < b.len() {
@@ -1788,6 +1800,8 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             returned.insert(name.clone(), l.returns.clone());
         }
     }
+    // Variables in memories of their own, by address in that memory.
+    let mut places: BTreeMap<String, u64> = BTreeMap::new();
     let mut addresses: BTreeMap<String, u64> = BTreeMap::new();
     for (&addr, (name, _)) in &p.objects {
         addresses.entry(name.clone()).or_insert(addr);
@@ -1801,6 +1815,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         globals: BTreeMap<String, BTreeMap<String, usize>>,
         tables: BTreeSet<u64>,
         addresses: BTreeMap<String, u64>,
+        places: Vec<(String, u64)>,
         map: Option<CodeMap>,
     }
     let build_one = |a: u64, f: Found| -> AssembledFn {
@@ -1837,7 +1852,10 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                 out.lines.iter().filter_map(|(l, at)| Some((*line.get(l)?, at))).flat_map(|(n, at)| at.iter().map(move |a| (*a, n))).collect();
             statements.sort_unstable();
             statements.dedup();
-            CodeMap { function: a, ranges: std::mem::take(&mut out.ranges), statements }
+            let ranges = std::mem::take(&mut out.ranges);
+            let code = |r: &(u64, u64)| Some((r.0, p.bytes(r.0, usize::try_from(r.1.checked_sub(r.0)?).ok()?)?));
+            let fused = ranges.iter().filter_map(code).flat_map(|(at, b)| crate::bottlenecks::fused(&p.arch, p.big, b).into_iter().map(move |i| at + i as u64)).collect();
+            CodeMap { function: a, ranges, statements, fused }
         });
         let vars: BTreeSet<&str> = parameters.iter().chain(&locals).map(|v: &Variable| v.name.as_str()).collect();
         let (mut calls, mut uses, mut strings) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
@@ -1949,7 +1967,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             body: if o.interface_only { Vec::new() } else { body },
         };
         func.recognized = classify_static_pattern(&func).map(String::from);
-        AssembledFn { func, arity: local_arity, globals: local_globals, tables: local_tables, addresses: local_addresses, map }
+        AssembledFn { func, arity: local_arity, globals: local_globals, tables: local_tables, addresses: local_addresses, places: out.places.clone(), map }
     };
 
     let items: Vec<(u64, Found)> = addrs.into_iter().map(|a| (a, d.done.remove(&a).unwrap())).collect();
@@ -1992,6 +2010,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         for (k, v) in part.addresses {
             addresses.entry(k).or_insert(v);
         }
+        places.extend(part.places);
     }
     let failed = m.functions.iter().filter(|f| f.recovery == "failed").count();
     let partial = m.functions.iter().filter(|f| f.recovery == "partial").count();
@@ -2013,7 +2032,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         .map(|(name, seen)| {
             let mut ty = seen.into_iter().max_by_key(|(t, n)| (t != "unknown", *n)).map(|s| s.0).unwrap_or_default();
             let known_addr = addresses.get(&name).copied();
-            let address = known_addr.unwrap_or(0);
+            let address = known_addr.or_else(|| places.get(name.trim_start_matches('_')).copied()).unwrap_or(0);
             let dbg_global = known_addr.and_then(|a| info.globals.get(&a));
             if let Some(dg) = dbg_global {
                 if !dg.ty.is_empty() && dg.ty != "?" && (ty == "unknown" || ty.starts_with("undefined") || ty.starts_with("xunknown")) {
@@ -2086,6 +2105,9 @@ mod tests {
         assert_eq!(ram_address("xRam0000000000404028"), Some(0x404028));
         assert_eq!(ram_address("_uRam00404028"), Some(0x404028));
         assert_eq!(ram_address("FreeRamBytes"), None);
+        assert_eq!(ram_address("iRAM0304"), Some(0x304));
+        assert_eq!(ram_address("SRAM_BASE"), None);
+        assert_eq!(ram_address("SRAM1234"), None);
         assert_eq!(function_address("fn_401000"), Some(0x401000));
     }
 

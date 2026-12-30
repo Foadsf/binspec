@@ -1,10 +1,10 @@
 //! Binary hardening posture and AST-level security sink audit.
 //!
-//! Feeds `Model.security`, SARIF v2.1.0 security rules (`BSSEC001`..`BSSEC006`),
+//! Feeds `Model.security`, SARIF v2.1.0 security rules (`BSSEC001`..`BSSEC008`),
 //! HTML security panel, and MCP `inspect_security`.
 
 use crate::ir::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn r16le(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
@@ -25,11 +25,64 @@ fn r64be(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_be_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
-fn is_const_text(e: &Expr) -> bool {
+/// Whether `e` can only be one of the texts written in the program. `chosen`: variables that hold
+/// nothing else.
+fn is_const_text(e: &Expr, chosen: &BTreeSet<&str>) -> bool {
     match e {
         Expr::Text(_) => true,
-        Expr::Cast { value, .. } | Expr::AddressOf(value) => is_const_text(value),
+        Expr::Var(n) => chosen.contains(n.as_str()),
+        Expr::Cast { value, .. } => is_const_text(value, chosen),
+        Expr::AddressOf(value) => matches!(**value, Expr::Text(_)),
+        Expr::Choose { then, otherwise, .. } => is_const_text(then, chosen) && is_const_text(otherwise, chosen),
         _ => false,
+    }
+}
+
+/// The local variables of `f` that only ever hold texts written in the program, as in
+/// `format = wide ? "%8d" : "%d"`.
+fn chosen_texts(f: &Function) -> BTreeSet<&str> {
+    fn assigned<'a>(stmts: &'a [Stmt], values: &mut BTreeMap<&'a str, Vec<&'a Expr>>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { target: Expr::Var(n), value } => values.entry(n).or_default().push(value),
+                Stmt::If { then, otherwise, .. } => {
+                    assigned(then, values);
+                    assigned(otherwise, values);
+                }
+                Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => assigned(body, values),
+                Stmt::Switch { cases, .. } => cases.iter().for_each(|c| assigned(&c.body, values)),
+                _ => {}
+            }
+        }
+    }
+    let mut values = BTreeMap::new();
+    assigned(&f.body, &mut values);
+    // Whoever has the address of a variable can change it, and so can statements inside expressions.
+    walk_ref(
+        &f.body,
+        &mut |e| match e {
+            Expr::AddressOf(v) => {
+                if let Expr::Var(n) = &**v {
+                    values.remove(n.as_str());
+                }
+            }
+            Expr::After { first, .. } => {
+                let mut hidden = BTreeMap::new();
+                assigned(first, &mut hidden);
+                values.retain(|n, _| !hidden.contains_key(*n));
+            }
+            _ => {}
+        },
+        &mut |_| {},
+    );
+    let mut chosen: BTreeSet<&str> = values.keys().copied().filter(|n| f.locals.iter().any(|l| l.name == *n)).collect();
+    loop {
+        let before = chosen.len();
+        let keep = chosen.iter().copied().filter(|n| values[n].iter().all(|v| is_const_text(v, &chosen))).collect();
+        chosen = keep;
+        if chosen.len() == before {
+            return chosen;
+        }
     }
 }
 
@@ -43,9 +96,11 @@ fn call_sym(c: &Call) -> Option<&str> {
     }
 }
 
-fn inspect_elf_hardening(data: &[u8], h: &mut HardeningInfo) {
+/// Tells whether the library looks up its own functions in itself first (`-Bsymbolic`).
+fn inspect_elf_hardening(data: &[u8], h: &mut HardeningInfo) -> bool {
+    let mut symbolic = false;
     if data.len() < 64 || &data[0..4] != b"\x7fELF" {
-        return;
+        return symbolic;
     }
     let is64 = data[4] == 2;
     let be = data[5] == 2;
@@ -108,6 +163,7 @@ fn inspect_elf_hardening(data: &[u8], h: &mut HardeningInfo) {
                         if tag == 24 || (tag == 30 && (val & 0x8) != 0) || (tag == 0x6fff_fffb && (val & 0x1) != 0) {
                             has_bind_now = true;
                         }
+                        symbolic |= tag == 16 || (tag == 30 && val & 2 != 0);
                         p += step;
                     }
                 }
@@ -125,6 +181,7 @@ fn inspect_elf_hardening(data: &[u8], h: &mut HardeningInfo) {
         }
         .into(),
     );
+    symbolic
 }
 
 fn inspect_pe_hardening(data: &[u8], h: &mut HardeningInfo) {
@@ -144,6 +201,71 @@ fn inspect_pe_hardening(data: &[u8], h: &mut HardeningInfo) {
     h.pie = Some((dll_chars & 0x0040) != 0); // IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
     h.nx = Some((dll_chars & 0x0100) != 0); // IMAGE_DLLCHARACTERISTICS_NX_COMPAT
     h.cfg = Some((dll_chars & 0x4000) != 0); // IMAGE_DLLCHARACTERISTICS_GUARD_CF
+    // With a cookie that no function uses, either none needed it or the program was built without.
+    h.stack_canary = match pe_stack_cookie(data, pe_off, magic == 0x20b) {
+        Some(false) => None,
+        found => Some(found.is_some()),
+    };
+}
+
+/// Whether functions of a Windows program check their stack (`/GS`).
+///
+/// The code for that is part of the program, so nothing is imported for it, and only a symbol table
+/// would name it. The load configuration tells where the random number is kept. The runtime library
+/// brings that along on its own, so a function that uses it is asked for as well:
+/// `mov rax, [cookie]; xor rax, rsp`.
+fn pe_stack_cookie(data: &[u8], pe: usize, wide: bool) -> Option<bool> {
+    let machine = r16le(data, pe + 4)?;
+    let count = r16le(data, pe + 6)? as usize;
+    let opt = pe + 24;
+    let image_base = if wide { r64le(data, opt + 24)? } else { r32le(data, opt + 28)? as u64 };
+    let directories = opt + if wide { 112 } else { 96 };
+    if r32le(data, directories - 4)? <= 10 {
+        return None;
+    }
+    let config = r32le(data, directories + 80)? as usize;
+    let table = opt + r16le(data, pe + 20)? as usize;
+    // Address, bytes in the file and flags of every section.
+    let sections: Vec<(usize, &[u8], u32)> = (0..count)
+        .filter_map(|i| {
+            let s = table + 40 * i;
+            let (size, at) = (r32le(data, s + 16)? as usize, r32le(data, s + 20)? as usize);
+            Some((r32le(data, s + 12)? as usize, data.get(at..at.checked_add(size)?.min(data.len()))?, r32le(data, s + 36)?))
+        })
+        .collect();
+    let bytes = sections.iter().find_map(|(at, b, _)| b.get(config.checked_sub(*at)?..))?;
+    let field = if wide { 88 } else { 60 };
+    if config == 0 || (r32le(bytes, 0)? as usize) < field + 4 {
+        return None;
+    }
+    let cookie = if wide { r64le(bytes, field)? } else { r32le(bytes, field)? as u64 };
+    if cookie == 0 {
+        return None;
+    }
+    if machine != 0x8664 && machine != 0x14c {
+        return Some(true);
+    }
+    let cookie = cookie.checked_sub(image_base)?;
+    Some(sections.iter().filter(|s| s.2 & 0x2000_0000 != 0).any(|(at, code, _)| {
+        code.windows(4).enumerate().any(|(i, w)| {
+            let v = u32::from_le_bytes(w.try_into().unwrap());
+            let found = if wide {
+                v == (cookie as u32).wrapping_sub((at + i + 4) as u32)
+            } else {
+                v == (cookie as u32).wrapping_add(image_base as u32)
+            };
+            found && code.get(i + 4..(i + 20).min(code.len())).is_some_and(mixes_stack_pointer)
+        })
+    }))
+}
+
+/// Whether there is an `xor` of a register with the stack or frame pointer in `code`.
+fn mixes_stack_pointer(code: &[u8]) -> bool {
+    code.windows(2).any(|w| match w[0] {
+        0x33 => w[1] >= 0xc0 && matches!(w[1] & 7, 4 | 5),
+        0x31 => w[1] >= 0xc0 && matches!(w[1] >> 3 & 7, 4 | 5),
+        _ => false,
+    })
 }
 
 fn inspect_macho_hardening(data: &[u8], h: &mut HardeningInfo) {
@@ -156,10 +278,205 @@ fn inspect_macho_hardening(data: &[u8], h: &mut HardeningInfo) {
         0xcffa_edfe | 0xcefa_edfe => r32be(data, 24),
         _ => return,
     };
+    let kind = if magic == 0xfeed_facf || magic == 0xfeed_face { r32le(data, 12) } else { r32be(data, 12) };
     if let Some(fl) = flags {
-        h.pie = Some((fl & 0x0020_0000) != 0); // MH_PIE
+        // MH_PIE is for programs (MH_EXECUTE). Libraries and plug-ins can be loaded anywhere anyway.
+        h.pie = Some(kind != Some(2) || (fl & 0x0020_0000) != 0);
         h.nx = Some((fl & 0x0002_0000) == 0); // MH_ALLOW_STACK_EXECUTION
     }
+}
+
+/// The variable `e` is, whatever type it is taken for.
+fn variable(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Var(n) => Some(n),
+        Expr::Cast { value, .. } => variable(value),
+        _ => None,
+    }
+}
+
+/// The variables an address is made of: `p` in `p + 4 * i`.
+fn pointer(e: &Expr) -> Vec<&str> {
+    match e {
+        Expr::Binary { op: "+" | "-", left, right } => [pointer(left), pointer(right)].concat(),
+        Expr::Cast { value, .. } => pointer(value),
+        _ => variable(e).into_iter().collect(),
+    }
+}
+
+/// Functions that return a null pointer when there is no memory left.
+const ALLOCATORS: &[&str] = &[
+    "malloc", "calloc", "realloc", "reallocarray", "aligned_alloc", "strdup", "strndup", "wcsdup", "HeapAlloc", "LocalAlloc", "GlobalAlloc", "VirtualAlloc",
+];
+
+/// The allocator whose result `f` uses as memory without ever looking at it.
+///
+/// A variable counts as looked at when any condition mentions it, or a variable it was copied to or
+/// from. Which path leads where is not considered, so a check in the wrong place goes unnoticed.
+fn unchecked_allocation(f: &Function) -> Option<&str> {
+    let mut results: Vec<(&str, &str)> = Vec::new();
+    let mut copies: Vec<(&str, &str)> = Vec::new();
+    let mut tested: BTreeSet<&str> = BTreeSet::new();
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    fn mentions<'a>(e: &'a Expr, to: &mut BTreeSet<&'a str>) {
+        match e {
+            Expr::Var(n) => {
+                to.insert(n);
+            }
+            Expr::Unary { value, .. } | Expr::Cast { value, .. } | Expr::Deref(value) | Expr::AddressOf(value) => mentions(value, to),
+            Expr::Field { base, .. } | Expr::Part { base, .. } => mentions(base, to),
+            Expr::Binary { left, right, .. } => {
+                mentions(left, to);
+                mentions(right, to);
+            }
+            Expr::Index { base, index } => {
+                mentions(base, to);
+                mentions(index, to);
+            }
+            Expr::Call(c) => c.arguments.iter().for_each(|a| mentions(a, to)),
+            Expr::Choose { condition, then, otherwise } => [condition, then, otherwise].into_iter().for_each(|x| mentions(x, to)),
+            Expr::After { value, .. } => mentions(value, to),
+            _ => {}
+        }
+    }
+    struct Look<'a, 'b> {
+        results: &'b mut Vec<(&'a str, &'a str)>,
+        copies: &'b mut Vec<(&'a str, &'a str)>,
+        tested: &'b mut BTreeSet<&'a str>,
+        used: &'b mut BTreeSet<&'a str>,
+    }
+    fn expression<'a>(e: &'a Expr, l: &mut Look<'a, '_>) {
+        match e {
+            Expr::Deref(v) => {
+                l.used.extend(pointer(v));
+                expression(v, l);
+            }
+            Expr::Index { base, index } => {
+                l.used.extend(pointer(base));
+                expression(base, l);
+                expression(index, l);
+            }
+            Expr::Field { base, arrow, .. } => {
+                if *arrow {
+                    l.used.extend(pointer(base));
+                }
+                expression(base, l);
+            }
+            Expr::Unary { value, .. } | Expr::Cast { value, .. } | Expr::AddressOf(value) => expression(value, l),
+            Expr::Part { base, .. } => expression(base, l),
+            Expr::Binary { op, left, right } => {
+                // A comparison outside of a condition ends up in one, or in a result.
+                if matches!(*op, "==" | "!=" | "&&" | "||") {
+                    mentions(e, l.tested);
+                }
+                expression(left, l);
+                expression(right, l);
+            }
+            Expr::Choose { condition, then, otherwise } => {
+                mentions(condition, l.tested);
+                [condition, then, otherwise].into_iter().for_each(|x| expression(x, l));
+            }
+            Expr::After { first, value } => {
+                statements(first, l);
+                expression(value, l);
+            }
+            Expr::Call(c) => call(c, l),
+            _ => {}
+        }
+    }
+    fn call<'a>(c: &'a Call, l: &mut Look<'a, '_>) {
+        // These write to their first argument at once.
+        if matches!(call_sym(c), Some("memcpy" | "memset" | "memmove" | "strcpy" | "strncpy" | "sprintf" | "snprintf" | "memcpy_chk" | "memset_chk" | "strcpy_chk")) {
+            l.used.extend(c.arguments.first().map(pointer).unwrap_or_default());
+        }
+        c.arguments.iter().for_each(|a| expression(a, l));
+    }
+    fn statements<'a>(stmts: &'a [Stmt], l: &mut Look<'a, '_>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { target, value } => {
+                    let mut from = value;
+                    while let Expr::Cast { value, .. } = from {
+                        from = value;
+                    }
+                    match (target, from) {
+                        (Expr::Var(t), Expr::Var(v)) => l.copies.push((t, v)),
+                        (Expr::Var(t), Expr::Call(c)) => {
+                            if let Some(a) = call_sym(c).and_then(|n| ALLOCATORS.iter().find(|a| **a == n)) {
+                                l.results.push((t, a));
+                            }
+                        }
+                        _ => expression(target, l),
+                    }
+                    expression(value, l);
+                }
+                Stmt::Call(c) => call(c, l),
+                Stmt::If { condition, then, otherwise } => {
+                    mentions(condition, l.tested);
+                    expression(condition, l);
+                    statements(then, l);
+                    statements(otherwise, l);
+                }
+                Stmt::While { condition, body } | Stmt::DoWhile { body, condition } => {
+                    mentions(condition, l.tested);
+                    expression(condition, l);
+                    statements(body, l);
+                }
+                Stmt::Switch { value, cases } => {
+                    expression(value, l);
+                    cases.iter().for_each(|c| statements(&c.body, l));
+                }
+                Stmt::Return(Some(e)) => expression(e, l),
+                _ => {}
+            }
+        }
+    }
+    statements(&f.body, &mut Look { results: &mut results, copies: &mut copies, tested: &mut tested, used: &mut used });
+    results.into_iter().find_map(|(v, allocator)| {
+        let mut same = BTreeSet::from([v]);
+        loop {
+            let before = same.len();
+            for (a, b) in &copies {
+                if same.contains(a) || same.contains(b) {
+                    same.extend([*a, *b]);
+                }
+            }
+            if same.len() == before {
+                break;
+            }
+        }
+        (!same.is_disjoint(&used) && same.is_disjoint(&tested)).then_some(allocator)
+    })
+}
+
+/// Functions of a Linux library that it calls through the dynamic linker, which takes the first function
+/// of that name in the whole process. A program with a function of the same name replaces them.
+fn replaceable(data: &[u8]) -> Vec<String> {
+    use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget, SymbolKind};
+    let Ok(f) = object::File::parse(data) else { return Vec::new() };
+    let (Some(relocations), Some(symbols)) = (f.dynamic_relocations(), f.dynamic_symbol_table()) else { return Vec::new() };
+    // GLOB_DAT and JUMP_SLOT
+    let wanted: &[u32] = match f.architecture() {
+        object::Architecture::X86_64 | object::Architecture::I386 => &[6, 7],
+        object::Architecture::Aarch64 => &[1025, 1026],
+        object::Architecture::Arm => &[21, 22],
+        object::Architecture::Riscv64 | object::Architecture::Riscv32 => &[5],
+        object::Architecture::PowerPc64 => &[20, 21],
+        _ => return Vec::new(),
+    };
+    let mut names = BTreeSet::new();
+    for (_, r) in relocations {
+        let (RelocationFlags::Elf { r_type, .. }, RelocationTarget::Symbol(i)) = (r.flags(), r.target()) else { continue };
+        if !wanted.contains(&r_type.0) {
+            continue;
+        }
+        let Ok(s) = symbols.symbol_by_index(i) else { continue };
+        // Weak ones are C++ functions that every library may have, and are meant to be merged.
+        if s.is_definition() && !s.is_weak() && s.kind() == SymbolKind::Text {
+            names.extend(s.name().ok().map(String::from));
+        }
+    }
+    names.into_iter().collect()
 }
 
 /// Run binary hardening and AST-level security sink analysis on `(data, m)`.
@@ -171,7 +488,28 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
     if matches!(m.format.as_str(), "ELF" | "PE" | ".NET PE/CLR" | "Mach-O") {
         let mut h = HardeningInfo::default();
         match m.format.as_str() {
-            "ELF" => inspect_elf_hardening(data, &mut h),
+            "ELF" => {
+                let symbolic = inspect_elf_hardening(data, &mut h);
+                let names = if symbolic || m.kind != "shared_library" { Vec::new() } else { replaceable(data) };
+                if !names.is_empty() {
+                    // Plain names of C and Fortran meet others of the same name more easily.
+                    let (plain, mangled): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| !n.starts_with("_Z") && !n.starts_with("_R"));
+                    let shown: Vec<&str> = plain.into_iter().chain(mangled).take(8).map(String::as_str).collect();
+                    let more = if names.len() > shown.len() { ", ..." } else { "" };
+                    findings.push(SecurityFinding {
+                        rule_id: "BSSEC008".into(),
+                        severity: "note".into(),
+                        category: "replaceable_functions".into(),
+                        message: format!(
+                            "The library calls {} of its own functions by name, so a program or library with a function of the same name replaces them: {}{more}",
+                            names.len(),
+                            shown.join(", ")
+                        ),
+                        function: None,
+                        location: Some("binary::dynamic_symbols".into()),
+                    });
+                }
+            }
             "PE" | ".NET PE/CLR" => inspect_pe_hardening(data, &mut h),
             "Mach-O" => inspect_macho_hardening(data, &mut h),
             _ => {}
@@ -184,7 +522,18 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
             let n = f.name.trim_start_matches('_');
             matches!(n, "security_check_cookie" | "stack_chk_fail")
         });
-        h.stack_canary = Some(has_canary);
+        // Without names, a program that brings its own C library does not say what its checks are
+        // called. On x86-64, the number they compare with is at a fixed place.
+        let nameless = m.format == "ELF" && (m.stripped || m.functions.is_empty()) && m.imports.is_empty();
+        let reads_canary = || m.architecture == "x86_64" && data.windows(9).any(|w| w[..3] == [0x64, 0x48, 0x8b] && w[4..] == [0x25, 0x28, 0, 0, 0]);
+        h.stack_canary = match h.stack_canary {
+            _ if has_canary => Some(true),
+            Some(false) if m.format == ".NET PE/CLR" => None, // the runtime guards the stack of managed code
+            Some(found) => Some(found),
+            None if nameless && reads_canary() => Some(true),
+            None if nameless || m.format.contains("PE") => None,
+            None => Some(false),
+        };
 
         let has_fortify = m.imports.iter().any(|i| i.name.ends_with("_chk") || i.name.contains("_chk@"));
         if has_fortify {
@@ -234,6 +583,17 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
             continue;
         }
         let loc = format!("{}@{:#x}", f.name, f.address);
+        let chosen = chosen_texts(f);
+        if let Some(allocator) = unchecked_allocation(f) {
+            findings.push(SecurityFinding {
+                rule_id: "BSSEC007".into(),
+                severity: "note".into(),
+                category: "unchecked_allocation".into(),
+                message: format!("Function '{}' uses memory from '{allocator}' without checking whether it got any", f.name),
+                function: Some(f.name.clone()),
+                location: Some(loc.clone()),
+            });
+        }
         walk_ref(
             &f.body,
             &mut |_| {},
@@ -256,7 +616,7 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
                 };
                 if let Some(idx) = fmt_idx {
                     if let Some(arg) = c.arguments.get(idx) {
-                        if !is_const_text(arg) {
+                        if !is_const_text(arg, &chosen) {
                             let key = ("BSSEC001", f.name.clone(), sym.to_string());
                             if seen_findings.insert(key) {
                                 findings.push(SecurityFinding {
@@ -291,7 +651,7 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
                 if matches!(sym, "system" | "popen" | "ShellExecuteA" | "ShellExecuteW") {
                     let cmd_idx = if sym.starts_with("ShellExecute") { 2 } else { 0 };
                     if let Some(arg) = c.arguments.get(cmd_idx) {
-                        if !is_const_text(arg) {
+                        if !is_const_text(arg, &chosen) {
                             let key = ("BSSEC003", f.name.clone(), sym.to_string());
                             if seen_findings.insert(key) {
                                 findings.push(SecurityFinding {
@@ -358,6 +718,7 @@ mod tests {
             let mut h = HardeningInfo::default();
             let mut file = vec![0u8; 32];
             file[..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes());
+            file[12] = 2;
             file[24..28].copy_from_slice(&flags.to_le_bytes());
             inspect_macho_hardening(&file, &mut h);
             h.nx
@@ -365,6 +726,98 @@ mod tests {
         assert_eq!(nx(0x0020_0085), Some(true)); // without MH_NO_REEXPORTED_DYLIBS, 0x100000
         assert_eq!(nx(0x0030_0085), Some(true));
         assert_eq!(nx(0x0032_0085), Some(false));
+    }
+
+    #[test]
+    fn mach_o_libraries_are_position_independent() {
+        let pie = |kind: u8, flags: u32| {
+            let mut h = HardeningInfo::default();
+            let mut file = vec![0u8; 32];
+            file[..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes());
+            file[12] = kind;
+            file[24..28].copy_from_slice(&flags.to_le_bytes());
+            inspect_macho_hardening(&file, &mut h);
+            h.pie
+        };
+        assert_eq!(pie(2, 0x85), Some(false)); // a program without MH_PIE
+        assert_eq!(pie(2, 0x0020_0085), Some(true));
+        assert_eq!(pie(6, 0x0010_0085), Some(true)); // a library
+        assert_eq!(pie(8, 0x85), Some(true)); // a plug-in
+    }
+
+    /// A Windows program with one section that has the load configuration at its start and `code` behind it.
+    fn windows_program(wide: bool, cookie: u32, code: &[u8]) -> Vec<u8> {
+        let put = |f: &mut Vec<u8>, at: usize, b: &[u8]| f[at..at + b.len()].copy_from_slice(b);
+        let mut f = vec![0u8; 0x600];
+        put(&mut f, 0, b"MZ");
+        f[0x3c] = 0x80;
+        put(&mut f, 0x80, b"PE\0\0");
+        put(&mut f, 0x84, &if wide { 0x8664u16 } else { 0x14c }.to_le_bytes());
+        f[0x86] = 1;
+        put(&mut f, 0x94, &0xf0u16.to_le_bytes()); // size of the optional header
+        let opt = 0x98;
+        put(&mut f, opt, &if wide { 0x20bu16 } else { 0x10b }.to_le_bytes());
+        put(&mut f, if wide { opt + 24 } else { opt + 28 }, &0x40_0000u32.to_le_bytes());
+        let directories = opt + if wide { 112 } else { 96 };
+        f[directories - 4] = 16;
+        put(&mut f, directories + 80, &0x1000u32.to_le_bytes());
+        let section = opt + 0xf0;
+        put(&mut f, section + 12, &0x1000u32.to_le_bytes());
+        put(&mut f, section + 16, &0x200u32.to_le_bytes());
+        put(&mut f, section + 20, &0x400u32.to_le_bytes());
+        put(&mut f, section + 36, &0x6000_0020u32.to_le_bytes());
+        f[0x400] = 0xa0; // size of the load configuration
+        let value = if cookie == 0 { 0 } else { 0x40_0000 + cookie };
+        put(&mut f, 0x400 + if wide { 88 } else { 60 }, &value.to_le_bytes());
+        put(&mut f, 0x500, code);
+        f
+    }
+
+    #[test]
+    fn stack_cookies_of_windows_programs() {
+        let canary = |file: &[u8]| {
+            let mut h = HardeningInfo::default();
+            inspect_pe_hardening(file, &mut h);
+            h.stack_canary
+        };
+        // sub rsp, 28h; mov rax, [rip+cookie]; xor rax, rsp
+        let mut wide = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x05, 0, 0, 0, 0, 0x48, 0x33, 0xc4];
+        wide[7..11].copy_from_slice(&(0x3000u32 - 0x110b).to_le_bytes());
+        assert_eq!(canary(&windows_program(true, 0x3000, &wide)), Some(true));
+        assert_eq!(canary(&windows_program(true, 0, &wide)), Some(false));
+        // The runtime library only sets the number up.
+        wide[11..14].copy_from_slice(&[0x48, 0x3b, 0xc1]);
+        assert_eq!(canary(&windows_program(true, 0x3000, &wide)), None);
+        // mov eax, [cookie]; xor eax, ebp
+        assert_eq!(canary(&windows_program(false, 0x3000, &[0xa1, 0x00, 0x30, 0x40, 0x00, 0x33, 0xc5])), Some(true));
+        assert_eq!(canary(&windows_program(false, 0x3000, &[0xa1, 0x04, 0x30, 0x40, 0x00, 0x33, 0xc5])), None);
+        // Damaged files end anywhere.
+        let whole = windows_program(true, 0x3000, &wide);
+        for n in 0..whole.len() {
+            canary(&whole[..n]);
+        }
+    }
+
+    #[test]
+    fn formats_chosen_from_texts_of_the_program_are_constant() {
+        let flagged = |code: &str| {
+            let mut m = crate::analyze::empty_model();
+            let l = crate::clift::lift(code).unwrap();
+            let f = serde_json::json!({
+                "name": "f", "address": "0x1000", "size": 1, "instructions": 1, "cyclomatic_complexity": 1, "found_by": "symbol",
+                "recovery": "complete", "returns": "void", "parameters": l.parameters, "locals": l.locals, "body": l.body,
+            });
+            m.functions.push(serde_json::from_value(f).unwrap());
+            audit(&[], &m).is_some_and(|a| a.findings.iter().any(|f| f.rule_id == "BSSEC001"))
+        };
+        let with = |body: &str| format!("void f(int4 n,char *given)\n{{\n  char *text;\n  char *other;\n{body}\n}}");
+        assert!(!flagged(&with("  text = \"%d\";\n  if (n < 5) {\n    text = \"%8d\";\n  }\n  printf(text,n);")));
+        assert!(!flagged(&with("  text = \"%d\";\n  other = text;\n  printf(other,n);")));
+        assert!(flagged(&with("  text = \"%d\";\n  if (n < 5) {\n    text = given;\n  }\n  printf(text,n);")));
+        assert!(flagged(&with("  text = \"%d\";\n  change(&text);\n  printf(text,n);")));
+        assert!(flagged(&with("  other = given;\n  text = other;\n  printf(text,n);")));
+        assert!(flagged(&with("  printf(text,n);")));
+        assert!(flagged(&with("  printf(given,n);")));
     }
 
     #[test]

@@ -361,7 +361,7 @@ fn win32_class_role(cls: &str, style: i64) -> Option<&'static str> {
     }
 }
 
-/// Classify immediate-mode / GTK / Qt / raygui widget call into `(role, framework, label_arg_index)`.
+/// Classify immediate-mode / GTK / raygui widget call into `(role, framework, label_arg_index)`.
 fn classify_widget_call<'a>(raw_name: &'a str, demangled: Option<&'a str>) -> Option<(&'static str, &'static str, usize)> {
     let probe = demangled.unwrap_or(raw_name);
     // Dear ImGui (C++ demangled or C wrapper `ImGui_*` / cimgui `ig*`)
@@ -438,46 +438,6 @@ fn classify_widget_call<'a>(raw_name: &'a str, demangled: Option<&'a str>) -> Op
             _ => None,
         };
     }
-    // Qt C++ constructors (demangled)
-    if probe.contains("QPushButton::QPushButton") {
-        return Some(("button", "Qt", 1));
-    }
-    if probe.contains("QCheckBox::QCheckBox") {
-        return Some(("checkbox", "Qt", 1));
-    }
-    if probe.contains("QRadioButton::QRadioButton") {
-        return Some(("radio", "Qt", 1));
-    }
-    if probe.contains("QLineEdit::QLineEdit") {
-        return Some(("text_input", "Qt", 1));
-    }
-    if probe.contains("QTextEdit::QTextEdit") || probe.contains("QPlainTextEdit::QPlainTextEdit") {
-        return Some(("textarea", "Qt", 1));
-    }
-    if probe.contains("QLabel::QLabel") {
-        return Some(("label", "Qt", 1));
-    }
-    if probe.contains("QComboBox::QComboBox") {
-        return Some(("combo", "Qt", 99));
-    }
-    if probe.contains("QSlider::QSlider") {
-        return Some(("slider", "Qt", 99));
-    }
-    if probe.contains("QProgressBar::QProgressBar") {
-        return Some(("progress", "Qt", 99));
-    }
-    if probe.contains("QTableView::QTableView") || probe.contains("QTableWidget::QTableWidget") {
-        return Some(("table", "Qt", 99));
-    }
-    if probe.contains("QTreeView::QTreeView") || probe.contains("QTreeWidget::QTreeWidget") {
-        return Some(("tree", "Qt", 99));
-    }
-    if probe.contains("QListView::QListView") || probe.contains("QListWidget::QListWidget") {
-        return Some(("list", "Qt", 99));
-    }
-    if probe.contains("QTabWidget::QTabWidget") {
-        return Some(("tab", "Qt", 99));
-    }
     None
 }
 
@@ -503,8 +463,6 @@ fn is_begin_window_call(raw: &str, demangled: Option<&str>) -> Option<(&'static 
         "gtk_dialog_new" | "gtk_dialog_new_with_buttons" | "gtk_message_dialog_new" => Some(("dialog", "GTK", 0)),
         "SDL_CreateWindow" => Some(("window", "SDL", 0)),
         "glfwCreateWindow" => Some(("window", "GLFW", 2)),
-        _ if probe.contains("QMainWindow::QMainWindow") => Some(("window", "Qt", 99)),
-        _ if probe.contains("QDialog::QDialog") => Some(("dialog", "Qt", 99)),
         _ => None,
     }
 }
@@ -928,6 +886,7 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
         .collect();
 
     let mut seq = 0usize;
+    let qt = super::qt::Context::new(m, &demangled_by_name);
 
     for f in &m.functions {
         if f.body.is_empty() && f.strings.is_empty() {
@@ -1171,8 +1130,15 @@ pub fn extract_imperative_ui(m: &Model) -> ImperativeUiResult {
         }
 
         out.views.extend(finished_views);
-    }
 
+        if let Some(found) = qt.as_ref().and_then(|qt| super::qt::read(f, qt, &mut seq)) {
+            out.frameworks.insert("Qt".into());
+            out.gui_detected = true;
+            out.views.extend(found.views);
+            out.menus.extend(found.menus);
+            out.shortcuts.extend(found.shortcuts);
+        }
+    }
     out
 }
 
@@ -1648,7 +1614,7 @@ fn handle_call(
         _ => {}
     }
 
-    // 9. Open window / dialog / popup (Dear ImGui, Nuklear, GTK, Qt, SDL, GLFW, raygui)
+    // 9. Open window / dialog / popup (Dear ImGui, Nuklear, GTK, SDL, GLFW, raygui)
     if let Some((vkind, fw, title_idx)) = is_begin_window_call(raw, dm) {
         out.frameworks.insert(fw.into());
         out.gui_detected = true;
@@ -1680,7 +1646,7 @@ fn handle_call(
         return None;
     }
 
-    // 10. Generic widget creation (Dear ImGui, Nuklear, raygui, GTK, Qt)
+    // 10. Generic widget creation (Dear ImGui, Nuklear, raygui, GTK)
     if let Some((role, fw, label_idx)) = classify_widget_call(raw, dm) {
         out.frameworks.insert(fw.into());
         out.gui_detected = true;

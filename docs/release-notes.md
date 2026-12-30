@@ -12,6 +12,26 @@ Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user
 - **Fixed**: code that goes on beyond the end of its segment, or a jump table with a few wrong entries, no longer costs the whole function.
 - Measured on the 479 files of a Windows 3.1 setup: 24,339 functions, 99 % of them complete, 11 failed.
 
+#### New in reading programs
+
+- **Static libraries** (`.a`, `.lib`) are read as a whole: their members are connected as a linker would do it, so that calls between them have names. `--member NAME` still reads a single one.
+- **Python programs packed with PyInstaller**: the packed files are listed, `--unpack DIR` writes them, and `--member NAME` reads one of them. Before, only the launcher was described.
+- **Qt programs**: windows, menus, shortcuts, controls and message boxes that a program builds in code are part of the user interface.
+- **`--detail structure`**: format, sections, imports, exports, texts, resources and hardening, without decompiling anything.
+- **Two more rules of the security audit**: memory that is used without a look at whether there was enough (`BSSEC007`), and own functions of a Linux library that another one can replace (`BSSEC008`).
+- **One more rule of `--bottlenecks`**: programs that multiply and add with a single rounding, as compilers do on ARM, RISC-V and PowerPC, so that results differ from those on x86-64 (`BSNUM009`).
+
+#### Fixed
+
+- **32-bit ARM, RISC-V and ppc64le**: functions there are complete far more often. In binspec's own executables, partly recovered functions fell from 2,270 to 445, from 2,264 to 67, and from 2,157 to 5.
+- **Small processors**: AVR code was read from wrong places, because its addresses count words. Variables of MSP430, 8051 and AVR now have their address instead of 0, and arithmetic with 8 or 16 bits shows where it wraps around.
+- **`a >= b` for floating-point numbers** was shown as `a > b || a == b` if one of them came from memory, and then reported as a comparison for equality.
+- **Hardening**: stack protection of Windows programs is recognised, libraries and plug-ins for macOS are not blamed for a flag that only programs have, universal macOS files are judged at all, and what cannot be told is reported as unknown.
+- **Short functions that end in a jump to a library function** were taken for that function even if they changed an argument first, so that `malloc(4 * n)` was shown as `malloc(n)`.
+- **Position-independent programs for Linux and FreeBSD** are called executables, not shared libraries.
+- **Fewer false findings**: a format string that is chosen among texts of the program itself is not reported.
+- A folder in place of a file gives a message that says so.
+
 ### Fixes and speed in v0.9.1
 
 This version has no new commands. binspec was run on its own executables, on tens of thousands of damaged files and with sanitizers, and what that showed is fixed. It is a recommended update, above all for 32-bit Windows programs and for files you do not trust.
@@ -25,7 +45,7 @@ This version has no new commands. binspec was run on its own executables, on ten
 - **Fewer false findings** of window messages, BAML, certificates and plugin paths.
 - The MCP server reads a file again when it has changed, and the Linux executables are position-independent.
 
-Known limits: many functions of large ppc64le programs are only partly recovered, 12 % of the functions in that 32-bit executable are still not found, and binspec still sees a graphical interface in its own macOS and FreeBSD executables, which have none.
+Known limits: in binspec's own Linux executables for 32-bit ARM, RISC-V and ppc64le, about one function in six is only partly recovered, as in v0.9.0. 12 % of the functions in the 32-bit Windows executable are still not found. binspec still sees a graphical interface in its own macOS, FreeBSD and some of its Linux executables, which have none.
 
 ### Highlights in v0.9.0
 

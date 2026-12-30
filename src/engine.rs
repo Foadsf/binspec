@@ -81,6 +81,9 @@ pub struct Output {
     pub code: String,
     /// Declarations of the global variables the code refers to.
     pub globals: String,
+    /// Those of them that are in another memory than the program, with their address there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<(String, u64)>,
     pub warnings: Vec<String>,
     /// Direct call targets, with the Thumb state on ARM.
     pub calls: Vec<(u64, Option<bool>)>,
@@ -169,6 +172,7 @@ extern "C" fn collect(ctx: *mut c_void, kind: c_int, value: u64, text: *const c_
         14 => out.ranges.last_mut().unwrap().1 = value,
         15 => out.lines.push((value as u32, Vec::new())),
         16 => out.lines.last_mut().unwrap().1.push(value),
+        17 => out.places.push((text(), value)),
         _ => {}
     }
 }
@@ -698,7 +702,7 @@ fn worker_loop() -> Result<()> {
         if crate::sha256(&data) != job.sha256 {
             bail!("the input changed while it was being analysed");
         }
-        let (data, _) = crate::unpack::open(&data)?;
+        let (data, _) = crate::unpack::open(&data, job.member.as_deref())?;
         let Loaded::Program(p) = crate::image::load(&data, &specs, &job.options())? else { bail!("not a program") };
         let mut p = *p;
         let mut debug = crate::debug::read(&data, &mut p, &job.options(), job.pdb.as_deref(), job.dsym.as_deref(), Some(&job.path))?;
@@ -848,7 +852,7 @@ impl Worker {
                         read_snapshot(snap)?
                     } else {
                         let data = std::fs::read(&job_clone.path)?;
-        let (data, _) = crate::unpack::open(&data)?;
+        let (data, _) = crate::unpack::open(&data, job_clone.member.as_deref())?;
                         let Loaded::Program(p) = crate::image::load(&data, &specs, &job_clone.options())? else {
                             bail!("not a program");
                         };

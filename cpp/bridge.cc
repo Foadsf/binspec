@@ -131,7 +131,9 @@ public:
   void loadFill(uint1 *ptr, int4 size, const Address &addr) override
   {
     if (addr.getSpace() != space) throw DataUnavailError("no data for this address space");
-    uintb off = AddrSpace::addressToByte(addr.getOffset(), space->getWordSize());
+    // An Address counts bytes in every space. Only numbers in the program count words, on processors
+    // such as the AVR.
+    uintb off = addr.getOffset();
     bool any = false;
     for (int4 i = 0; i < size; ++i) {
       const Segment *s = find(off + i);
@@ -149,8 +151,7 @@ public:
     // The decompiler never comes to the end of a range that goes beyond the last address.
     auto add = [&](uintb first, uintb size) {
       uintb last = first + std::min(size - 1, ~first);
-      first /= space->getWordSize();
-      last = std::min(last / space->getWordSize(), space->getHighest());
+      last = std::min(last, space->getHighest());
       if (size != 0 && first <= last) list.insertRange(space, first, last);
     };
     for (const Segment &s : segs)
@@ -254,6 +255,59 @@ public:
   }
 };
 
+/// Has both halves of a floating-point comparison use one and the same value from memory.
+///
+/// `comisd xmm0, [m]` is described with a read of memory for every flag it sets. `x >= *m` is then
+/// `*m < x || x == *m` with two different values for `*m`, which nothing recognises any more: the
+/// result reads like a test for equality that the program does not contain.
+class RuleOneLoad : public Rule {
+  /// The read `vn` comes from, if nothing else can be the reason for a different value.
+  static PcodeOp *load(Varnode *vn)
+  {
+    if (!vn->isWritten() || vn->getDef()->code() != CPUI_LOAD || vn->isAddrForce()) return nullptr;
+    return vn->getDef();
+  }
+
+public:
+  RuleOneLoad(const string &g) : Rule(g, 0, "oneload") {}
+  Rule *clone(const ActionGroupList &list) const override
+  {
+    return list.contains(getGroup()) ? new RuleOneLoad(getGroup()) : nullptr;
+  }
+  void getOpList(vector<uint4> &list) const override
+  {
+    list.push_back(CPUI_BOOL_OR);
+    list.push_back(CPUI_BOOL_AND);
+  }
+  int4 applyOp(PcodeOp *op, Funcdata &data) override
+  {
+    PcodeOp *tests[2];
+    for (int4 i = 0; i < 2; ++i) {
+      if (!op->getIn(i)->isWritten()) return 0;
+      tests[i] = op->getIn(i)->getDef();
+      OpCode c = tests[i]->code();
+      if (c != CPUI_FLOAT_LESS && c != CPUI_FLOAT_LESSEQUAL && c != CPUI_FLOAT_EQUAL && c != CPUI_FLOAT_NOTEQUAL) return 0;
+    }
+    for (int4 i = 0; i < 2; ++i) {
+      for (int4 j = 0; j < 2; ++j) {
+        PcodeOp *a = load(tests[0]->getIn(i)), *b = load(tests[1]->getIn(j));
+        if (a == nullptr || b == nullptr || a == b || a->getParent() != b->getParent()) continue;
+        if (a->getOut()->getSize() != b->getOut()->getSize()) continue;
+        if (a->getIn(0)->getOffset() != b->getIn(0)->getOffset() || a->getIn(1) != b->getIn(1)) continue;
+        if (b->getSeqNum().getOrder() < a->getSeqNum().getOrder()) std::swap(a, b);
+        bool same = true;
+        for (auto between = a->getBasicIter(); same && *between != b; ++between)
+          same = (*between)->code() != CPUI_STORE && !(*between)->isCall();
+        if (!same) continue;
+        data.totalReplace(b->getOut(), a->getOut());
+        data.opDestroy(b);
+        return 1;
+      }
+    }
+    return 0;
+  }
+};
+
 /// Keeps the merges of a block (MULTIEQUAL) in front of its other operations.
 ///
 /// The solver of the stack pointer turns a merge into an addition where it stands. The other merges
@@ -333,13 +387,14 @@ public:
     : SleighArchitecture("binspec", id, err), pending(new MemoryImage()), image(pending.get())
   {
     extra_pool_rules.push_back(new RuleSplitBound("base"));
+    extra_pool_rules.push_back(new RuleOneLoad("base"));
   }
 
   string getDescription(void) const override { return archid; }
   void nameFunction(const Address &addr, string &name) const override
   {
     ostringstream s;
-    s << "fn_" << hex << AddrSpace::addressToByte(addr.getOffset(), addr.getSpace()->getWordSize());
+    s << "fn_" << hex << addr.getOffset();
     name = s.str();
   }
 
@@ -431,6 +486,9 @@ public:
   std::vector<uintb> branch, cbranch, calls;
   std::vector<VarnodeData> indirect;
   bool falls = true, ret = false, callind = false;
+  /// Whether anything so far wrote to memory or to where arguments are passed.
+  bool stored = false, prepared = false;
+  const ProtoModel *model = nullptr;
 
   void reset(void)
   {
@@ -441,9 +499,11 @@ public:
     falls = true;
     ret = callind = false;
   }
-  void dump(const Address &, OpCode opc, VarnodeData *, VarnodeData *vars, int4) override
+  void dump(const Address &, OpCode opc, VarnodeData *out, VarnodeData *vars, int4) override
   {
     bool relative = vars != nullptr && vars[0].space != nullptr && vars[0].space->getType() == IPTR_CONSTANT;
+    if (opc == CPUI_STORE) stored = true;
+    if (out != nullptr && model != nullptr && model->possibleInputParam(Address(out->space, out->offset), out->size)) prepared = true;
     falls = true;
     switch (opc) {
     case CPUI_BRANCH:
@@ -824,16 +884,12 @@ struct Session {
   LineRecorder *recorder = nullptr; // belongs to the printer
   string error;
 
-  Address code(uintb byteAddr) const
-  {
-    AddrSpace *spc = arch->getDefaultCodeSpace();
-    return Address(spc, AddrSpace::byteToAddress(byteAddr, spc->getWordSize()));
-  }
-  uintb bytes(const Address &a) const { return AddrSpace::addressToByte(a.getOffset(), a.getSpace()->getWordSize()); }
+  Address code(uintb addr) const { return Address(arch->getDefaultCodeSpace(), addr); }
+  uintb bytes(const Address &a) const { return a.getOffset(); }
   Scope *global(void) const { return arch->symboltab->getGlobalScope(); }
 
   std::map<uintb, uint4> modes;             // the instruction set of functions, 1 for Thumb
-  std::map<uintb, string> fixups, declared; // by word address of the function
+  std::map<uintb, string> fixups, declared; // by address of the function
 
   /// How a function of a 16-bit program returns. Its callers have to know: a far return takes the
   /// segment from the stack too, and most functions remove their own parameters.
@@ -1025,7 +1081,7 @@ bool resolveConstAddr(const Varnode *vn, AddrSpace *spc, MemoryImage *img, uintb
     if (sz != 4 && sz != 8) return false;
     uint1 buf[8] = {0};
     try {
-      img->loadFill(buf, sz, Address(spc, AddrSpace::byteToAddress(ptrAddr, spc->getWordSize())));
+      img->loadFill(buf, sz, Address(spc, ptrAddr));
     } catch (...) {
       return false;
     }
@@ -1291,7 +1347,7 @@ bool parseFormatArgs(const string &fmt, const FormatSpec &fs, Architecture *arch
 }
 
 typedef void (*EmitFn)(void *ctx, int kind, uint64_t value, const char *text, size_t len);
-enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11, K_LOOKUP = 12, K_RANGE = 13, K_RANGE_END = 14, K_LINE = 15, K_AT = 16 };
+enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11, K_LOOKUP = 12, K_RANGE = 13, K_RANGE_END = 14, K_LINE = 15, K_AT = 16, K_PLACE = 17 };
 
 } // namespace
 
@@ -1361,6 +1417,13 @@ int bs_init(Session *s)
     auto &segs = s->arch->image->segs;
     std::sort(segs.begin(), segs.end(), [](const Segment &a, const Segment &b) { return a.addr < b.addr; });
     s->arch->init(s->store);
+    // Whoever reads the result takes an int to have 32 bits. On processors with a smaller one, the
+    // decompiler would rely on arithmetic that wraps around sooner, and not say so with a cast.
+    struct Open : CastStrategy {
+      static int4 &size(CastStrategy &c) { return c.*(&Open::promoteSize); }
+    };
+    int4 &size = Open::size(*s->arch->print->getCastStrategy());
+    size = std::max(size, 4);
     s->arch->readonlypropagate = true;
     PrintLanguage *p = s->arch->print;
     if (s->locate) {
@@ -1398,7 +1461,7 @@ int bs_set_ending(Session *s, uint64_t addr, int is_far, int removes)
 int bs_address_ok(Session *s, uint64_t addr)
 {
   AddrSpace *spc = s->arch->getDefaultCodeSpace();
-  return AddrSpace::byteToAddress(addr, spc->getWordSize()) <= spc->getHighest();
+  return addr <= spc->getHighest();
 }
 
 int bs_add_function(Session *s, uint64_t addr, int noreturn, const char *fixup)
@@ -1585,7 +1648,8 @@ int bs_add_global(Session *s, uint64_t addr, const char *name, const char *type_
     Datatype *dt = resolveType(s->arch.get(), type_str);
     if (dt == nullptr || dt->getSize() <= 0 || dt->isIncomplete()) return;
     AddrSpace *spc = s->arch->getDefaultDataSpace();
-    Address a(spc, AddrSpace::byteToAddress(addr, spc->getWordSize()));
+    if (addr > spc->getHighest()) return;
+    Address a(spc, addr);
     if (s->global()->findAddr(a, Address()) != nullptr) return;
     SymbolEntry *entry = s->global()->addSymbol(name, dt, a, Address());
     if (entry != nullptr && entry->getSymbol() != nullptr) {
@@ -1642,6 +1706,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     const Translate *trans = arch->translate;
     AddrSpace *spc = entry.getSpace();
     FlowScan scan;
+    scan.model = arch->defaultfp;
     std::map<uintb, int4> seen;
     std::vector<uintb> work{entry.getOffset()};
     std::vector<uintb> tails, indirects;
@@ -1732,7 +1797,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           if (f != s->functions.end() && f->second) stops = true;
         }
         if (!scan.falls || stops) break;
-        pc += len / spc->getWordSize();
+        pc += len;
       }
     }
     };
@@ -1983,8 +2048,17 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     for (const string &n : names) {
       vector<Symbol *> found;
       s->global()->queryByName(n, found);
-      for (const Symbol *sym : found)
-        if (dynamic_cast<const FunctionSymbol *>(sym) == nullptr && dynamic_cast<const LabSymbol *>(sym) == nullptr) printer->docSingleGlobal(sym);
+      for (const Symbol *sym : found) {
+        if (dynamic_cast<const FunctionSymbol *>(sym) != nullptr || dynamic_cast<const LabSymbol *>(sym) != nullptr) continue;
+        printer->docSingleGlobal(sym);
+        // Small processors keep variables in memories of their own, where the same address means
+        // something else than in the program.
+        const MapEntry *entry = dynamic_cast<const MapEntry *>(sym->getFirstWholeMap());
+        if (entry == nullptr || entry->getAddr().getSpace() == arch->getDefaultCodeSpace()) continue;
+        const AddrSpace *home = entry->getAddr().getSpace();
+        if (home->getType() == IPTR_PROCESSOR)
+          emit(ctx, K_PLACE, AddrSpace::byteToAddress(entry->getAddr().getOffset(), home->getWordSize()), n.data(), n.size());
+      }
     }
     text = globals.str();
     emit(ctx, K_GLOBALS, 0, text.data(), text.size());
@@ -2023,11 +2097,13 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       if ((*o)->getHaltType() & (PcodeOp::badinstruction | PcodeOp::unimplemented)) damaged = true;
     }
     if (!returns && !damaged) emit(ctx, K_NORETURN, 1, "", 0);
-    if (!anyBranch && tails.size() == 1 && direct == 1 && indirect == 0 && seen.size() <= 8) emit(ctx, K_THUNK, 1, "", 0);
+    // One that passes on other arguments than it got is a function of its own. Stubs on PowerPC store r2.
+    bool passes = !scan.prepared && (!scan.stored || arch->family == MemoryArchitecture::POWERPC);
+    if (!anyBranch && tails.size() == 1 && direct == 1 && indirect == 0 && seen.size() <= 8 && passes) emit(ctx, K_THUNK, 1, "", 0);
     uintb end = entry.getOffset();
     // Contiguous extent from the entry; out-of-line parts do not count towards the size.
     for (auto it = seen.find(end); it != seen.end() && it->first <= end + 16; ++it)
-      end = std::max<uintb>(end, it->first + it->second / spc->getWordSize());
+      end = std::max<uintb>(end, it->first + it->second);
     for (uintb t : jumps)
       if (t < entry.getOffset() || t >= end) emit(ctx, K_JUMP, s->bytes(Address(spc, t)), "", 0);
     if (s->locate) {
@@ -2039,7 +2115,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         emit(ctx, K_RANGE_END, s->bytes(Address(spc, to)), "", 0);
       };
       for (const auto &i : seen) {
-        uintb stop = i.first + i.second / spc->getWordSize();
+        uintb stop = i.first + i.second;
         if (i.first > to || to == 0) {
           piece();
           from = i.first;

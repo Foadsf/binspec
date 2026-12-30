@@ -1364,7 +1364,7 @@ pub fn render(m: &Model) -> String {
 
     if let Some(d) = &m.data {
         blob(m, d, &mut o);
-    } else if !m.members.is_empty() || m.kind == "archive" {
+    } else if m.functions.is_empty() && (!m.members.is_empty() || m.kind == "archive") {
         let _ = writeln!(o, "    part def Member {{ attribute bytes : Integer; }}\n    part archive {{");
         let mut n = Names::default();
         n.used.extend(["self", "that"].map(String::from));

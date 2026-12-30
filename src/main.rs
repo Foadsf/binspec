@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, profile, redact, resources, sha256, specs, stats, system, unpack, whereis};
+use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, profile, pyinstaller, redact, resources, sha256, specs, stats, system, unpack, whereis};
 use clap::{Parser, ValueEnum};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ struct Cli {
     #[arg(long, value_name = "ARCH")]
     slice: Option<String>,
 
-    /// Object file to pick from a static library
+    /// Object file to pick from a static library, or file to pick from a program packed by PyInstaller
     #[arg(long, value_name = "NAME")]
     member: Option<String>,
 
@@ -151,8 +151,9 @@ struct Cli {
     #[arg(long)]
     mcp: bool,
 
-    /// Only write what a compressed setup file (CALC.EX_) contains to a file
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["output", "output_dir", "diff", "links", "places", "data", "bottlenecks", "profile"])]
+    /// Only write what a compressed setup file (CALC.EX_) contains to a file, or what PyInstaller packed
+    /// into a program to a directory
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["output", "output_dir", "diff", "links", "places", "data", "bottlenecks", "profile"])]
     unpack: Option<PathBuf>,
 
     /// Only write the icons, pointers, bitmaps, texts and other resources of a Windows program to a directory
@@ -226,6 +227,8 @@ enum Format {
 
 #[derive(ValueEnum, Clone, Copy, PartialEq)]
 enum Detail {
+    /// Headers, sections, imports, exports, resources and protection flags; nothing is decompiled
+    Structure,
     /// Structure, interfaces, types and call graph, without function bodies
     Interface,
     /// Everything, including the algorithm of every function
@@ -296,13 +299,20 @@ fn run() -> Result<()> {
         r
     };
     if let (Some(to), Some(from)) = (&cli.unpack, &cli.binary) {
-        let data = std::fs::read(from).with_context(|| format!("cannot read '{}'", from.display()))?;
-        let u = unpack::unpack(&data)?.with_context(|| format!("'{}' is not a compressed setup file", from.display()))?;
+        let data = read_file(from)?;
+        if let Some(p) = pyinstaller::find(&data) {
+            let n = p.write(to)?;
+            if !cli.quiet {
+                eprintln!("{n} files written to '{}'", to.display());
+            }
+            return Ok(());
+        }
+        let u = unpack::unpack(&data)?.with_context(|| format!("'{}' is neither a compressed setup file nor packed by PyInstaller", from.display()))?;
         return std::fs::write(to, &u.data).with_context(|| format!("cannot write '{}'", to.display()));
     }
     if let (Some(to), Some(from)) = (&cli.resources, &cli.binary) {
-        let data = std::fs::read(from).with_context(|| format!("cannot read '{}'", from.display()))?;
-        let (data, _) = unpack::open(&data)?;
+        let data = read_file(from)?;
+        let (data, _) = unpack::open(&data, cli.member.as_deref())?;
         if resources::export(&data, to)? == 0 {
             anyhow::bail!("'{}' has no resources", from.display());
         }
@@ -337,8 +347,9 @@ fn run() -> Result<()> {
         }
     };
     let bottlenecks = cli.bottlenecks || samples.is_some();
-    if bottlenecks && cli.detail == Detail::Interface {
-        anyhow::bail!("--detail interface leaves out the algorithms, which --bottlenecks and --profile are about");
+    if bottlenecks && cli.detail != Detail::Algorithm {
+        let detail = if cli.detail == Detail::Structure { "structure" } else { "interface" };
+        anyhow::bail!("--detail {detail} leaves out the algorithms, which --bottlenecks and --profile are about");
     }
     let locate = !cli.places.is_empty() || bottlenecks;
     let path = cli.binary.unwrap();
@@ -348,7 +359,7 @@ fn run() -> Result<()> {
     let cache_dir = cli.cache_dir.clone().or_else(|| cli.cache.then(cache::default_dir).flatten());
     let text = |p: &Path| p.to_str().map(String::from).context("the path is not valid Unicode");
     let build_model = |bin: &Path, pdb: Option<&Path>, dsym: Option<&Path>| -> Result<ir::Model> {
-        let data = std::fs::read(bin).with_context(|| format!("cannot read '{}'", bin.display()))?;
+        let data = read_file(bin)?;
         let full = std::path::absolute(bin)?;
         let bin_sha = sha256(&data);
         let cache_key = cache_dir.as_ref().map(|_| {
@@ -363,9 +374,9 @@ fn run() -> Result<()> {
                 slice: cli.slice.as_deref(),
                 member: cli.member.as_deref(),
                 max_insns: cli.max_instructions,
-                max_functions: cli.max_functions,
+                max_functions: if cli.detail == Detail::Structure { 0 } else { cli.max_functions },
                 only: &cli.functions,
-                interface_only: cli.detail == Detail::Interface,
+                interface_only: cli.detail != Detail::Algorithm,
                 data_only: cli.data,
                 skip_runtime: cli.skip_runtime,
                 scan_prologues: cli.scan_prologues,
@@ -403,9 +414,9 @@ fn run() -> Result<()> {
             },
             jobs,
             timeout,
-            max_functions: cli.max_functions,
+            max_functions: if cli.detail == Detail::Structure { 0 } else { cli.max_functions },
             only: cli.functions.clone(),
-            interface_only: cli.detail == Detail::Interface,
+            interface_only: cli.detail != Detail::Algorithm,
             data_only: cli.data,
             skip_runtime: cli.skip_runtime,
             bundle: cli.bundle,
@@ -436,8 +447,8 @@ fn run() -> Result<()> {
     };
     let model = build_model(&path, cli.pdb.as_deref(), cli.dsym.as_deref())?;
     if locate {
-        let data = std::fs::read(&path).with_context(|| format!("cannot read '{}'", path.display()))?;
-        let (data, _) = unpack::open(&data)?;
+        let data = read_file(&path)?;
+        let (data, _) = unpack::open(&data, cli.member.as_deref())?;
         let file = whereis::File {
             data: &data,
             path: &text(&path)?,
@@ -558,6 +569,13 @@ fn run() -> Result<()> {
         Some(p) => write_file(&p, &out),
         None => print(&out),
     })
+}
+
+/// The file at `path`. Windows says "access denied" about a folder, which sends people looking for
+/// permissions.
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    anyhow::ensure!(!path.is_dir(), "'{}' is a folder; binspec reads one file at a time", path.display());
+    std::fs::read(path).with_context(|| format!("cannot read '{}'", path.display()))
 }
 
 fn main() -> ExitCode {

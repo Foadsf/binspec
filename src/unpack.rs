@@ -19,9 +19,19 @@ pub struct Unpacked {
     pub name: Option<String>,
 }
 
-/// The file itself, or what is packed in it, together with a remark for the reader.
-pub fn open(data: &[u8]) -> Result<(Cow<'_, [u8]>, Option<String>)> {
-    let Some(u) = unpack(data)? else { return Ok((Cow::Borrowed(data), None)) };
+/// The file itself, or what is packed in it, together with a remark for the reader. `member`: which of
+/// several packed files.
+pub fn open<'a>(data: &'a [u8], member: Option<&str>) -> Result<(Cow<'a, [u8]>, Option<String>)> {
+    let Some(u) = unpack(data)? else {
+        return Ok(match (crate::pyinstaller::find(data), member) {
+            (Some(p), Some(name)) => (Cow::Owned(p.member(name)?), Some(format!("'{name}' from a program packed by PyInstaller"))),
+            (Some(p), None) => (Cow::Borrowed(data), Some(p.note())),
+            (None, _) if data.starts_with(b"\x7fELF") && data.get(8..11).is_some_and(|m| matches!(m, b"AI\x01" | b"AI\x02")) => {
+                (Cow::Borrowed(data), Some("an AppImage: this describes the part that starts it; run it with --appimage-extract to get the program inside".into()))
+            }
+            _ => (Cow::Borrowed(data), None),
+        });
+    };
     let name = u.name.map(|n| format!(", original name {n}")).unwrap_or_default();
     let note = format!("compressed setup file ({}{name}); unpacked from {} to {} bytes, which this describes", u.method, data.len(), u.data.len());
     Ok((Cow::Owned(u.data), Some(note)))

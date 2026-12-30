@@ -129,6 +129,8 @@ pub fn render_model(m: &Model) -> String {
                 "BSSEC003" => "BSSEC003",
                 "BSSEC004" => "BSSEC004",
                 "BSSEC005" => "BSSEC005",
+                "BSSEC007" => "BSSEC007",
+                "BSSEC008" => "BSSEC008",
                 _ => "BSSEC006",
             };
             let lvl: &'static str = match sf.severity.as_str() {
@@ -167,6 +169,8 @@ pub fn render_model(m: &Model) -> String {
                         rule("BSSEC004", "HardcodedSecret", "Credential or API token pattern detected in binary strings."),
                         rule("BSSEC005", "WritableExecutableSection", "Binary contains a writable and executable (RWX) section."),
                         rule("BSSEC006", "MissingBinaryHardening", "Binary lacks standard exploit mitigation (NX/DEP or PIE/ASLR)."),
+                        rule("BSSEC007", "UncheckedAllocation", "Memory is used without checking whether there was any left."),
+                        rule("BSSEC008", "ReplaceableFunctions", "A library calls its own functions by name, so others can replace them."),
                     ],
                 },
             },

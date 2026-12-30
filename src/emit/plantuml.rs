@@ -178,7 +178,7 @@ pub fn render(m: &Model) -> String {
         let _ = writeln!(o, "}}\n@enduml");
         return o;
     }
-    if m.kind == "archive" {
+    if m.kind == "archive" && m.functions.is_empty() {
         let _ = writeln!(o, "package \"archive\" {{");
         for (i, x) in m.members.iter().enumerate() {
             let _ = writeln!(o, "  artifact \"{}\\n{} bytes\" as a{i}", text(&x.name), x.size);

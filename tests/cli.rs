@@ -229,6 +229,94 @@ fn arm_and_thumb_code_are_told_apart() {
     }
 }
 
+/// Processors that count program memory in words are told addresses in bytes all the same.
+#[test]
+fn avr_code_is_read_instruction_by_instruction() {
+    // add r24, r25; ret
+    let short = temporary("avr_short", &[0x89, 0x0f, 0x08, 0x95]);
+    let m = json(&short, &["--arch", "avr"]);
+    let f = &m["functions"][0];
+    assert_eq!((&f["recovery"], &f["instructions"], &f["size"]), (&"complete".into(), &2.into(), &4.into()), "{f}");
+    // ldi r24, 5; rcall 0xa; sts 0x100, r24; ret; and at 0xa: add r24, r24; ret
+    let code = [0x85, 0xe0, 0x03, 0xd0, 0x80, 0x93, 0x00, 0x01, 0x08, 0x95, 0x88, 0x0f, 0x08, 0x95];
+    for (base, first, second) in [("0", "0x0", "0xa"), ("0x200", "0x200", "0x20a")] {
+        let m = json(&temporary("avr_call", &code), &["--arch", "avr", "--base", base]);
+        let functions = m["functions"].as_array().unwrap();
+        let found: Vec<_> = functions.iter().map(|f| (f["address"].as_str().unwrap(), f["size"].as_u64().unwrap(), f["recovery"].as_str().unwrap())).collect();
+        assert_eq!(found, [(first, 10, "complete"), (second, 4, "complete")]);
+        assert_eq!(functions[0]["calls"], serde_json::json!([functions[1]["name"]]));
+        let global = m["globals"].as_array().unwrap().iter().find(|g| g["name"].as_str().unwrap().ends_with("0100")).unwrap();
+        assert_eq!(global["address"], "0x100", "{global}");
+    }
+}
+
+/// The names of the memories differ, and so does what an address in them means.
+#[test]
+fn variables_of_small_processors_have_addresses() {
+    // MSP430: add &0x300, &0x302; ret
+    let m = json(&temporary("msp430", &[0x92, 0x52, 0x00, 0x03, 0x02, 0x03, 0x30, 0x41]), &["--arch", "msp430", "--base", "0xc000"]);
+    let mut at: Vec<&str> = m["globals"].as_array().unwrap().iter().map(|g| g["address"].as_str().unwrap()).collect();
+    at.sort_unstable();
+    assert_eq!(at, ["0x300", "0x302"], "{}", m["globals"]);
+    // 8051: mov a, 30h; add a, 31h; mov 40h, a; ret
+    let m = json(&temporary("8051", &[0xe5, 0x30, 0x25, 0x31, 0xf5, 0x40, 0x22]), &["--arch", "8051:BE:16:default"]);
+    for g in m["globals"].as_array().unwrap() {
+        let (name, address) = (g["name"].as_str().unwrap(), g["address"].as_str().unwrap());
+        if name.contains("INTMEM") {
+            assert!(name.ends_with(address.trim_start_matches("0x")), "{g}");
+            assert!(g["initial"].is_null(), "not a place in the program: {g}");
+        }
+    }
+    assert!(m["globals"].as_array().unwrap().iter().filter(|g| ["0x30", "0x31", "0x40"].contains(&g["address"].as_str().unwrap())).count() == 3, "{}", m["globals"]);
+}
+
+/// Small processors calculate with 8 or 16 bits. In C, where an int has 32, that takes a cast.
+#[test]
+fn narrow_arithmetic_wraps_around() {
+    // cmp #1, &0x300; mov sr, &0x31c; ret. The result for 0x8000 is not negative.
+    let code = [0x92, 0x93, 0x00, 0x03, 0x82, 0x42, 0x1c, 0x03, 0x30, 0x41];
+    let c = text(&temporary("msp430_compare", &code), &["--arch", "msp430", "--base", "0xc000", "-f", "c"]);
+    assert!(c.contains("(int16_t)(data_300 + -1) < 0") || c.contains("(int16_t)(data_300 - 1) < 0"), "{c}");
+    // mov a, 28h; inc a; add a, #90; mov 40h, a; mov 42h, psw; ret. For 255 there is no carry.
+    let code = [0xe5, 0x28, 0x04, 0x24, 0x5a, 0xf5, 0x40, 0x85, 0xd0, 0x42, 0x22];
+    let c = text(&temporary("8051_carry", &code), &["--arch", "8051:BE:16:default", "-f", "c"]);
+    assert!(c.contains("165 < (uint8_t)("), "{c}");
+}
+
+/// Programs for Linux are usually of the same kind of file as libraries.
+#[test]
+fn position_independent_programs_are_programs() {
+    let mut file = std::fs::read(fixture("parts.x86_64-linux-gnu.so")).unwrap();
+    assert_eq!(json(&temporary("library", &file), &["--detail", "structure"])["kind"], "shared_library");
+    // Turn one of its program headers into one that names the dynamic linker.
+    let at = |i: usize| 64 + 56 * i;
+    let free = (0..file[56] as usize).find(|i| file[at(*i)..at(*i) + 4] == 0x6474_e551u32.to_le_bytes()).unwrap();
+    file[at(free)..at(free) + 4].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(json(&temporary("program", &file), &["--detail", "structure"])["kind"], "executable");
+    // An AppImage has a mark in a part of the header that is otherwise empty.
+    file[8..11].copy_from_slice(b"AI\x02");
+    assert!(json(&temporary("appimage", &file), &["--detail", "structure"])["diagnostics"].to_string().contains("--appimage-extract"));
+}
+
+/// Compilers for x86 compare with a number in memory in one instruction, which sets two flags.
+#[test]
+fn at_least_is_not_a_test_for_equality() {
+    // comisd xmm0, [rdi+48h]; ja 1f; mov eax, 1; ret; 1: xor eax, eax; ret
+    let code = [0x66, 0x0f, 0x2f, 0x47, 0x48, 0x77, 0x06, 0xb8, 1, 0, 0, 0, 0xc3, 0x31, 0xc0, 0xc3];
+    let file = temporary("at_least", &code);
+    let c = text(&file, &["--arch", "x86_64", "--base", "0x401000", "-f", "c"]);
+    assert!(c.contains("<=") && !c.contains("=="), "{c}");
+    let found = json(&file, &["--arch", "x86_64", "--base", "0x401000", "--bottlenecks"]);
+    assert_eq!(found["findings"], serde_json::json!([]), "{c}");
+}
+
+#[test]
+fn a_folder_is_not_reported_as_forbidden() {
+    let o = run(&std::env::temp_dir(), &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a folder"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
 /// A function that needs too much is reported, and the others are read all the same.
 #[test]
 #[cfg(not(target_vendor = "apple"))]
@@ -305,6 +393,85 @@ fn object_files_are_read_before_linking() {
     assert_eq!(m["kind"], "relocatable_object");
     let main = m["functions"].as_array().unwrap().iter().find(|f| f["name"] == "main").unwrap();
     assert!(main["calls"].to_string().contains("crc32"));
+}
+
+/// The object files in a static library call each other.
+#[test]
+fn static_libraries_are_read_as_a_whole() {
+    let file = fixture("parts.x86_64-linux-gnu.a");
+    let m = json(&file, &[]);
+    assert_eq!((&m["kind"], &m["format"]), (&"archive".into(), &"ar archive".into()));
+    assert_eq!(names(&m["members"]), ["area.o", "volume.o"]);
+    let functions = m["functions"].as_array().unwrap();
+    let find = |name: &str| functions.iter().filter(|f| f["name"] == name).collect::<Vec<_>>();
+    assert_eq!(find("half").len(), 1, "a linker keeps one of the weak definitions");
+    // Its compiler put a copy of `volume` in place of the call.
+    assert_eq!(names_of(&find("half_volume")[0]["calls"])[..2], ["area", "half"]);
+    assert!(names_of(&find("volume")[0]["calls"]).contains(&"area"), "{}", find("volume")[0]);
+    // Short functions that end in a jump to `malloc` or `printf`: the first one passes on something else.
+    assert_eq!(names_of(&find("passed_on")[0]["calls"]), [""; 0]);
+    assert_eq!(names_of(&find("passed_on")[0]["uses"]), ["malloc"]);
+    // Each file has a `twice` of its own.
+    let c = text(&file, &["-f", "c"]);
+    assert!(c.contains("* 2 + 11") && c.contains("* 2 + 13"), "{c}");
+    let mut imports = names(&m["imports"]);
+    imports.sort_unstable();
+    assert_eq!(imports, ["malloc", "printf"]);
+    assert!(names(&m["sections"]).contains(&"volume.o:.text"), "{:?}", names(&m["sections"]));
+    assert!(functions.iter().all(|f| f["recovery"] == "complete"));
+    // One of them alone, as before.
+    let one = json(&file, &["--member", "volume.o"]);
+    assert_eq!(one["kind"], "relocatable_object");
+    assert!(names(&one["imports"]).contains(&"area"));
+    for (format, name) in [("sysml", "rounded"), ("plantuml", "rounded"), ("mermaid", "rounded"), ("html", "rounded"), ("sarif", "unchecked")] {
+        assert!(text(&file, &["-f", format]).contains(name), "{format}");
+    }
+}
+
+#[test]
+fn unchecked_memory_and_replaceable_functions_are_reported() {
+    let findings = |file: &str, args: &[&str]| -> Vec<(String, String)> {
+        let m = json(&fixture(file), args);
+        let list = m["security"]["findings"].as_array().unwrap().clone();
+        list.iter().map(|f| (f["rule_id"].as_str().unwrap().into(), f["function"].as_str().or(f["message"].as_str()).unwrap().into())).collect()
+    };
+    let of = |found: &[(String, String)], rule: &str| found.iter().filter(|f| f.0 == rule).map(|f| f.1.clone()).collect::<Vec<_>>();
+    let found = findings("parts.x86_64-linux-gnu.a", &[]);
+    assert_eq!(of(&found, "BSSEC007"), ["unchecked"]);
+    assert_eq!(of(&found, "BSSEC008"), [""; 0]);
+    let found = findings("parts.x86_64-linux-gnu.so", &[]);
+    assert_eq!(of(&found, "BSSEC001"), ["show_with"]);
+    assert_eq!(of(&found, "BSSEC007"), ["unchecked"]);
+    let replaceable = of(&found, "BSSEC008");
+    assert!(replaceable.len() == 1 && replaceable[0].contains("area") && !replaceable[0].contains("malloc"), "{replaceable:?}");
+}
+
+/// The same source gives other digits on processors that round once where others do it twice.
+#[test]
+fn fused_arithmetic_is_reported_once() {
+    // fmadd d0, d0, d1, d2; ret; and the same again
+    let code: Vec<u8> = [0x1f41_0800u32, 0xd65f_03c0, 0x1f41_0800, 0xd65f_03c0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let file = temporary("fused", &code);
+    let m = json(&file, &["--arch", "aarch64", "--base", "0x1000", "--entry", "0x1000", "--entry", "0x1008", "--bottlenecks"]);
+    let found: Vec<_> = m["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "BSNUM009").collect();
+    assert_eq!(found.len(), 1, "{m}");
+    assert_eq!(found[0]["address"], "0x1000");
+    assert!(found[0]["message"].as_str().unwrap().starts_with("2 instructions in 2 functions"), "{}", found[0]);
+}
+
+/// A look at the headers is a matter of seconds, whatever the size of the program.
+#[test]
+fn structure_alone_decompiles_nothing() {
+    for name in ["sample.x86_64-linux-gnu", "sample.x86_64-windows-gnu", "sample.aarch64-macos", "sample.wasm32-wasi"] {
+        let (all, quick) = (json(&fixture(name), &[]), json(&fixture(name), &["--detail", "structure"]));
+        assert_eq!(quick["functions"], serde_json::json!([]), "{name}");
+        for part in ["kind", "architecture", "sections", "libraries", "entry_points"] {
+            assert_eq!(quick[part], all[part], "{part} of {name}");
+        }
+        assert_eq!(names(&quick["imports"]), names(&all["imports"]), "{name}");
+        assert_eq!(quick["security"]["hardening"], all["security"]["hardening"], "{name}");
+    }
+    assert!(!run(&fixture("sample.x86_64-linux-gnu"), &["--detail", "structure", "--bottlenecks"]).status.success());
 }
 
 #[test]

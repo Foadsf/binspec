@@ -44,6 +44,7 @@ pub const RULES: &[Rule] = &[
     rule("BSNUM006", "Cancellation", P, "note", "use the function that is made for it, see the message"),
     rule("BSNUM007", "NarrowedInBetween", P, "note", "keep the value in between in double"),
     rule("BSNUM008", "WideIntegerToFloat", P, "note", "convert to double, which is exact up to 2^53"),
+    rule("BSNUM009", "FusedMultiplyAdd", P, "note", "where results have to be the same on all computers, compile with -ffp-contract=off"),
 ];
 
 pub fn by_id(id: &str) -> &'static Rule {
@@ -761,6 +762,36 @@ pub fn loop_depths(body: &[Stmt]) -> Vec<usize> {
     out
 }
 
+/// Where `code` multiplies and adds in one instruction, for processors on which compilers do so without being asked.
+pub fn fused(arch: &str, big: bool, code: &[u8]) -> Vec<usize> {
+    let word = |i: usize| {
+        let b: [u8; 4] = code.get(i..i + 4)?.try_into().ok()?;
+        Some(if big && arch == "powerpc64" { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    let (mut found, mut i) = (Vec::new(), 0);
+    while i < code.len() {
+        // RISC-V has instructions of two bytes, which end in anything but 11.
+        if arch.starts_with("riscv") && code[i] & 3 != 3 {
+            i += 2;
+            continue;
+        }
+        let Some(w) = word(i) else { break };
+        let is_one = match arch {
+            // Three operands; vectors; one element of a vector.
+            "aarch64" => w >> 24 == 0x1f || w & 0xbf20_fc00 == 0x0e20_cc00 || w & 0xbf80_b400 == 0x0f80_1000 || w & 0xff80_b400 == 0x5f80_1000,
+            "riscv32" | "riscv64" => matches!(w & 0x7f, 0x43 | 0x47 | 0x4b | 0x4f),
+            // The second one: registers for vectors.
+            "powerpc64" => matches!(w >> 26, 59 | 63) && w >> 1 & 31 >= 28 || w >> 26 == 60 && w >> 3 & 7 == 1,
+            _ => return found,
+        };
+        if is_one {
+            found.push(i);
+        }
+        i += 4;
+    }
+    found
+}
+
 /// Everything the rules find, by address.
 pub fn find(m: &Model) -> Vec<Finding> {
     let sizes: BTreeMap<String, u64> = m.types.iter().map(|t| (t.name.clone(), t.size)).collect();
@@ -811,6 +842,39 @@ pub fn find(m: &Model) -> Vec<Finding> {
             out.push(found);
         }
     }
+    // Nearly every function that calculates has one, so this is said once.
+    let users: Vec<(&Function, &CodeMap)> = m.functions.iter().filter_map(|f| {
+        let i = m.code_map.binary_search_by_key(&f.address, |c| c.function).ok()?;
+        Some((f, &m.code_map[i])).filter(|(_, c)| !c.fused.is_empty())
+    }).collect();
+    if let Some((f, c)) = users.iter().max_by_key(|(f, c)| (c.fused.len(), std::cmp::Reverse(f.address))) {
+        let r = by_id("BSNUM009");
+        let at = c.fused[0];
+        let position = c.statements.iter().rfind(|s| s.0 <= at).map_or(0, |s| s.1);
+        out.push(Finding {
+            rule: r.id,
+            name: r.name,
+            concern: r.concern,
+            severity: r.severity,
+            function: f.name.clone(),
+            demangled: f.demangled.clone(),
+            function_address: f.address,
+            address: at,
+            source: None,
+            statement: statement(&f.body, position).map(simple).unwrap_or_default(),
+            loop_depth: 0,
+            message: format!(
+                "{} instructions in {} functions, most of them in this one, multiply and add with a single rounding; the same source rounds twice on an ordinary x86-64, so the last digits can differ",
+                users.iter().map(|u| u.1.fused.len()).sum::<usize>(),
+                users.len()
+            ),
+            advice: r.advice,
+            statement_total: None,
+            function_total: None,
+            uncertain: false,
+            position,
+        });
+    }
     // Code that several functions share is one place; it belongs to the closest one before it.
     let mut closest: BTreeMap<(u64, &str), u64> = BTreeMap::new();
     for f in out.iter().filter(|f| f.address != f.function_address) {
@@ -845,6 +909,26 @@ mod tests {
     }
 
     const NONE: [&str; 0] = [];
+
+    // The numbers are those of clang.
+    #[test]
+    fn fused_instructions_are_told_apart() {
+        let words = |arch: &str, big: bool, w: &[u32]| {
+            let code: Vec<u8> = w.iter().flat_map(|w| if big { w.to_be_bytes() } else { w.to_le_bytes() }).collect();
+            fused(arch, big, &code)
+        };
+        // fmadd d0, d1, d2, d0; fnmsub s0, s1, s2, s0; fmla v0.2d, v1.2d, v2.2d; fmls v0.4s, v1.4s, v2.s[1]; fmla d0, d1, v2.d[1]
+        assert_eq!(words("aarch64", false, &[0x1f42_0020, 0x1f22_8020, 0x4e62_cc20, 0x4fa2_5020, 0x5fc2_1820]), [0, 4, 8, 12, 16]);
+        // fmul d0, d1, d2; fadd d0, d0, d1; fmul v0.2d, v1.2d, v2.2d; fadd v0.2d, v1.2d, v2.2d; fmul v0.4s, v1.4s, v2.s[1]; ret
+        assert_eq!(words("aarch64", false, &[0x1e62_0820, 0x1e61_2800, 0x6e62_dc20, 0x4e62_d420, 0x4fa2_9020, 0xd65f_03c0]), [0usize; 0]);
+        // c.nop; fmadd.d fa0, fa1, fa2, fa0; fmul.d fa0, fa1, fa2
+        assert_eq!(fused("riscv64", false, &[1, 0, 0x43, 0xf5, 0xc5, 0x52, 0x53, 0xf5, 0xc5, 0x12]), [2]);
+        // fmadd 1, 2, 3, 1; xsmaddadp 1, 2, 3; fmul 1, 2, 3; fadd 1, 1, 2; xsmuldp 1, 2, 3
+        for big in [false, true] {
+            assert_eq!(words("powerpc64", big, &[0xfc22_08fa, 0xf022_1908, 0xfc22_00f2, 0xfc21_102a, 0xf022_1980]), [0, 4]);
+        }
+        assert_eq!(words("x86_64", false, &[0x1f42_0020]), [0usize; 0]);
+    }
 
     #[test]
     fn work_that_a_loop_repeats() {

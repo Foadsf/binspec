@@ -25,6 +25,7 @@ pub mod lower;
 pub mod mcp;
 pub mod profile;
 pub mod protocols;
+pub mod pyinstaller;
 pub mod redact;
 pub mod resources;
 pub mod security;

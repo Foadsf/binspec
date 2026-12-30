@@ -12,6 +12,7 @@ pub mod imperative;
 pub mod markup;
 pub mod ne_rsrc;
 pub mod pe_rsrc;
+mod qt;
 
 use crate::ir::{Model, UiMenuItem, UiModel, UiWidget};
 use std::collections::{BTreeMap, BTreeSet};

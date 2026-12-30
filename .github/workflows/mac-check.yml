@@ -3,8 +3,10 @@ name: mac-check
 # Runs the released file on real Macs. Nothing waits for this: GitHub often has no Mac to give.
 
 on:
-  release:
-    types: [published]
+  # Not "release: published": GitHub starts nothing for what a workflow publishes with its own token.
+  workflow_run:
+    workflows: [release]
+    types: [completed]
   workflow_dispatch:
     inputs:
       run:
@@ -16,6 +18,7 @@ permissions:
 
 jobs:
   run:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     strategy:
       fail-fast: false
       matrix:
@@ -24,11 +27,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with: { ref: '${{ github.event.workflow_run.head_sha }}' }
       - env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ inputs.run }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
-          if [ -n "$RUN" ]; then gh run download "$RUN" -n bin-macos-universal -D dist; else gh release download -p binspec-macos-universal -D dist; fi
+          if [ -n "$RUN" ]; then gh run download "$RUN" -n bin-macos-universal -D dist; else gh release download ${TAG:+"$TAG"} -p binspec-macos-universal -D dist; fi
           chmod +x dist/binspec-macos-universal
           codesign --verify --verbose dist/binspec-macos-universal
           sh scripts/smoke.sh dist/binspec-macos-universal

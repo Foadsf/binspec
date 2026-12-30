@@ -101,6 +101,8 @@ pub struct Program {
     /// Second entry points of functions, for callers that already share the callee's globals.
     pub aliases: BTreeMap<u64, u64>,
     pub notes: Vec<String>,
+    /// The files in a static library, with their sizes.
+    pub members: Vec<(String, usize)>,
     /// Name -> indices in `imports` for O(1) amortized deduplication during loading.
     pub import_index: HashMap<String, Vec<usize>>,
     /// Bytes added to segments because a relocation lies behind what the file holds.
@@ -358,7 +360,10 @@ pub fn load(data: &[u8], specs: &Specs, o: &LoadOptions) -> Result<Loaded> {
         if let Some(m) = o.member {
             bail!("the archive has no member '{m}'");
         }
-        return Ok(Loaded::Archive(members));
+        return Ok(match load_library(&ar, data, &members, specs, o) {
+            Some(p) => Loaded::Program(Box::new(p)),
+            None => Loaded::Archive(members),
+        });
     }
     if let Ok(f) = object::File::parse(data) {
         return Ok(Loaded::Program(Box::new(load_object(&f, data, specs, o)?)));
@@ -372,6 +377,44 @@ pub fn load(data: &[u8], specs: &Specs, o: &LoadOptions) -> Result<Loaded> {
         Some(a) => Ok(Loaded::Program(Box::new(load_raw(data, specs, a, o)?))),
         None => Ok(Loaded::Data),
     }
+}
+
+/// All object files of a static library as one program. `None` if it holds no code to read, or more than
+/// the address space of its processor takes.
+fn load_library(ar: &object::read::archive::ArchiveFile, data: &[u8], members: &[(String, usize)], specs: &Specs, o: &LoadOptions) -> Option<Program> {
+    let mut names = Vec::new();
+    let mut files: Vec<object::File> = Vec::new();
+    let mut others = 0;
+    for m in ar.members().flatten() {
+        let Some(f) = m.data(data).ok().and_then(|d| object::File::parse(d).ok()) else { continue };
+        if f.kind() != ObjectKind::Relocatable || f.format() == BinaryFormat::Wasm {
+            continue;
+        }
+        if files.first().is_some_and(|x| (x.format(), x.architecture(), x.is_little_endian()) != (f.format(), f.architecture(), f.is_little_endian())) {
+            others += 1;
+            continue;
+        }
+        names.push(lossy(m.name()));
+        files.push(f);
+    }
+    let first = files.first()?;
+    let mut p = header(first, data, specs, o).ok()?;
+    p.kind = "archive";
+    p.members = members.to_vec();
+    let (mut p, bases) = link(&files, p, o).ok()?;
+    if others > 0 {
+        p.notes.push(format!("{others} files in this library are for another processor and were left out"));
+    }
+    // Say which file a section is from. Symbol tables and the like have no address to tell them apart.
+    let mut owner = BTreeMap::new();
+    for (name, sections) in names.iter().zip(&bases) {
+        owner.extend(sections.values().map(|a| (*a, name)));
+    }
+    p.sections.retain(|s| owner.contains_key(&s.addr));
+    for s in &mut p.sections {
+        s.name = format!("{}:{}", owner[&s.addr], s.name);
+    }
+    Some(p)
 }
 
 fn pick_slice<'a>(slices: &'a [(String, usize, usize)], want: Option<&str>) -> Option<&'a (String, usize, usize)> {
@@ -483,7 +526,8 @@ fn load_raw(data: &[u8], specs: &Specs, arch: &str, o: &LoadOptions) -> Result<P
     Ok(p)
 }
 
-fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) -> Result<Program> {
+/// What the file says about itself, before its contents are looked at.
+fn header(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) -> Result<Program> {
     let format = f.format();
     let big = !f.is_little_endian();
     let (arch, lang) = language(f.architecture(), big, format);
@@ -500,9 +544,12 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
         .into(),
         kind: match f.kind() {
             ObjectKind::Executable => "executable",
+            ObjectKind::Dynamic if format == BinaryFormat::Elf && is_program(data, big).unwrap_or(false) => "executable",
             ObjectKind::Dynamic => "shared_library",
             ObjectKind::Relocatable => "relocatable_object",
             ObjectKind::Core => "core_dump",
+            // A plug-in for macOS (MH_BUNDLE), such as a Python module.
+            _ if format == BinaryFormat::MachO && data.get(12..16).is_some_and(|k| k[if big { 3 } else { 0 }] == 8) => "shared_library",
             _ => "unknown",
         },
         arch: arch.into(),
@@ -525,9 +572,57 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
     if let Some(l) = &p.language {
         p.compiler = specs.compiler(l, want)?.to_string();
     }
+    Ok(p)
+}
 
-    let relocatable = f.kind() == ObjectKind::Relocatable && format != BinaryFormat::Wasm;
-    let bases = if relocatable { layout_sections(f, &mut p) } else { load_segments(f, &mut p) };
+/// Whether an ELF file of the kind for libraries is a program that can be loaded at any address.
+///
+/// Linkers mark most of them (DF_1_PIE). Otherwise it is one if it asks for the dynamic linker and has no
+/// name for other programs to find it by, as the C library has, which can be started too.
+fn is_program(data: &[u8], big: bool) -> Option<bool> {
+    let n = |at: u64, size: usize| -> Option<u64> {
+        let at = usize::try_from(at).ok()?;
+        let b = data.get(at..at.checked_add(size)?)?;
+        let add = |v: u64, x: &u8| v << 8 | *x as u64;
+        Some(if big { b.iter().fold(0, add) } else { b.iter().rev().fold(0, add) })
+    };
+    let wide = *data.get(4)? == 2;
+    let word = if wide { 8 } else { 4 };
+    let (table, size, count) = if wide { (n(32, 8)?, n(54, 2)?, n(56, 2)?) } else { (n(28, 4)?, n(42, 2)?, n(44, 2)?) };
+    let (mut linker, mut name) = (false, false);
+    for i in 0..count {
+        let at = table.checked_add(i * size)?;
+        match n(at, 4)? {
+            3 => linker = true, // PT_INTERP
+            2 => {
+                // PT_DYNAMIC
+                let (from, length) = if wide { (n(at + 8, 8)?, n(at + 32, 8)?) } else { (n(at + 4, 4)?, n(at + 16, 4)?) };
+                for j in 0..length / (2 * word) {
+                    let entry = from.checked_add(j * 2 * word)?;
+                    match (n(entry, word as usize)?, n(entry + word, word as usize)?) {
+                        (0, _) => break,
+                        (14, _) => name = true,
+                        (0x6fff_fffb, flags) if flags & 0x0800_0000 != 0 => return Some(true),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(linker && !name)
+}
+
+/// The name as the source has it: compilers for macOS put an underscore in front.
+fn clean(f: &object::File, name: &str) -> String {
+    if f.format() == BinaryFormat::MachO { name.strip_prefix('_').unwrap_or(name) } else { name }.to_string()
+}
+
+/// Takes over sections and symbols. `chosen`: for files that are not linked yet, where every global name
+/// is defined. Returns how many functions have a name, and the table of contents on PowerPC.
+fn describe(f: &object::File, p: &mut Program, bases: &BTreeMap<usize, u64>, chosen: Option<&BTreeMap<String, u64>>) -> (usize, Option<u64>) {
+    let relocatable = chosen.is_some();
+    let arch = p.arch.clone();
     for s in f.sections() {
         let name = s.name().unwrap_or("?").to_string();
         if name.is_empty() {
@@ -549,11 +644,8 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
             name,
         });
     }
-    p.sections.sort_by(|a, b| (a.addr, &a.name, a.size).cmp(&(b.addr, &b.name, b.size)));
 
     // Symbols.
-    let macho = format == BinaryFormat::MachO;
-    let clean = |n: &str| if macho { n.strip_prefix('_').unwrap_or(n).to_string() } else { n.to_string() };
     let sym_addr = |s: &object::Symbol| -> u64 {
         match (relocatable, s.section_index()) {
             (true, Some(i)) => {
@@ -563,7 +655,7 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
             _ => s.address(),
         }
     };
-    let opd = f.section_by_name(".opd").filter(|_| arch == "powerpc64" && big).map(|s| (s.address(), s.size()));
+    let opd = descriptors(f, p);
     let mut text_symbols = 0;
     let mut toc = None;
     for s in f.symbols().chain(f.dynamic_symbols()) {
@@ -580,6 +672,9 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
             continue;
         }
         let mut a = sym_addr(&s);
+        if s.is_global() && chosen.and_then(|c| c.get(&clean(f, name))).is_some_and(|c| *c != a) {
+            continue; // the linker keeps one of several equal definitions
+        }
         match name {
             "__global_pointer$" if arch.starts_with("riscv") => p.registers.push(("gp", a)),
             ".TOC." => toc = Some(a),
@@ -597,22 +692,67 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
                     continue; // out-of-line part of another function
                 }
                 text_symbols += 1;
-                p.seed(a, Some(clean(name)), Some(s.size()), "symbol");
+                p.seed(a, Some(clean(f, name)), Some(s.size()), "symbol");
             }
             SymbolKind::Data | SymbolKind::Unknown | SymbolKind::Label if a != 0 => {
                 if matches!(s.section(), SymbolSection::Section(_)) && !p.is_code(a) {
-                    p.objects.entry(a).or_insert((clean(name), s.size()));
+                    p.objects.entry(a).or_insert((clean(f, name), s.size()));
                 }
             }
             _ => {}
         }
     }
-    p.stripped = text_symbols == 0 || f.symbols().next().is_none();
+    (text_symbols, toc)
+}
 
-    if relocatable {
-        relocate_object(f, &mut p, &bases, &clean);
-        return finish(p, o);
+/// Puts object files into one address space and connects them, as a linker would.
+fn link(files: &[object::File], mut p: Program, o: &LoadOptions) -> Result<(Program, Vec<BTreeMap<usize, u64>>)> {
+    let bases: Vec<_> = files.iter().map(|f| layout_sections(f, &mut p)).collect();
+    // A strong definition wins over weak ones, and the first one over those behind it.
+    let mut chosen: BTreeMap<String, u64> = BTreeMap::new();
+    for weak in [false, true] {
+        for (f, b) in files.iter().zip(&bases) {
+            for s in f.symbols().filter(|s| s.is_global() && s.is_definition() && !s.is_common() && s.is_weak() == weak) {
+                if let (Some(a), Ok(n)) = (defined_at(f, b, &s), s.name()) {
+                    chosen.entry(clean(f, n)).or_insert(a);
+                }
+            }
+        }
     }
+    let mut named = 0;
+    for (f, b) in files.iter().zip(&bases) {
+        named += describe(f, &mut p, b, Some(&chosen)).0;
+    }
+    p.sections.sort_by(|a, b| (a.addr, &a.name, a.size).cmp(&(b.addr, &b.name, b.size)));
+    p.stripped = named == 0;
+    relocate_objects(files, &mut p, &bases, &chosen);
+    Ok((finish(p, o)?, bases))
+}
+
+/// Where big-endian 64-bit PowerPC keeps the descriptors that stand for functions: address and size.
+fn descriptors(f: &object::File, p: &Program) -> Option<(u64, u64)> {
+    f.section_by_name(".opd").filter(|_| p.arch == "powerpc64" && p.big).map(|s| (s.address(), s.size()))
+}
+
+/// The address of a symbol in a file that is not linked yet.
+fn defined_at(f: &object::File, bases: &BTreeMap<usize, u64>, s: &object::Symbol) -> Option<u64> {
+    let i = s.section_index()?;
+    Some(bases.get(&i.0)? + s.address().wrapping_sub(f.section_by_index(i).ok()?.address()))
+}
+
+fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) -> Result<Program> {
+    let mut p = header(f, data, specs, o)?;
+    let format = f.format();
+    if f.kind() == ObjectKind::Relocatable && format != BinaryFormat::Wasm {
+        return Ok(link(std::slice::from_ref(f), p, o)?.0);
+    }
+    let bases = load_segments(f, &mut p);
+    let (text_symbols, mut toc) = describe(f, &mut p, &bases, None);
+    p.sections.sort_by(|a, b| (a.addr, &a.name, a.size).cmp(&(b.addr, &b.name, b.size)));
+    p.stripped = text_symbols == 0 || f.symbols().next().is_none();
+    let arch = p.arch.clone();
+    let arch = arch.as_str();
+    let clean = |n: &str| clean(f, n);
 
     // Imports, exports, relocations.
     if let Ok(libs) = f.import_libraries() {
@@ -706,7 +846,7 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
     }
     if f.entry() != 0 {
         let mut e = f.entry();
-        if let Some((oa, on)) = opd {
+        if let Some((oa, on)) = descriptors(f, &p) {
             if e >= oa && e - oa < on {
                 e = p.read(e, 8).unwrap_or(e);
             }
@@ -968,7 +1108,8 @@ fn load_segments(f: &object::File, p: &mut Program) -> BTreeMap<usize, u64> {
 /// Object files are not laid out yet: give every loadable section its own address.
 fn layout_sections(f: &object::File, p: &mut Program) -> BTreeMap<usize, u64> {
     let mut map = BTreeMap::new();
-    let mut next = if p.bits <= 16 { 0x100 } else { 0x10_0000u64 };
+    let first = if p.bits <= 16 { 0x100 } else { 0x10_0000u64 };
+    let mut next = p.segments.last().map_or(first, |s| s.addr + s.size + 16);
     for s in f.sections() {
         use SectionKind::*;
         let loaded = matches!(
@@ -1005,39 +1146,47 @@ fn import(p: &mut Program, library: Option<String>, name: String) -> usize {
     idx
 }
 
-fn relocate_object(
-    f: &object::File,
-    p: &mut Program,
-    bases: &BTreeMap<usize, u64>,
-    clean: &dyn Fn(&str) -> String,
-) {
+/// `chosen`: where global names are defined.
+fn relocate_objects(files: &[object::File], p: &mut Program, bases: &[BTreeMap<usize, u64>], chosen: &BTreeMap<String, u64>) {
+    use object::SymbolIndex;
     // Slots for undefined symbols and GOT entries, in one synthetic segment.
-    let undefined: BTreeMap<object::SymbolIndex, (String, bool)> = f
-        .symbols()
-        .filter(|s| s.is_undefined() || s.is_common())
-        .filter_map(|s| s.name().ok().filter(|n| !n.is_empty()).map(|n| (s.index(), (clean(n), s.kind() == SymbolKind::Data))))
+    let undefined: Vec<BTreeMap<SymbolIndex, (String, bool)>> = files
+        .iter()
+        .map(|f| {
+            f.symbols()
+                .filter(|s| s.is_undefined() || s.is_common())
+                .filter_map(|s| s.name().ok().filter(|n| !n.is_empty()).map(|n| (s.index(), (clean(f, n), s.kind() == SymbolKind::Data))))
+                .filter(|(_, (n, _))| !chosen.contains_key(n))
+                .collect()
+        })
         .collect();
     let top = p.segments.iter().map(|s| s.addr.saturating_add(s.size)).max().unwrap_or(0x10_0000);
     let table = (top | 0xfff).saturating_add(1);
     let ptr = p.ptr().max(2) as u64;
-    let mut slots: BTreeMap<object::SymbolIndex, u64> = BTreeMap::new();
     let mut names: BTreeMap<String, (u64, bool)> = BTreeMap::new();
-    for (i, (n, is_data)) in &undefined {
+    for (n, is_data) in undefined.iter().flat_map(BTreeMap::values) {
         let next = names.len() as u64;
         let entry = names.entry(n.clone()).or_insert((table + next * ptr, *is_data));
         entry.1 |= *is_data;
-        slots.insert(*i, entry.0);
     }
+    // Where a symbol is that one of the files defines.
+    let place = |k: usize, i: SymbolIndex| -> Option<u64> {
+        let (f, y) = (&files[k], files[k].symbol_by_index(i).ok()?);
+        let global = (y.is_undefined() || y.is_global()).then(|| y.name().ok().and_then(|n| chosen.get(&clean(f, n)).copied())).flatten();
+        global.or_else(|| defined_at(f, &bases[k], &y))
+    };
     // Final import addresses must be known before relocating: mirror the scheme of `finish`.
-    let mut got: BTreeMap<object::SymbolIndex, u64> = BTreeMap::new();
+    let mut got: BTreeMap<(usize, SymbolIndex), u64> = BTreeMap::new();
     let mut got_next = table + names.len() as u64 * ptr;
-    let sections: Vec<_> = f.sections().filter(|s| bases.contains_key(&s.index().0)).collect();
-    for s in &sections {
-        for (_, r) in s.relocations() {
-            if let RelocationTarget::Symbol(i) = r.target() {
-                if is_got(&p.arch, &r) && !undefined.contains_key(&i) && !got.contains_key(&i) {
-                    got.insert(i, got_next);
-                    got_next += ptr;
+    let loaded = |k: usize| files[k].sections().filter(move |s| bases[k].contains_key(&s.index().0));
+    for k in 0..files.len() {
+        for s in loaded(k) {
+            for (_, r) in s.relocations() {
+                if let RelocationTarget::Symbol(i) = r.target() {
+                    if is_got(&p.arch, &r) && !undefined[k].contains_key(&i) && !got.contains_key(&(k, i)) {
+                        got.insert((k, i), got_next);
+                        got_next += ptr;
+                    }
                 }
             }
         }
@@ -1054,49 +1203,46 @@ fn relocate_object(
     }
 
     let mut skipped = 0;
-    for s in &sections {
-        let base = bases[&s.index().0];
-        for (off, r) in s.relocations() {
-            let at = base + off;
-            let target = match r.target() {
-                RelocationTarget::Symbol(i) if is_got(&p.arch, &r) => slots.get(&i).or(got.get(&i)).copied(),
-                RelocationTarget::Symbol(i) => match undefined.get(&i) {
-                    Some((n, _)) => ext.get(n).copied(),
-                    None => f.symbol_by_index(i).ok().and_then(|y| {
-                        let si = y.section_index()?;
-                        let sec = f.section_by_index(si).ok()?.address();
-                        Some(bases.get(&si.0)? + y.address().wrapping_sub(sec))
-                    }),
-                },
-                RelocationTarget::Section(i) => bases.get(&i.0).copied(),
-                _ => None,
-            };
-            let done = target.is_some_and(|t| apply(p, at, t, &r));
-            if !done {
-                skipped += 1;
-            }
-        }
-    }
-    for (i, a) in &got {
-        if let Ok(y) = f.symbol_by_index(*i) {
-            if let Some(si) = y.section_index() {
-                if let Some(b) = bases.get(&si.0) {
-                    let sec = f.section_by_index(si).map_or(0, |s| s.address());
-                    p.write(*a, b + y.address().wrapping_sub(sec), ptr as usize);
+    for k in 0..files.len() {
+        for s in loaded(k) {
+            let base = bases[k][&s.index().0];
+            for (off, r) in s.relocations() {
+                let at = base + off;
+                let target = match r.target() {
+                    RelocationTarget::Symbol(i) if is_got(&p.arch, &r) => {
+                        undefined[k].get(&i).map(|(n, _)| names[n].0).or_else(|| got.get(&(k, i)).copied())
+                    }
+                    RelocationTarget::Symbol(i) => match undefined[k].get(&i) {
+                        Some((n, _)) => ext.get(n).copied(),
+                        None => place(k, i),
+                    },
+                    RelocationTarget::Section(i) => bases[k].get(&i.0).copied(),
+                    _ => None,
+                };
+                let done = target.is_some_and(|t| apply(p, at, t, &r));
+                if !done {
+                    skipped += 1;
                 }
             }
         }
     }
-    p.exports = f
-        .symbols()
-        .filter(|s| s.is_global() && s.is_definition() && !s.is_common())
-        .filter_map(|s| {
-            let a = bases.get(&s.section_index()?.0)? + s.address().wrapping_sub(f.section_by_index(s.section_index()?).ok()?.address());
-            Some(Export { name: clean(s.name().ok()?), addr: a, is_code: s.kind() == SymbolKind::Text })
+    for (&(k, i), a) in &got {
+        if let Some(to) = place(k, i) {
+            p.write(*a, to, ptr as usize);
+        }
+    }
+    p.exports = files
+        .iter()
+        .zip(bases)
+        .flat_map(|(f, b)| {
+            f.symbols().filter(|s| s.is_global() && s.is_definition() && !s.is_common()).filter_map(move |s| {
+                let (name, addr) = (clean(f, s.name().ok()?), defined_at(f, b, &s)?);
+                (chosen.get(&name) == Some(&addr)).then(|| Export { name, addr, is_code: s.kind() == SymbolKind::Text })
+            })
         })
         .collect();
     p.exports.sort_by(|a, b| (a.addr, &a.name).cmp(&(b.addr, &b.name)));
-    p.notes.push("relocatable object: section addresses were assigned by binspec".into());
+    p.notes.push("not linked yet: section addresses were assigned by binspec".into());
     if skipped > 0 {
         p.notes.push(format!("{skipped} relocations of unsupported types were not applied"));
     }
