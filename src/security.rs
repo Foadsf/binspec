@@ -202,10 +202,50 @@ fn inspect_pe_hardening(data: &[u8], h: &mut HardeningInfo) {
     h.nx = Some((dll_chars & 0x0100) != 0); // IMAGE_DLLCHARACTERISTICS_NX_COMPAT
     h.cfg = Some((dll_chars & 0x4000) != 0); // IMAGE_DLLCHARACTERISTICS_GUARD_CF
     // With a cookie that no function uses, either none needed it or the program was built without.
+    // Without a cookie, gcc and clang may have protected it the way they do it elsewhere.
     h.stack_canary = match pe_stack_cookie(data, pe_off, magic == 0x20b) {
-        Some(false) => None,
-        found => Some(found.is_some()),
+        Some(true) => Some(true),
+        Some(false) => checks_in_code(data, None).filter(|found| *found),
+        None => checks_in_code(data, None),
     };
+}
+
+/// Whether instructions of the program check its stack, where that can be told.
+fn checks_in_code(data: &[u8], cookie: Option<u64>) -> Option<bool> {
+    use object::{Architecture, Object, ObjectSection, ObjectSegment, SectionKind, SegmentFlags};
+    let f = object::File::parse(data).ok()?;
+    let processor = match f.architecture() {
+        Architecture::X86_64 => crate::guard::Processor::X86_64,
+        Architecture::I386 => crate::guard::Processor::X86,
+        Architecture::Aarch64 if f.is_little_endian() => crate::guard::Processor::Aarch64,
+        _ => return None,
+    };
+    let mut code: Vec<(u64, &[u8])> = f.sections().filter(|s| s.kind() == SectionKind::Text).filter_map(|s| Some((s.address(), s.data().ok()?))).collect();
+    if code.is_empty() {
+        // Without a table of sections, what is loaded as code has to do.
+        let executable = |flags| matches!(flags, SegmentFlags::Elf { p_flags, .. } if p_flags.0 & 1 != 0);
+        code = f.segments().filter(|s| executable(s.flags())).filter_map(|s| Some((s.address(), s.data().ok()?))).collect();
+    }
+    if code.iter().all(|c| c.1.is_empty()) {
+        return None;
+    }
+    crate::guard::is_checked(processor, &code, f.format() == object::BinaryFormat::Elf, cookie)
+}
+
+/// Whether functions of an ELF file that imports no check have one.
+///
+/// Whoever links against a C library in another file needs its name for the check. Where the C
+/// library is part of the file, the name proves nothing: it may be there without any use, or be gone.
+fn elf_stack_check(data: &[u8], imports: bool) -> Option<bool> {
+    use object::{Object, ObjectSymbol};
+    let f = object::File::parse(data).ok();
+    let names = || f.iter().flat_map(|f| f.symbols().chain(f.dynamic_symbols()));
+    let inside = names().any(|s| s.is_definition() && s.name().is_ok_and(|n| n.trim_start_matches('_').starts_with("stack_chk_fail")));
+    let named = f.as_ref().is_some_and(|f| f.symbols().next().is_some());
+    if !inside && (imports || named) {
+        return Some(false);
+    }
+    checks_in_code(data, None)
 }
 
 /// Whether functions of a Windows program check their stack (`/GS`).
@@ -243,7 +283,7 @@ fn pe_stack_cookie(data: &[u8], pe: usize, wide: bool) -> Option<bool> {
         return None;
     }
     if machine != 0x8664 && machine != 0x14c {
-        return Some(true);
+        return Some(checks_in_code(data, Some(cookie)) == Some(true));
     }
     let cookie = cookie.checked_sub(image_base)?;
     Some(sections.iter().filter(|s| s.2 & 0x2000_0000 != 0).any(|(at, code, _)| {
@@ -254,7 +294,10 @@ fn pe_stack_cookie(data: &[u8], pe: usize, wide: bool) -> Option<bool> {
             } else {
                 v == (cookie as u32).wrapping_add(image_base as u32)
             };
-            found && code.get(i + 4..(i + 20).min(code.len())).is_some_and(mixes_stack_pointer)
+            // The start-up code of 32-bit programs protects its list of exception handlers with the
+            // same number, whether functions are protected or not: `xor [ebp-8], eax` comes first.
+            let handlers = !wide && matches!(code.get(i + 4..i + 6), Some([0x31, 0x45]));
+            found && !handlers && code.get(i + 4..(i + 20).min(code.len())).is_some_and(mixes_stack_pointer)
         })
     }))
 }
@@ -517,23 +560,19 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
 
         let has_canary = m.imports.iter().any(|i| {
             let n = i.name.split('@').next().unwrap_or(&i.name).trim_start_matches('_');
-            matches!(n, "stack_chk_fail" | "security_check_cookie" | "security_cookie" | "GSHandlerCheck")
-        }) || m.functions.iter().any(|f| {
-            let n = f.name.trim_start_matches('_');
-            matches!(n, "security_check_cookie" | "stack_chk_fail")
+            matches!(n, "stack_chk_fail" | "stack_chk_fail_local" | "security_check_cookie" | "security_cookie" | "GSHandlerCheck")
         });
-        // Without names, a program that brings its own C library does not say what its checks are
-        // called. On x86-64, the number they compare with is at a fixed place.
-        let nameless = m.format == "ELF" && (m.stripped || m.functions.is_empty()) && m.imports.is_empty();
-        let reads_canary = || m.architecture == "x86_64" && data.windows(9).any(|w| w[..3] == [0x64, 0x48, 0x8b] && w[4..] == [0x25, 0x28, 0, 0, 0]);
-        h.stack_canary = match h.stack_canary {
+        h.stack_canary = match m.format.as_str() {
             _ if has_canary => Some(true),
-            Some(false) if m.format == ".NET PE/CLR" => None, // the runtime guards the stack of managed code
-            Some(found) => Some(found),
-            None if nameless && reads_canary() => Some(true),
-            None if nameless || m.format.contains("PE") => None,
-            None => Some(false),
+            ".NET PE/CLR" => h.stack_canary.filter(|found| *found), // the runtime guards the stack of managed code
+            "PE" => h.stack_canary,
+            "ELF" => elf_stack_check(data, !m.imports.is_empty()),
+            _ => Some(false),
         };
+        // Compressed code shows nothing until it runs.
+        if h.stack_canary == Some(false) && m.diagnostics.iter().any(|d| d.contains("packed")) {
+            h.stack_canary = None;
+        }
 
         let has_fortify = m.imports.iter().any(|i| i.name.ends_with("_chk") || i.name.contains("_chk@"));
         if has_fortify {
@@ -762,6 +801,7 @@ mod tests {
         f[directories - 4] = 16;
         put(&mut f, directories + 80, &0x1000u32.to_le_bytes());
         let section = opt + 0xf0;
+        put(&mut f, section + 8, &0x200u32.to_le_bytes());
         put(&mut f, section + 12, &0x1000u32.to_le_bytes());
         put(&mut f, section + 16, &0x200u32.to_le_bytes());
         put(&mut f, section + 20, &0x400u32.to_le_bytes());
@@ -788,6 +828,8 @@ mod tests {
         // The runtime library only sets the number up.
         wide[11..14].copy_from_slice(&[0x48, 0x3b, 0xc1]);
         assert_eq!(canary(&windows_program(true, 0x3000, &wide)), None);
+        // mov eax, [cookie]; xor [ebp-8], eax; xor eax, ebp: only the list of exception handlers
+        assert_eq!(canary(&windows_program(false, 0x3000, &[0xa1, 0x00, 0x30, 0x40, 0x00, 0x31, 0x45, 0xf8, 0x33, 0xc5])), None);
         // mov eax, [cookie]; xor eax, ebp
         assert_eq!(canary(&windows_program(false, 0x3000, &[0xa1, 0x00, 0x30, 0x40, 0x00, 0x33, 0xc5])), Some(true));
         assert_eq!(canary(&windows_program(false, 0x3000, &[0xa1, 0x04, 0x30, 0x40, 0x00, 0x33, 0xc5])), None);

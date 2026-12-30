@@ -459,6 +459,32 @@ fn fused_arithmetic_is_reported_once() {
     assert!(found[0]["message"].as_str().unwrap().starts_with("2 instructions in 2 functions"), "{}", found[0]);
 }
 
+/// The same program with and without protection of the stack. None of them says so by name.
+#[test]
+fn protection_of_the_stack_is_found_without_names() {
+    let canary = |name: &str| json(&fixture(name), &["--detail", "structure"])["security"]["hardening"]["stack_canary"].clone();
+    let (yes, no, unknown) = (serde_json::json!(true), serde_json::json!(false), Value::Null);
+    for target in ["x86_64-linux-gnu", "i686-linux-gnu", "aarch64-linux-gnu", "x86_64-freebsd", "x86_64-windows-gnu", "aarch64-windows-gnu"] {
+        assert_eq!(canary(&format!("guard.{target}")), yes, "{target}");
+        assert_eq!(canary(&format!("noguard.{target}")), no, "{target}");
+    }
+    // Visual C++ adds the random number to every program, so one that does not use it may not have needed it.
+    for target in ["x86_64-windows-msvc", "x86-windows-msvc"] {
+        assert_eq!(canary(&format!("guard.{target}")), yes, "{target}");
+        assert_eq!(canary(&format!("noguard.{target}")), unknown, "{target}");
+    }
+    // Code for this processor is not searched, and nothing has a name.
+    assert_eq!((canary("guard.riscv64-linux-gnu"), canary("noguard.riscv64-linux-gnu")), (unknown.clone(), unknown));
+    // `__stack_chk_fail` is there, but nothing calls it.
+    assert_eq!(canary("noguard-names.x86_64-linux-gnu"), no);
+    // Compressed code shows nothing until it runs.
+    let packed = [&std::fs::read(fixture("noguard.x86_64-linux-gnu")).unwrap()[..], b"UPX!"].concat();
+    assert_eq!(json(&temporary("packed", &packed), &["--detail", "structure"])["security"]["hardening"]["stack_canary"], Value::Null);
+    // A report for people says it in words.
+    let shown = |name: &str| text(&fixture(name), &["-f", "html"]).contains("Canary <code>unknown</code>");
+    assert!(shown("noguard.riscv64-linux-gnu") && !shown("noguard.x86_64-linux-gnu"));
+}
+
 /// A look at the headers is a matter of seconds, whatever the size of the program.
 #[test]
 fn structure_alone_decompiles_nothing() {

@@ -1,5 +1,9 @@
 Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user interface and UX flows, and algorithms as SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, interactive HTML, SysML v2 JSON-API, UI-XML, Slint, Qt QML, JSON or C-like pseudocode, link multi-binary systems with `--link`, compare two binaries semantically with `--diff`, or connect AI agents over stdio MCP (`--mcp`). Each file below is the complete program: download the one for your computer and run it.
 
+### Not yet released
+
+- **Stack protection** is recognised by its instructions where no name tells of it: in static or stripped programs for x86, x86-64 and arm64, and in Windows programs built with clang, gcc or zig, which v0.10.0 reports as unprotected. A `__stack_chk_fail` that nothing calls, and the start-up code of 32-bit programs of Visual C++, no longer count as protection. The HTML report says `unknown` where it cannot be told, and the [README](https://github.com/Foadsf/binspec#stack-protection) explains the three answers.
+
 ### Highlights in v0.10.0
 
 binspec now reads 16-bit Windows and MS-DOS programs, whole static libraries, programs packed with PyInstaller and user interfaces built with Qt. Programs for ARM, RISC-V, PowerPC and small processors are read far more completely and correctly than in v0.9.1, so expect different specifications for them.

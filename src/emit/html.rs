@@ -506,7 +506,7 @@ pub fn render_model(m: &Model) -> String {
                     flag(h.pie),
                     flag(h.nx),
                     esc(h.relro.as_deref().unwrap_or("n/a")),
-                    flag(h.stack_canary),
+                    h.stack_canary.map_or("unknown", |_| flag(h.stack_canary)),
                     flag(h.cfg),
                     flag(h.fortify)
                 );

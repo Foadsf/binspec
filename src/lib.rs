@@ -17,6 +17,7 @@ pub mod dotnet;
 pub mod emit;
 pub mod engine;
 pub mod firmware;
+pub mod guard;
 pub mod image;
 pub mod ir;
 pub mod jvm;

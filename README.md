@@ -97,9 +97,23 @@ The complete output also has:
 - **UI / UX**: extracts GUI and TUI views, widget trees, bounds, menus, keyboard shortcuts, event handlers, styles, landmarks, and navigation transitions across Win32 PE `.rsrc` (`RT_DIALOG`, `RT_MENU`, `RT_ACCELERATOR`, `RT_HTML`) and the resources of 16-bit Windows programs, binary UI containers (Qt RCC `qres`/zlib, Apple `NIBArchive`, Android APK/binary AXML, WinUI XBF/.NET BAML), embedded declarative UI payloads (GTK/Glade XML, Qt `.ui`, QML, WPF/Avalonia XAML, Interface Builder XIB, HTML5), beside-the-binary bundles (`--bundle`: `AppxManifest.xml`, Electron `resources/app.asar`, `.desktop`, sibling `.ui`/`.qml`), imperative GUI frameworks (Win32, Dear ImGui, GTK, Qt, Nuklear, raygui, FLTK, wxWidgets, SDL/GLFW, egui/iced/Slint/Cocoa), and TUI frameworks (ncurses/PDCurses, ratatui, crossterm, Bubble Tea, ANSI/VT100 escapes, box-drawing panels/dropdowns, nano/pico caret/meta bars, word-key hint bars, SGR-4 menu bars, and keyboard dispatch). Emits canonical UI-XML (`-f ui-xml`), Slint (`-f slint`), Qt QML (`-f qml`), SysML v2 `UserInterface`/`UXFlow`, PlantUML, and an interactive HTML wireframe preview.
 - **Resources and help**: the texts, icons, pointers, bitmaps and version of Windows programs, and the topics, index words and text of Windows help files (`.hlp`). `--resources DIR` writes the pictures as `.ico`, `.cur` and `.bmp`.
 - **Surfaces & Observability**: reports authoritative application fabric (`gui`/`tui`/`cli`/`library`/`firmware`), 3-valued UI observability (`observed`/`partial`/`opaque_runtime`/`none_confirmed` with explicit causes such as WebView2/Chromium hosts, compiled XBF/BAML, or high-entropy packing), CLI UX flags/aliases/siblings, embedded scripting engines (Python, Lua, Tcl, V8/QuickJS/Node, Ruby, Guile, JVM, .NET CLR), plugin loaders/paths, IPC/RPC protocols, and network endpoints (statically or fused from `--ui-capture` and `--har`, or via `scripts/appsurface-fuse.py`). Supports `--redact-secrets` and `--diff --fail-on-breaking`.
-- **Security & Protocols**: audits ELF/PE/Mach-O exploit mitigations (PIE, NX, RELRO, stack canary, CFG, Fortify, RWX sections) and AST-level security sinks (format-string, unbounded buffer copies, command injection, unchecked allocations, hardcoded secrets) and Linux libraries whose own functions another library can replace, as SARIF v2.1.0 (`BSSEC001`..`BSSEC008`) and HTML reports; detects ciphers by their complete tables (AES, SHA-256, CRC32) and, marked as a hint only, by short constants (ChaCha20, MD5/SHA-1), embedded PEM certificates, and embedded Protobuf `FileDescriptorProto` wire schemas.
+- **Security & Protocols**: audits ELF/PE/Mach-O exploit mitigations (PIE, NX, RELRO, stack canary, CFG, Fortify, RWX sections; for the stack canary see [stack protection](#stack-protection)) and AST-level security sinks (format-string, unbounded buffer copies, command injection, unchecked allocations, hardcoded secrets) and Linux libraries whose own functions another library can replace, as SARIF v2.1.0 (`BSSEC001`..`BSSEC008`) and HTML reports; detects ciphers by their complete tables (AES, SHA-256, CRC32) and, marked as a hint only, by short constants (ChaCha20, MD5/SHA-1), embedded PEM certificates, and embedded Protobuf `FileDescriptorProto` wire schemas.
 
 [docs/example](docs/example) has the complete output for [tests/programs/sample.c](tests/programs/sample.c).
+
+### Stack protection
+
+`security.hardening.stack_canary` says whether functions in the file check their stack (`-fstack-protector`, `/GS`):
+
+| JSON | HTML report | Meaning |
+|---|---|---|
+| `true` | enabled | At least one function has such a check. |
+| `false` | disabled | No function has one. |
+| missing | unknown | It cannot be told. |
+
+A program that uses the C library of the system imports `__stack_chk_fail` by name if it has checks. Where no name tells, the instructions are searched for them, on x86, x86-64 and arm64. The answer is unknown for static programs for other processors, for compressed programs, for programs of Visual C++ where nothing uses the cookie that each of them contains, and where a comparison was found but not what has to follow it.
+
+The answer is about the whole file. A static program can be `true` because of its C library alone: the static runtime of Visual C++ (`/MT`) and glibc as Linux distributions build it are protected themselves, whatever the options for the program were.
 
 ## What it reads
 

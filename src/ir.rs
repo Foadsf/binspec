@@ -656,6 +656,8 @@ pub struct HardeningInfo {
     pub nx: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relro: Option<String>,
+    /// Whether functions in the file check their stack, those of a library linked into it included.
+    /// Missing if that cannot be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_canary: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
