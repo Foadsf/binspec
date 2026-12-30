@@ -462,7 +462,8 @@ fn fused_arithmetic_is_reported_once() {
 /// The same program with and without protection of the stack. None of them says so by name.
 #[test]
 fn protection_of_the_stack_is_found_without_names() {
-    let canary = |name: &str| json(&fixture(name), &["--detail", "structure"])["security"]["hardening"]["stack_canary"].clone();
+    let canary_of = |file: &Path| json(file, &["--detail", "structure"])["security"]["hardening"]["stack_canary"].clone();
+    let canary = |name: &str| canary_of(&fixture(name));
     let (yes, no, unknown) = (serde_json::json!(true), serde_json::json!(false), Value::Null);
     for target in ["x86_64-linux-gnu", "i686-linux-gnu", "aarch64-linux-gnu", "x86_64-freebsd", "x86_64-windows-gnu", "aarch64-windows-gnu"] {
         assert_eq!(canary(&format!("guard.{target}")), yes, "{target}");
@@ -479,7 +480,10 @@ fn protection_of_the_stack_is_found_without_names() {
     assert_eq!(canary("noguard-names.x86_64-linux-gnu"), no);
     // Compressed code shows nothing until it runs.
     let packed = [&std::fs::read(fixture("noguard.x86_64-linux-gnu")).unwrap()[..], b"UPX!"].concat();
-    assert_eq!(json(&temporary("packed", &packed), &["--detail", "structure"])["security"]["hardening"]["stack_canary"], Value::Null);
+    assert_eq!(canary_of(&temporary("packed", &packed)), Value::Null);
+    // Unless binspec has unpacked it: this is the way setup disks hold a file, here without compression.
+    let stored = [&b"KWAJ\x88\xf0\x27\xd1\0\0\x0e\0\0\0"[..], &std::fs::read(fixture("noguard.x86_64-linux-gnu")).unwrap()].concat();
+    assert_eq!(canary_of(&temporary("stored", &stored)), no);
     // A report for people says it in words.
     let shown = |name: &str| text(&fixture(name), &["-f", "html"]).contains("Canary <code>unknown</code>");
     assert!(shown("noguard.riscv64-linux-gnu") && !shown("noguard.x86_64-linux-gnu"));

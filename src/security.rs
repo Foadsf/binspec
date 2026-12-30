@@ -569,8 +569,8 @@ pub fn audit(data: &[u8], m: &Model) -> Option<SecurityAudit> {
             "ELF" => elf_stack_check(data, !m.imports.is_empty()),
             _ => Some(false),
         };
-        // Compressed code shows nothing until it runs.
-        if h.stack_canary == Some(false) && m.diagnostics.iter().any(|d| d.contains("packed")) {
+        // Compressed code shows nothing until it runs. What binspec has unpacked itself does.
+        if h.stack_canary == Some(false) && m.diagnostics.iter().any(|d| d.contains("packed with UPX") || d.contains("may be packed")) {
             h.stack_canary = None;
         }
 
