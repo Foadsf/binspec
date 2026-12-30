@@ -114,7 +114,9 @@ class MemoryImage : public LoadImage {
 public:
   std::vector<Segment> segs; // sorted by address
   std::vector<std::pair<uintb, uintb>> constant; // extra read-only ranges
+  std::vector<std::pair<uintb, uintb>> relocs;   // sorted non-overlapping (addr, size) slots holding relocated pointers
   AddrSpace *space = nullptr;
+  uintb shift = 0;
 
   MemoryImage() : LoadImage("binspec") {}
 
@@ -133,7 +135,7 @@ public:
     if (addr.getSpace() != space) throw DataUnavailError("no data for this address space");
     // An Address counts bytes in every space. Only numbers in the program count words, on processors
     // such as the AVR.
-    uintb off = addr.getOffset();
+    uintb off = shift != 0 ? space->wrapOffset(addr.getOffset() - shift) : addr.getOffset();
     bool any = false;
     for (int4 i = 0; i < size; ++i) {
       const Segment *s = find(off + i);
@@ -144,6 +146,33 @@ public:
       if (rel < s->bytes.size()) ptr[i] = s->bytes[rel];
     }
     if (!any) throw DataUnavailError("address is not part of the program");
+    if (shift == 0 || relocs.empty()) return;
+    int4 psz = (int4)space->getAddrSize();
+    if (psz != 4 && psz != 8) return;
+    uintb end = off + (uintb)size, mask = calc_mask(psz);
+    bool big = space->isBigEndian();
+    auto it = std::upper_bound(relocs.begin(), relocs.end(), off, [](uintb o, const std::pair<uintb, uintb> &r) { return o < r.first; });
+    if (it != relocs.begin()) --it;
+    for (; it != relocs.end() && it->first < end; ++it) {
+      uintb rEnd = it->first + it->second;
+      if (rEnd <= off) continue;
+      uintb slot = it->first;
+      if (off > slot) slot += ((off - slot) / (uintb)psz) * (uintb)psz;
+      for (; slot + (uintb)psz <= rEnd && slot < end; slot += (uintb)psz) {
+        if (slot + (uintb)psz <= off) continue;
+        uint1 raw[8] = {0};
+        for (int4 k = 0; k < psz; ++k) {
+          const Segment *s = find(slot + k);
+          if (s != nullptr && slot + k - s->addr < s->bytes.size()) raw[k] = s->bytes[slot + k - s->addr];
+        }
+        uintb v = 0;
+        for (int4 k = 0; k < psz; ++k) v = (v << 8) | raw[big ? k : psz - 1 - k];
+        v = (v + shift) & mask;
+        for (int4 k = 0; k < psz; ++k) raw[big ? psz - 1 - k : k] = (uint1)(v >> (8 * k));
+        uintb lo = std::max(off, slot), hi = std::min(end, slot + (uintb)psz);
+        for (uintb a = lo; a < hi; ++a) ptr[a - off] = raw[a - slot];
+      }
+    }
   }
 
   void getReadonly(RangeList &list) const override
@@ -372,15 +401,42 @@ public:
   }
 };
 
+/// Maps shifted code addresses back to their real context (e.g. ARM `TMode`) without poisoning ContextCache.
+class ShiftedContext : public ContextInternal {
+public:
+  uintb shift = 0;
+  AddrSpace *codeSpace = nullptr;
+
+  const uintm *getContext(const Address &addr) const override
+  {
+    if (shift != 0 && addr.getSpace() == codeSpace)
+      return ContextInternal::getContext(Address(codeSpace, codeSpace->wrapOffset(addr.getOffset() - shift)));
+    return ContextInternal::getContext(addr);
+  }
+  const uintm *getContext(const Address &addr, uintb &first, uintb &last) const override
+  {
+    if (shift != 0 && addr.getSpace() == codeSpace) {
+      uintb f = 0, l = 0;
+      const uintm *res = ContextInternal::getContext(Address(codeSpace, codeSpace->wrapOffset(addr.getOffset() - shift)), f, l);
+      first = 1;
+      last = 0;
+      return res;
+    }
+    return ContextInternal::getContext(addr, first, last);
+  }
+};
+
 class MemoryArchitecture : public SleighArchitecture {
 public:
   RecordingScope *lookups = nullptr;
+  ShiftedContext *shiftedContext = nullptr;
   std::unique_ptr<MemoryImage> pending;
   MemoryImage *image;
   string pspec, cspec;
   std::vector<uint1> sla;
   std::vector<string> truncations;
   std::map<uintb, bool> extSlots; // import slots
+  uintb addrShift = 0;
   enum { OTHER, ARM, POWERPC, RISCV } family = OTHER;
 
   MemoryArchitecture(const string &id, ostream *err)
@@ -414,6 +470,11 @@ protected:
     allacts.resetDefaults(); // the others are made from this one
   }
   void buildLoader(DocumentStorage &) override { loader = pending.release(); }
+  void buildContext(DocumentStorage &) override
+  {
+    shiftedContext = new ShiftedContext();
+    context = shiftedContext;
+  }
   void resolveArchitecture(void) override
   {
     archid = getTarget();
@@ -446,6 +507,7 @@ protected:
   {
     Architecture::postSpecFile();
     image->space = getDefaultCodeSpace();
+    if (shiftedContext != nullptr) shiftedContext->codeSpace = getDefaultCodeSpace();
   }
 };
 
@@ -712,6 +774,294 @@ public:
     }
     write(*out, r);
     if (r.kind == Value::constant && out->space->getType() == IPTR_PROCESSOR && r.base >= 0x1000) constants[Place(out->space, out->offset)].insert(r.base);
+  }
+};
+
+/// Pick a power-of-two address shift D that avoids all loaded segments and preserves SLEIGH unique offsets.
+uintb pickShift(const MemoryImage *img, AddrSpace *spc)
+{
+  if (spc == nullptr || spc->getAddrSize() < 4 || spc->getWordSize() != 1) return 0;
+  static const uintb cands64[] = {0x4000000ULL, 0x10000000ULL, 0x40000000ULL, 0x400000000ULL, 0x40000000000ULL};
+  static const uintb cands32[] = {0x4000000ULL, 0x8000000ULL, 0x10000000ULL, 0x20000000ULL, 0x40000000ULL};
+  const uintb *cands = spc->getAddrSize() >= 8 ? cands64 : cands32;
+  uintb hi = spc->getHighest();
+  for (int i = 0; i < 5; ++i) {
+    uintb d = cands[i];
+    bool ok = true;
+    for (const Segment &a : img->segs) {
+      if (a.addr > hi - d || a.size > hi - (a.addr + d)) { ok = false; break; }
+      uintb s0 = a.addr + d, e0 = s0 + a.size;
+      for (const Segment &b : img->segs) {
+        uintb bEnd = b.size <= hi - b.addr && b.addr + b.size <= hi - 0x20000 ? b.addr + b.size + 0x20000 : hi;
+        if (s0 < bEnd && e0 > b.addr) { ok = false; break; }
+      }
+      if (!ok) break;
+    }
+    if (ok) return d;
+  }
+  return 0;
+}
+
+/// Restores image/context shift and `allowContextSet` on every exit path, including exceptions.
+struct ShiftGuard {
+  MemoryArchitecture *arch;
+  ShiftGuard(MemoryArchitecture *a, uintb d) : arch(a)
+  {
+    arch->image->shift = d;
+    arch->shiftedContext->shift = d;
+    arch->translate->allowContextSet(false);
+  }
+  ~ShiftGuard()
+  {
+    arch->image->shift = 0;
+    arch->shiftedContext->shift = 0;
+    arch->translate->allowContextSet(true);
+  }
+};
+
+struct RawOp {
+  OpCode opc;
+  bool hasOut;
+  VarnodeData out;
+  int4 n;
+  VarnodeData in[3];
+};
+
+class RawCollect : public PcodeEmit {
+public:
+  std::vector<RawOp> ops;
+  void dump(const Address &, OpCode opc, VarnodeData *out, VarnodeData *vars, int4 isize) override
+  {
+    RawOp r{opc, out != nullptr, out != nullptr ? *out : VarnodeData{}, std::min(isize, 3), {}};
+    for (int4 i = 0; i < r.n; ++i) r.in[i] = vars[i];
+    ops.push_back(r);
+  }
+};
+
+/// Differential shifted-address p-code evaluator: decodes each instruction at `pc` and `pc + D`
+/// so values that move by `D` are addresses and values that stay fixed are plain numbers.
+struct AddrScan {
+  struct Val {
+    bool ok = false;
+    uintb a = 0, b = 0;
+    int4 size = 0;
+    bool operator==(const Val &o) const { return ok == o.ok && a == o.a && b == o.b && size == o.size; }
+    bool isNum() const { return ok && a == b; }
+  };
+  typedef std::pair<AddrSpace *, uintb> Place;
+  typedef std::map<Place, Val> Regs;
+
+  MemoryArchitecture *arch;
+  AddrSpace *spc;
+  uintb shift, addrMask, pushedAt = 0;
+  int4 addrSize;
+  bool bigEnd;
+  Val pushed;
+  RawCollect raw0, raw1;
+  std::vector<std::pair<uintb, Val>> uniq;
+  std::set<uintb> addrs, nums;
+
+  AddrScan(MemoryArchitecture *a, uintb d)
+    : arch(a), spc(a->getDefaultCodeSpace()), shift(d), addrMask(calc_mask(spc->getAddrSize())), addrSize((int4)spc->getAddrSize()), bigEnd(spc->isBigEndian())
+  {}
+
+  bool isReg(AddrSpace *s) const { return s != spc && s->getType() == IPTR_PROCESSOR; }
+  bool isAddr(const Val &v) const { return v.ok && v.size >= 4 && (((v.b - v.a) & calc_mask(v.size)) == (shift & calc_mask(v.size))); }
+  bool inImage(uintb v) const
+  {
+    return v != 0 && (arch->image->find(v) != nullptr || (arch->family == MemoryArchitecture::ARM && (v & 1) != 0 && arch->image->find(v - 1) != nullptr));
+  }
+  void noteAddr(uintb v) { if (inImage(v)) addrs.insert(v); }
+  void noteNum(uintb v) { if (inImage(v)) nums.insert(v); }
+
+  Val loadRo(uintb pa, uintb pb, int4 sz) const
+  {
+    if (sz <= 0 || sz > 8 || !isReadonlyAddr(arch->image, pa)) return {};
+    uint1 b0[8] = {0}, b1[8] = {0};
+    try {
+      arch->image->loadFill(b0, sz, Address(spc, pa));
+      ShiftGuard sg(arch, shift);
+      arch->image->loadFill(b1, sz, Address(spc, pb));
+    } catch (const LowlevelError &) {
+      return {};
+    }
+    uintb v0 = 0, v1 = 0;
+    for (int4 k = 0; k < sz; ++k) {
+      int4 idx = bigEnd ? k : sz - 1 - k;
+      v0 = (v0 << 8) | b0[idx];
+      v1 = (v1 << 8) | b1[idx];
+    }
+    // What the loader writes may be an address whose relocation is not known here, so it proves no number.
+    if (v0 == v1 && !arch->image->find(pa)->readonly) return {};
+    return {true, v0, v1, sz};
+  }
+
+  Val readReg(const Regs &regs, const VarnodeData &v) const
+  {
+    if (v.space->getType() == IPTR_INTERNAL) {
+      for (auto it = uniq.rbegin(); it != uniq.rend(); ++it)
+        if (it->first == v.offset && it->second.size == (int4)v.size) return it->second;
+      return {};
+    }
+    auto it = regs.find(Place(v.space, v.offset));
+    if (it != regs.end() && it->second.size == (int4)v.size) return it->second;
+    // Sub-register read inside a wider register (e.g. EAX inside RAX, w0 inside x0).
+    for (auto c = regs.lower_bound(Place(v.space, v.offset >= 16 ? v.offset - 16 : 0)); c != regs.end() && c->first.first == v.space && c->first.second <= v.offset; ++c) {
+      if (c->second.ok && c->second.size <= 8 && c->first.second + (uintb)c->second.size >= v.offset + v.size) {
+        int4 sh = (int4)(bigEnd ? (c->first.second + c->second.size - v.offset - v.size) : (v.offset - c->first.second)) * 8;
+        uintb m = calc_mask(v.size);
+        return {true, (c->second.a >> sh) & m, (c->second.b >> sh) & m, (int4)v.size};
+      }
+    }
+    return {};
+  }
+
+  void writeReg(Regs &regs, const VarnodeData &v, const Val &x)
+  {
+    if (v.space->getType() == IPTR_INTERNAL) {
+      uniq.push_back({v.offset, x});
+      return;
+    }
+    for (auto it = regs.lower_bound(Place(v.space, v.offset >= 16 ? v.offset - 16 : 0)); it != regs.end() && it->first.first == v.space && it->first.second < v.offset + v.size;) {
+      if (it->first.second + (uintb)it->second.size > v.offset) it = regs.erase(it);
+      else ++it;
+    }
+    if (x.ok) regs[Place(v.space, v.offset)] = x;
+  }
+
+  void clobberCall(Regs &regs) const
+  {
+    const ProtoModel *m = arch->defaultfp;
+    for (auto it = regs.begin(); it != regs.end();) {
+      if (m != nullptr && m->hasEffect(Address(it->first.first, it->first.second), it->second.size) == EffectRecord::unaffected) ++it;
+      else it = regs.erase(it);
+    }
+  }
+
+  void evalOps(Regs &regs, const std::vector<RawOp> &ops0, const std::vector<RawOp> &ops1, uintb pc, int4 len, bool &falls)
+  {
+    uniq.clear();
+    bool isCall = false, hasCond = false;
+    for (const RawOp &o : ops0) {
+      if (o.opc == CPUI_CALL || o.opc == CPUI_CALLIND) isCall = true;
+      if (o.opc == CPUI_CBRANCH && o.n > 0 && o.in[0].space->getType() == IPTR_CONSTANT) hasCond = true;
+    }
+    Regs pre = hasCond ? regs : Regs{};
+    auto rd = [&](const RawOp &o0, const RawOp &o1, int4 k) -> Val {
+      if (k >= o0.n) return {};
+      if (o0.in[k].space->getType() == IPTR_CONSTANT && o1.in[k].space->getType() == IPTR_CONSTANT)
+        return {true, o0.in[k].offset, o1.in[k].offset, (int4)o0.in[k].size};
+      if (o0.in[k].space == spc && o1.in[k].space == spc && ((o1.in[k].offset - o0.in[k].offset) & addrMask) == shift)
+        return loadRo(o0.in[k].offset, o1.in[k].offset, (int4)o0.in[k].size);
+      return readReg(regs, o0.in[k]);
+    };
+    for (size_t i = 0; i < ops0.size(); ++i) {
+      const RawOp &o0 = ops0[i], &o1 = ops1[i];
+      if (o0.opc == CPUI_BRANCH || o0.opc == CPUI_CBRANCH) {
+        if (o0.opc == CPUI_BRANCH && o0.n > 0 && o0.in[0].space != arch->getConstantSpace() &&
+            !(o0.in[0].space == spc && o0.in[0].offset == pc + (uintb)len))
+          falls = false;
+        continue;
+      }
+      if (o0.opc == CPUI_BRANCHIND || o0.opc == CPUI_RETURN) { falls = false; continue; }
+      if (o0.opc == CPUI_CALL || o0.opc == CPUI_CALLIND) {
+        uintb tgt = (o0.opc == CPUI_CALL && o0.n > 0 && o0.in[0].space == spc) ? o0.in[0].offset : 0;
+        if (tgt != 0 && tgt == pc + (uintb)len) continue; // `call next; pop reg`
+        clobberCall(regs);
+        pushedAt = 0; // by the time the next instruction runs, the callee has taken it off the stack
+        continue;
+      }
+      if (o0.opc == CPUI_STORE && o0.n >= 3) {
+        Val val = rd(o0, o1, 2);
+        if (isAddr(val) && val.a == pc + (uintb)len) { pushed = val; pushedAt = pc + (uintb)len; }
+        continue;
+      }
+      if (!o0.hasOut) continue;
+      Val r;
+      int4 osz = (int4)o0.out.size;
+      uintb omask = calc_mask(osz);
+      Val va = o0.opc == CPUI_LOAD ? Val{} : rd(o0, o1, 0);
+      Val vb = o0.n > 1 ? rd(o0, o1, 1) : Val{};
+      if (o0.opc == CPUI_LOAD && o0.n >= 2) {
+        if (pc == pushedAt && pushed.size == osz) { r = pushed; pushedAt = 0; }
+        else if (isAddr(vb)) r = loadRo(vb.a, vb.b, osz);
+      } else if (o0.opc == CPUI_COPY) {
+        r = va;
+      } else if (o0.opc == CPUI_INT_ZEXT && va.ok) {
+        uintb m0 = calc_mask(o0.in[0].size);
+        r = {true, (va.a & m0) & omask, (va.b & m0) & omask, osz};
+      } else if (o0.opc == CPUI_INT_SEXT && va.ok) {
+        r = {true, sign_extend(va.a, o0.in[0].size, osz) & omask, sign_extend(va.b, o0.in[0].size, osz) & omask, osz};
+      } else if (o0.opc == CPUI_SUBPIECE && va.ok && vb.isNum()) {
+        uintb sh = vb.a * 8;
+        r = sh < 64 ? Val{true, (va.a >> sh) & omask, (va.b >> sh) & omask, osz} : Val{true, 0, 0, osz};
+      } else if ((o0.opc == CPUI_INT_XOR || o0.opc == CPUI_INT_SUB) && o0.n >= 2 && o0.in[0].space == o0.in[1].space && o0.in[0].offset == o0.in[1].offset && o0.in[0].size == o0.in[1].size) {
+        r = {true, 0, 0, osz};
+      } else if (va.ok && vb.ok) {
+        switch (o0.opc) {
+        case CPUI_INT_ADD: r = {true, (va.a + vb.a) & omask, (va.b + vb.b) & omask, osz}; break;
+        case CPUI_INT_SUB: r = {true, (va.a - vb.a) & omask, (va.b - vb.b) & omask, osz}; break;
+        case CPUI_INT_OR:  r = {true, (va.a | vb.a) & omask, (va.b | vb.b) & omask, osz}; break;
+        case CPUI_INT_AND: r = {true, (va.a & vb.a) & omask, (va.b & vb.b) & omask, osz}; break;
+        case CPUI_INT_XOR: r = {true, (va.a ^ vb.a) & omask, (va.b ^ vb.b) & omask, osz}; break;
+        case CPUI_INT_LEFT: if (vb.a < 64 && vb.b < 64) r = {true, (va.a << vb.a) & omask, (va.b << vb.b) & omask, osz}; break;
+        case CPUI_INT_RIGHT: if (vb.a < 64 && vb.b < 64) { uintb m0 = calc_mask(o0.in[0].size); r = {true, ((va.a & m0) >> vb.a) & omask, ((va.b & m0) >> vb.b) & omask, osz}; } break;
+        default: break;
+        }
+      } else if (!isCall) {
+        switch (o0.opc) {
+        case CPUI_INT_ADD: case CPUI_INT_SUB: case CPUI_INT_OR: case CPUI_INT_AND: case CPUI_INT_XOR: case CPUI_INT_MULT:
+        case CPUI_INT_EQUAL: case CPUI_INT_NOTEQUAL: case CPUI_INT_LESS: case CPUI_INT_SLESS: case CPUI_INT_LESSEQUAL: case CPUI_INT_SLESSEQUAL:
+          if (!va.ok && vb.isNum()) noteNum(vb.a);
+          if (!vb.ok && va.isNum()) noteNum(va.a);
+          break;
+        default: break;
+        }
+      }
+      if (o0.out.space != spc) writeReg(regs, o0.out, r);
+      if (!isCall && (isReg(o0.out.space) || o0.out.space == spc)) {
+        if (isAddr(r)) noteAddr(r.a);
+        else if (r.isNum()) noteNum(r.a);
+      }
+    }
+    if (hasCond) {
+      for (auto it = regs.begin(); it != regs.end();) {
+        auto s = pre.find(it->first);
+        if (s == pre.end() || !(s->second == it->second)) it = regs.erase(it);
+        else ++it;
+      }
+    }
+  }
+
+  void run(const Address &entry, const std::map<uintb, int4> &seen, const std::set<uintb> &targets)
+  {
+    Regs init;
+    for (const TrackedContext &tc : arch->context->getTrackedSet(entry)) {
+      if ((int4)tc.loc.size == addrSize && tc.loc.space->getType() == IPTR_PROCESSOR && (tc.val != 0 || arch->image->find(0) != nullptr))
+        init[Place(tc.loc.space, tc.loc.offset)] = {true, tc.val, (tc.val + shift) & addrMask, addrSize};
+    }
+    Regs regs = init;
+    uintb prevEnd = 0;
+    for (const auto &kv : seen) {
+      uintb pc = kv.first;
+      if (pc != prevEnd || targets.count(pc) != 0) { regs = init; pushedAt = 0; }
+      raw1.ops.clear();
+      raw0.ops.clear();
+      bool ok = true;
+      try {
+        // In this order: it leaves the context of `pc` (such as ARM's TMode) in SLEIGH's cache for the shifted one.
+        arch->translate->oneInstruction(raw0, Address(spc, pc));
+        ShiftGuard sg(arch, shift);
+        arch->translate->oneInstruction(raw1, Address(spc, spc->wrapOffset(pc + shift)));
+      } catch (const LowlevelError &) { ok = false; }
+      bool falls = true;
+      if (ok && raw0.ops.size() == raw1.ops.size()) {
+        bool same = true;
+        for (size_t i = 0; same && i < raw0.ops.size(); ++i) same = raw0.ops[i].opc == raw1.ops[i].opc;
+        if (same) evalOps(regs, raw0.ops, raw1.ops, pc, kv.second, falls);
+      }
+      prevEnd = falls ? pc + (uintb)kv.second : 0;
+    }
   }
 };
 
@@ -1347,7 +1697,7 @@ bool parseFormatArgs(const string &fmt, const FormatSpec &fs, Architecture *arch
 }
 
 typedef void (*EmitFn)(void *ctx, int kind, uint64_t value, const char *text, size_t len);
-enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11, K_LOOKUP = 12, K_RANGE = 13, K_RANGE_END = 14, K_LINE = 15, K_AT = 16, K_PLACE = 17 };
+enum Kind { K_CODE = 0, K_WARNING = 1, K_CALL = 2, K_NORETURN = 3, K_INSNS = 4, K_END = 5, K_DECISIONS = 6, K_INDIRECT = 7, K_THUNK = 8, K_JUMP = 9, K_GLOBALS = 10, K_TAIL = 11, K_LOOKUP = 12, K_RANGE = 13, K_RANGE_END = 14, K_LINE = 15, K_AT = 16, K_PLACE = 17, K_ADDR = 18, K_NUM = 19 };
 
 } // namespace
 
@@ -1406,6 +1756,7 @@ void bs_add_segment(Session *s, uint64_t addr, uint64_t size, const uint8_t *dat
 }
 
 void bs_add_constant(Session *s, uint64_t addr, uint64_t size) { s->arch->image->constant.push_back({addr, size}); }
+void bs_add_reloc(Session *s, uint64_t addr, uint64_t size) { s->arch->image->relocs.push_back({addr, size}); }
 
 /// To be called before `bs_init`.
 void bs_locate(Session *s) { s->locate = true; }
@@ -1416,7 +1767,10 @@ int bs_init(Session *s)
   return guard(s, [&] {
     auto &segs = s->arch->image->segs;
     std::sort(segs.begin(), segs.end(), [](const Segment &a, const Segment &b) { return a.addr < b.addr; });
+    auto &rels = s->arch->image->relocs;
+    std::sort(rels.begin(), rels.end());
     s->arch->init(s->store);
+    s->arch->addrShift = pickShift(s->arch->image, s->arch->getDefaultCodeSpace());
     // Whoever reads the result takes an int to have 32 bits. On processors with a smaller one, the
     // decompiler would rely on arithmetic that wraps around sooner, and not say so with a cast.
     struct Open : CastStrategy {
@@ -1710,7 +2064,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     std::map<uintb, int4> seen;
     std::vector<uintb> work{entry.getOffset()};
     std::vector<uintb> tails, indirects;
-    std::set<uintb> jumps, forwards, checks;
+    std::set<uintb> jumps, forwards, checks, targets;
     std::map<uintb, std::vector<uintb>> sites; // calls, and what they call if that is known
     bool plainReturn = false;
     uint64_t decisions = 0;
@@ -1744,6 +2098,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           decisions += 1;
           anyBranch = true;
           checks.insert(pc);
+          if (t != pc + (uintb)len) targets.insert(t);
           work.push_back(t);
         }
         for (auto v = scan.indirect.begin(); v != scan.indirect.end();) {
@@ -1765,6 +2120,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           } else {
             anyBranch = true;
             jumps.insert(t);
+            if (t != pc + (uintb)len) targets.insert(t);
             work.push_back(t);
           }
         }
@@ -2124,6 +2480,18 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         to = std::max(to, stop);
       }
       piece();
+    }
+    if (!is_stub && !s->segmented && arch->addrShift != 0) {
+      for (const auto &r : read)
+        for (const Address &a : r.second) targets.insert(a.getOffset());
+      for (int4 i = 0; i < fd->numJumpTables(); ++i) {
+        const JumpTable *j = fd->getJumpTable(i);
+        for (int4 k = 0; k < j->numEntries(); ++k) targets.insert(j->getAddressByIndex(k).getOffset());
+      }
+      AddrScan as(arch, arch->addrShift);
+      as.run(entry, seen, targets);
+      for (uintb v : as.addrs) emit(ctx, K_ADDR, s->bytes(Address(spc, v)), "", 0);
+      for (uintb v : as.nums) emit(ctx, K_NUM, s->bytes(Address(spc, v)), "", 0);
     }
     // Where every way out is a jump to another function, the result is that function's result.
     std::set<uintb> computed(indirects.begin(), indirects.end());

@@ -1112,6 +1112,37 @@ fn ram_address(name: &str) -> Option<u64> {
     if ok { u64::from_str_radix(digits, 16).ok() } else { None }
 }
 
+/// True when bytes at `a` look like a 4- or 8-byte stride table rather than a standalone text:
+/// aligned, padded with 2+ zero bytes to the stride, and repeated across the following slots.
+fn looks_like_table(p: &Program, a: u64, byte_len: usize) -> bool {
+    for stride in [4usize, 8usize] {
+        if a % stride as u64 != 0 || byte_len + 2 > stride {
+            continue;
+        }
+        let Some(b) = p.bytes(a, stride * 4) else { continue };
+        if !b[byte_len..stride].iter().all(|&x| x == 0) {
+            continue;
+        }
+        let pad = if stride == 8 { 4 } else { 2 };
+        let small_int_slot = |k: usize| {
+            let s = &b[k * stride..(k + 1) * stride];
+            s.iter().any(|&x| x != 0) && s[stride - pad..].iter().all(|&x| x == 0)
+        };
+        if small_int_slot(1) && small_int_slot(2) {
+            return true;
+        }
+        let fixed_str_slot = |k: usize| {
+            let s = &b[k * stride..(k + 1) * stride];
+            let Some(z) = s.iter().position(|&x| x == 0) else { return false };
+            z > 0 && s[z..].iter().all(|&x| x == 0) && s[..z].iter().all(|&c| (0x20..0x7f).contains(&c))
+        };
+        if fixed_str_slot(1) && fixed_str_slot(2) && fixed_str_slot(3) {
+            return true;
+        }
+    }
+    false
+}
+
 struct Resolver<'a> {
     p: &'a Program,
     functions: &'a BTreeMap<u64, String>,
@@ -1164,6 +1195,15 @@ impl Resolver<'_> {
         None
     }
 
+    /// Extra checks that apply only to newly accepted texts (shorter than 4 characters or below 0x1000).
+    fn short_text_ok(&self, a: u64, t: &str, allow_short: bool) -> bool {
+        let before = a.checked_sub(1).and_then(|b| self.p.bytes(b, 1)).map_or(0, |b| b[0]);
+        allow_short
+            && self.p.can_hold_text(a)
+            && !matches!(before, b'\n' | b'\t' | b'\r')
+            && !looks_like_table(self.p, a, t.len())
+    }
+
     fn global(&self, a: u64) -> Expr {
         if let Some((s, (n, size))) = self.p.objects.range(..=a).next_back() {
             if *s == a {
@@ -1176,14 +1216,26 @@ impl Resolver<'_> {
         Expr::Global(format!("data_{a:x}"))
     }
 
-    fn fix(&self, e: &mut Expr, vars: &BTreeSet<&str>, addresses: &mut BTreeMap<String, u64>) {
+    fn fix(&self, e: &mut Expr, vars: &BTreeSet<&str>, addresses: &mut BTreeMap<String, u64>, computed_addrs: &[u64], computed_nums: &[u64], allow_short: bool) {
+        let is_addr_fn = |a: u64| {
+            computed_addrs.binary_search(&a).is_ok()
+                || (self.p.arch == "arm" && computed_addrs.binary_search(&(a | 1)).is_ok())
+        };
+        let is_num_fn = |a: u64| {
+            computed_nums.binary_search(&a).is_ok()
+                || (self.p.arch == "arm" && computed_nums.binary_search(&(a | 1)).is_ok())
+        };
         let new = match e {
             Expr::Var(n) if vars.contains(n.as_str()) => return,
             Expr::Var(n) => {
                 if let Some(a) = function_address(n) {
-                    match self.callee(a) {
-                        Callee::Function(f) => Expr::Function(f),
-                        Callee::Import(f) => Expr::Function(f),
+                    if self.p.pic && is_num_fn(a) && !is_addr_fn(a) {
+                        Expr::Int(a.to_string())
+                    } else {
+                        match self.callee(a) {
+                            Callee::Function(f) => Expr::Function(f),
+                            Callee::Import(f) => Expr::Function(f),
+                        }
                     }
                 } else if let Some(a) = n.strip_prefix("slot_").and_then(|h| u64::from_str_radix(h, 16).ok()) {
                     let i = self.p.imports.iter().find(|i| i.slots.contains(&a));
@@ -1205,23 +1257,51 @@ impl Resolver<'_> {
                 }
             }
             Expr::AddressOf(v) => match &**v {
-                Expr::Var(n) => match ram_address(n).and_then(|a| self.text(a, 1)) {
-                    Some(t) => Expr::Text(t),
-                    None => return,
-                },
+                Expr::Var(n) => {
+                    if let Some(a) = function_address(n) {
+                        if self.p.pic && is_num_fn(a) && !is_addr_fn(a) {
+                            Expr::Int(a.to_string())
+                        } else {
+                            return;
+                        }
+                    } else if let Some(t) = ram_address(n).and_then(|a| {
+                        let t = self.text(a, 4).or_else(|| self.text(a, 1))?;
+                        let below = a < 0x1000 || t.chars().count() < 4;
+                        (!below || self.short_text_ok(a, &t, allow_short)).then_some(t)
+                    }) {
+                        Expr::Text(t)
+                    } else {
+                        return;
+                    }
+                }
                 _ => return,
             },
             Expr::Int(n) if self.p.kind != "raw_code" => {
-                let mut a: u64 = n.parse().unwrap_or(0);
-                if a < 0x1000 {
-                    return;
-                }
-                if self.p.arch == "arm" && a & 1 == 1 && self.functions.contains_key(&(a - 1)) {
+                let Ok(raw) = n.parse::<u64>() else { return };
+                let mut a = raw;
+                if a >= 0x1000 && self.p.arch == "arm" && a & 1 == 1 && self.functions.contains_key(&(a - 1)) {
                     a -= 1; // the low bit selects the Thumb instruction set
                 }
-                if let Some(t) = self.text(a, 4) {
-                    Expr::Text(t)
-                } else if self.functions.contains_key(&a) || self.imports.contains_key(&a) {
+                let is_addr = computed_addrs.binary_search(&a).is_ok() || computed_addrs.binary_search(&raw).is_ok();
+                let is_num = computed_nums.binary_search(&a).is_ok() || computed_nums.binary_search(&raw).is_ok();
+                if let Some(t) = self.text(a, 4).or_else(|| self.text(a, 1)) {
+                    let below = a < 0x1000 || t.chars().count() < 4;
+                    let is_text = if below {
+                        is_addr && !is_num && self.short_text_ok(a, &t, allow_short)
+                    } else if self.p.pic {
+                        !is_num || (is_addr && allow_short)
+                    } else {
+                        true
+                    };
+                    if is_text {
+                        Expr::Text(t)
+                    } else {
+                        return;
+                    }
+                } else if a >= 0x1000 && (self.functions.contains_key(&a) || self.imports.contains_key(&a)) {
+                    if self.p.pic && is_num && !is_addr {
+                        return;
+                    }
                     match self.callee(a) {
                         Callee::Function(f) | Callee::Import(f) => Expr::Function(f),
                     }
@@ -1863,10 +1943,12 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         let mut local_arity: BTreeMap<String, usize> = BTreeMap::new();
         let mut local_tables: BTreeSet<u64> = BTreeSet::new();
         let mut local_addresses: BTreeMap<String, u64> = BTreeMap::new();
-        walk(
+        let computed_addrs = &out.addrs;
+        let computed_nums = &out.nums;
+        crate::ir::walk_with(
             &mut body,
-            &mut |e| {
-                r.fix(e, &vars, &mut local_addresses);
+            &mut |e, allow_short| {
+                r.fix(e, &vars, &mut local_addresses, computed_addrs, computed_nums, allow_short);
                 if let Expr::Text(t) = e {
                     strings.insert(t.clone());
                 }
@@ -1904,7 +1986,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         for v in clift::globals_with_types(&out.globals, &extra_types) {
             let address = ram_address(&v.name);
             let mut e = Expr::Var(v.name);
-            r.fix(&mut e, &vars, &mut local_addresses);
+            r.fix(&mut e, &vars, &mut local_addresses, &[], &[], false);
             if let Expr::Global(n) = e {
                 local_addresses.extend(address.map(|a| (n.clone(), a)));
                 types.entry(n).or_insert(v.ty);

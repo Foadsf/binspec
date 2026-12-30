@@ -1464,3 +1464,134 @@ fn dos_programs_are_loaded_with_their_relocations() {
     assert_eq!((m["format"].as_str(), m["os"].as_str(), m["bits"].as_i64()), (Some("MZ"), Some("dos"), Some(16)));
     assert_eq!(m["functions"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn short_and_low_address_texts_follow_address_computation() {
+    let cases = [
+        ("texts.aarch64-linux-gnu", 0x6a4_u64, 0x69b_u64, 0x6a7_u64, 0x108bc_u64),
+        ("texts-pad.aarch64-linux-gnu", 0x16cc, 0x16c3, 0x16cf, 0x118e4),
+        ("texts.x86_64-linux-gnu", 0x6b8, 0x6af, 0x6bb, 0x19a0),
+        ("texts-pad.x86_64-linux-gnu", 0x16d8, 0x16cf, 0x16db, 0x29c0),
+        ("texts.riscv64-linux-gnu", 0x6dc, 0x6d3, 0x6df, 0x1a4c),
+        ("texts-pad.riscv64-linux-gnu", 0x1704, 0x16fb, 0x1707, 0x2a74),
+    ];
+    let has_num = |body: &str, v: u64| body.contains(&format!("{v}")) || body.contains(&format!("{v:#x}"));
+    for (name, num_short, num_long, num_or, num_fn) in cases {
+        let f = fixture(name);
+        let c = text(&f, &["-f", "c"]);
+        let m = json(&f, &[]);
+        let fn_json = |wanted: &str| {
+            m["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["name"] == wanted)
+                .unwrap_or_else(|| panic!("{name}: missing {wanted}"))
+        };
+        let fn_c = |wanted: &str| {
+            let sig = format!("{wanted}(");
+            let at = c.find(&sig).unwrap_or_else(|| panic!("{name}: missing {wanted} in\n{c}"));
+            let end = c[at..].find("\n}\n").map_or(c.len(), |i| at + i + 3);
+            &c[at..end]
+        };
+
+        // 1 & 2: short strings and strings below 0x1000 are shown as text.
+        assert!(fn_c("s1").contains(r#"log_print(4, "ab", "%s", "x")"#), "{name} s1:\n{}", fn_c("s1"));
+        assert!(fn_c("s2").contains(r#"log_print(4, "abc", "%s\n", "abcd")"#), "{name} s2:\n{}", fn_c("s2"));
+        assert!(fn_c("s3").contains(r#"log_print(4, "abcde", "%d items\n", 5)"#), "{name} s3:\n{}", fn_c("s3"));
+
+        // 3: plain numbers that happen to equal text or function addresses stay numbers.
+        for (fname, val, text_there) in [
+            ("num_short", num_short, "\"ab\""),
+            ("num_long", num_long, "\"abcd\""),
+            ("num_or", num_or, "\"%d items\\n\""),
+        ] {
+            let body = fn_c(fname);
+            assert!(!body.contains(text_there), "{name} {fname} turned number into {text_there}:\n{body}");
+            assert!(has_num(body, val), "{name} {fname} lost {val:#x}:\n{body}");
+            assert!(fn_json(fname)["strings"].as_array().is_none_or(|a| a.is_empty()), "{name} {fname} leaked string: {}", fn_json(fname)["strings"]);
+        }
+        // Same value used as both computed address and plain immediate below old limits stays a number.
+        let both = fn_c("num_both");
+        assert!(both.contains(r#""%lu""#), "{name} num_both missing \"%lu\":\n{both}");
+        assert!(!both.contains(r#""ab""#), "{name} num_both turned ambiguous {num_short:#x} into \"ab\":\n{both}");
+        assert!(has_num(both, num_short), "{name} num_both missing {num_short:#x}:\n{both}");
+
+        for fname in ["num_fn", "num_fn_plain"] {
+            let body = fn_c(fname);
+            assert!(!body.contains("s1"), "{name} {fname} turned number {num_fn:#x} into function s1:\n{body}");
+            assert!(has_num(body, num_fn), "{name} {fname} lost {num_fn:#x}:\n{body}");
+        }
+
+        // 4: integer tables starting with 0x40 ('@') stay addresses, not "@", whether indexed or pointer-compared.
+        for fname in ["tbl_index", "tbl_cmp"] {
+            let body = fn_c(fname);
+            assert!(!body.contains("\"@\""), "{name} {fname} turned uint32 table into \"@\":\n{body}");
+            assert!(!body.contains('"'), "{name} {fname} became a text:\n{body}");
+            assert!(fn_json(fname)["strings"].as_array().is_none_or(|a| a.is_empty()), "{name} {fname} leaked string: {}", fn_json(fname)["strings"]);
+        }
+
+        // 5: middle of a text, writable data, code, ELF header, non-printable bytes, and empty string do not become texts.
+        for fname in ["not_mid", "not_rw", "not_code", "not_ehdr", "not_print", "not_empty"] {
+            let body = fn_c(fname);
+            assert!(!body.contains('"'), "{name} {fname} became a text:\n{body}");
+            assert!(fn_json(fname)["strings"].as_array().is_none_or(|a| a.is_empty()), "{name} {fname} leaked string: {}", fn_json(fname)["strings"]);
+        }
+        // Positive control: taking a real function pointer still resolves to the function name.
+        assert!(fn_c("not_code").contains("take_ptr(s1)"), "{name} not_code lost function pointer s1:\n{}", fn_c("not_code"));
+    }
+}
+
+#[test]
+fn texts_survive_control_prefix_text_relocs_and_extra_arches() {
+    let fn_c = |c: &str, wanted: &str| -> String {
+        let sig = format!("{wanted}(");
+        let at = c.find(&sig).unwrap_or_else(|| panic!("missing {wanted} in\n{c}"));
+        let end = c[at..].find("\n}\n").map_or(c.len(), |i| at + i + 3);
+        c[at..end].to_string()
+    };
+
+    // 1. Texts preceded by '\n' or '\t', absolute relocations in .text, and fixed-stride string tables.
+    for (name, has_abs) in [
+        ("text-relocs.aarch64-linux-gnu", false),
+        ("text-relocs.x86_64-linux-gnu", true),
+        ("text-relocs.x86-linux-gnu", true),
+    ] {
+        let c = text(&fixture(name), &["-f", "c"]);
+        assert!(fn_c(&c, "after_nl").contains("\"hello there\""), "{name} after_nl:\n{}", fn_c(&c, "after_nl"));
+        assert!(fn_c(&c, "after_tab").contains("\"good morning\""), "{name} after_tab:\n{}", fn_c(&c, "after_tab"));
+        assert!(!fn_c(&c, "str_tbl").contains('"'), "{name} str_tbl turned fixed-stride string table into text:\n{}", fn_c(&c, "str_tbl"));
+        if has_abs {
+            assert!(fn_c(&c, "abs_reloc").contains("\"cannot open file\""), "{name} abs_reloc:\n{}", fn_c(&c, "abs_reloc"));
+        }
+    }
+
+    // 2. Thumb, MIPS, and x86-32 PIC recover short and low-address texts and keep plain numbers numeric.
+    for (name, num_short, num_long) in [
+        ("texts.thumb-linux-gnueabihf", 0x594_u64, 0x58b_u64),
+        ("texts.mipsel-linux-gnueabi", 0x4dc, 0x4d3),
+        ("texts.x86-linux-gnu", 0x4d4, 0x4cb),
+    ] {
+        let c = text(&fixture(name), &["-f", "c"]);
+        assert!(fn_c(&c, "s1").contains(r#""ab", "%s", "x""#), "{name} s1:\n{}", fn_c(&c, "s1"));
+        assert!(fn_c(&c, "s2").contains(r#""abc", "%s\n", "abcd""#), "{name} s2:\n{}", fn_c(&c, "s2"));
+        assert!(fn_c(&c, "s3").contains(r#""abcde", "%d items\n", 5"#), "{name} s3:\n{}", fn_c(&c, "s3"));
+        for (fname, val, text_there) in [("num_short", num_short, "\"ab\""), ("num_long", num_long, "\"abcd\"")] {
+            let body = fn_c(&c, fname);
+            assert!(!body.contains(text_there), "{name} {fname} turned number {val:#x} into {text_there}:\n{body}");
+            assert!(body.contains(&format!("{val}")) || body.contains(&format!("{val:#x}")), "{name} {fname} lost {val:#x}:\n{body}");
+        }
+        assert!(!fn_c(&c, "tbl_cmp").contains('"'), "{name} tbl_cmp became a text:\n{}", fn_c(&c, "tbl_cmp"));
+    }
+}
+
+#[test]
+fn values_the_loader_writes_and_memory_behind_calls_prove_no_number() {
+    let c = text(&fixture("text-slots.x86_64-linux-gnu"), &["-f", "c"]);
+    // The pointers have no relocation that binspec reads, but the program was not built to lie at a fixed address.
+    for t in ["cannot open file", "cannot close file", "cannot read file"] {
+        assert!(c.contains(&format!("take_ptr(\"{t}\")")), "{t}:\n{c}");
+    }
+    // What is loaded right behind a call is not its return address, so the number next to it stays one.
+    assert!(c.contains("return *param_1 | 0x1370;"), "{c}");
+}

@@ -68,6 +68,8 @@ pub struct Program {
     pub arch: String,
     pub bits: u32,
     pub big: bool,
+    /// Position-independent code: text and data addresses are computed relative to PC or GOT.
+    pub pic: bool,
     /// Ghidra language id; `None` when the code cannot be lifted.
     pub language: Option<String>,
     pub compiler: String,
@@ -92,6 +94,8 @@ pub struct Program {
     pub stripped: bool,
     /// Relocated pointers into code: callbacks, method tables, jump tables.
     pub pointers: BTreeSet<u64>,
+    /// Read-only memory slots (addr, size) whose stored pointers were written by relocations.
+    pub reloc_slots: Vec<(u64, u64)>,
     /// Memory that is only written by the loader.
     pub constant: Vec<(u64, u64)>,
     /// Import slots that need no name of their own: their contents, the import's address, say the same.
@@ -139,6 +143,34 @@ impl Program {
         let i = self.sections.partition_point(|s| s.addr <= a);
         let lo = i.saturating_sub(8);
         self.sections[lo..i].iter().filter(move |s| s.mapped && a >= s.addr && a - s.addr < s.size)
+    }
+
+    /// Can this address hold a program text (not headers, linker tables, relocations, or unwind data)?
+    pub fn can_hold_text(&self, a: u64) -> bool {
+        if a == 0 {
+            return false;
+        }
+        if matches!(self.format.as_str(), "ELF" | "PE" | "Mach-O") && self.sections.iter().any(|s| s.mapped) {
+            return self.sections_at(a).any(|s| {
+                (matches!(s.kind, "read_only_data" | "strings") || matches!(s.name.as_str(), ".data.rel.ro" | "__const"))
+                    && !matches!(
+                        s.name.as_str(),
+                        ".eh_frame" | ".eh_frame_hdr" | ".got" | ".got.plt" | ".interp" | ".dynamic" | ".plt" | ".plt.got" | ".plt.sec" | "__eh_frame" | "__unwind_info" | "__got" | "__auth_got"
+                    )
+            });
+        }
+        if self.format == "ELF" {
+            if let Some(s) = self.segment_at(a).filter(|s| s.data.starts_with(b"\x7fELF")) {
+                let wide = s.data.get(4) == Some(&2);
+                let (eh, po, pe, pn) = if wide { (64u64, 32, 54, 56) } else { (52, 28, 42, 44) };
+                let ph_end = self.read(s.addr + po, if wide { 8 } else { 4 }).unwrap_or(0)
+                    .saturating_add(self.read(s.addr + pe, 2).unwrap_or(0).saturating_mul(self.read(s.addr + pn, 2).unwrap_or(0)));
+                if a - s.addr < eh.max(ph_end) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Is this the address of read-only data in a section of its own?
@@ -555,6 +587,13 @@ fn header(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) -> Resu
         arch: arch.into(),
         bits: if f.is_64() { 64 } else { 32 },
         big,
+        pic: match f {
+            object::File::Elf32(_) | object::File::Elf64(_) => f.kind() == ObjectKind::Dynamic,
+            object::File::MachO32(_) | object::File::MachO64(_) => matches!(arch, "x86_64" | "aarch64"),
+            object::File::Pe32(x) => pe_has_relocs(x),
+            object::File::Pe64(x) => pe_has_relocs(x),
+            _ => false,
+        },
         language: lang.map(String::from),
         ..Default::default()
     };
@@ -1012,6 +1051,25 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
         }
     }
     p.constant.extend(p.plain_slots.iter().map(|s| (*s, n as u64)));
+    // Coalesce only contiguous pointer-aligned relocated slots so each range stays a clean array of pointers.
+    let ptr = n as u64;
+    p.reloc_slots.retain(|&(_, sz)| sz > 0 && ptr > 0 && sz % ptr == 0);
+    p.reloc_slots.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(p.reloc_slots.len());
+    for (a, sz) in p.reloc_slots.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            let end = last.0.saturating_add(last.1);
+            if a == end {
+                last.1 = last.1.saturating_add(sz);
+                continue;
+            }
+            if a < end {
+                continue;
+            }
+        }
+        merged.push((a, sz));
+    }
+    p.reloc_slots = merged;
     p.entries.sort_unstable();
     p.entries.dedup();
     p.libraries.sort();
@@ -1220,6 +1278,9 @@ fn relocate_objects(files: &[object::File], p: &mut Program, bases: &[BTreeMap<u
                     _ => None,
                 };
                 let done = target.is_some_and(|t| apply(p, at, t, &r));
+                if done && r.kind() == RelocationKind::Absolute && r.size() == p.bits as u8 {
+                    p.reloc_slots.push((at, ptr));
+                }
                 if !done {
                     skipped += 1;
                 }
@@ -1229,6 +1290,7 @@ fn relocate_objects(files: &[object::File], p: &mut Program, bases: &[BTreeMap<u
     for (&(k, i), a) in &got {
         if let Some(to) = place(k, i) {
             p.write(*a, to, ptr as usize);
+            p.reloc_slots.push((*a, ptr));
         }
     }
     p.exports = files
@@ -1349,6 +1411,7 @@ fn elf_relocations(f: &object::File, p: &mut Program) {
                     let v = s.address().wrapping_add(r.addend() as u64);
                     p.write(at, v, n);
                     p.pointers.insert(v);
+                    p.reloc_slots.push((at, n as u64));
                     if got_plt.is_some_and(|(a, sz)| at >= a && at - a < sz) {
                         p.constant.push((at, n as u64));
                     }
@@ -1361,6 +1424,7 @@ fn elf_relocations(f: &object::File, p: &mut Program) {
                 if let Some(v) = p.read(at, n) {
                     p.pointers.insert(v);
                 }
+                p.reloc_slots.push((at, n as u64));
             }
             _ => {}
         }
@@ -1383,6 +1447,9 @@ fn mips_got(f: &object::File, p: &mut Program) {
     p.registers.push(("gp", got + 0x7ff0));
     p.self_register = Some("t9");
     let (Some(&local), Some(&first)) = (tag.get(&0x7000_000a), tag.get(&0x7000_0013)) else { return };
+    if local > 2 {
+        p.reloc_slots.push((got.wrapping_add(2 * n), (local - 2).saturating_mul(n)));
+    }
     let Some(table) = f.dynamic_symbol_table() else { return };
     for s in table.symbols() {
         let i = s.index().0 as u64;
@@ -1399,6 +1466,7 @@ fn mips_got(f: &object::File, p: &mut Program) {
             }
         } else {
             p.write(slot, s.address(), n as usize);
+            p.reloc_slots.push((slot, n));
         }
     }
 }
@@ -1848,6 +1916,22 @@ fn pe_imports<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) -> Result<()>
     Ok(())
 }
 
+fn pe_has_relocs<Pe: ImageNtHeaders>(f: &PeFile<Pe>) -> bool {
+    use object::LittleEndian as LE;
+    if f.nt_headers().file_header().characteristics.get(LE) & object::pe::IMAGE_FILE_RELOCS_STRIPPED != object::pe::FileFlags(0) {
+        return false;
+    }
+    let Ok(Some(mut blocks)) = f.data_directories().relocation_blocks(f.data(), &f.section_table()) else {
+        return false;
+    };
+    while let Ok(Some(block)) = blocks.next() {
+        if block.into_iter().any(|r| matches!(r.typ, object::pe::IMAGE_REL_BASED_DIR64 | object::pe::IMAGE_REL_BASED_HIGHLOW)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The places that hold an address, which the loader adjusts when it moves the program.
 fn pe_relocations<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) {
     use object::pe::{IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW};
@@ -1865,6 +1949,7 @@ fn pe_relocations<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) {
 fn pointers_at(p: &mut Program, places: Vec<u64>) {
     let n = p.ptr();
     let held: BTreeMap<u64, u64> = places.into_iter().filter_map(|at| Some((at, p.read(at, n)?))).collect();
+    p.reloc_slots.extend(held.keys().map(|&at| (at, n as u64)));
     let mut found: BTreeSet<u64> = held.values().copied().filter(|v| p.is_code(*v)).collect();
     if p.arch == "x86" {
         let named: BTreeSet<u64> = held.values().copied().collect();
@@ -1966,6 +2051,7 @@ fn macho_fixups<'d, M: MachHeader>(f: &MachOFile<'d, M, &'d [u8]>, data: &'d [u8
     for (a, v) in writes {
         p.write(a, v, n);
         p.pointers.insert(v);
+        p.reloc_slots.push((a, n as u64));
     }
     for (lib, name, slot) in binds {
         let k = import(p, lib, name);
@@ -2174,5 +2260,29 @@ mod tests {
         assert!(p.seeds.contains_key(&0x1000));
         assert!(p.seeds.contains_key(&0x1006));
         assert!(p.seeds.contains_key(&0x100c));
+    }
+
+    #[test]
+    fn pe_pic_requires_relocations_and_not_stripped() {
+        let specs = Specs::open().unwrap();
+        let orig = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/guard.x86_64-windows-msvc")).unwrap();
+        let opts = LoadOptions { arch: None, base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
+        let is_pic = |bytes: &[u8]| match load(bytes, &specs, &opts).unwrap() {
+            Loaded::Program(p) => p.pic,
+            _ => panic!("expected PE program"),
+        };
+        assert!(is_pic(&orig), "relocatable PE should have pic=true");
+
+        let pe = u32::from_le_bytes(orig[0x3c..0x40].try_into().unwrap()) as usize;
+        // Setting IMAGE_FILE_RELOCS_STRIPPED (0x0001) in FileHeader.Characteristics disables pic.
+        let mut stripped = orig.clone();
+        let ch = u16::from_le_bytes(stripped[pe + 22..pe + 24].try_into().unwrap()) | 0x0001;
+        stripped[pe + 22..pe + 24].copy_from_slice(&ch.to_le_bytes());
+        assert!(!is_pic(&stripped), "PE with IMAGE_FILE_RELOCS_STRIPPED must have pic=false");
+
+        // Zeroing the base relocation data directory (index 5 in PE32+ OptionalHeader) disables pic.
+        let mut no_dir = orig.clone();
+        no_dir[pe + 176..pe + 184].fill(0);
+        assert!(!is_pic(&no_dir), "PE with empty base relocation directory must have pic=false");
     }
 }

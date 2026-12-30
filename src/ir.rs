@@ -897,70 +897,109 @@ pub fn statement(body: &[Stmt], n: u32) -> Option<&Stmt> {
     find(body, &mut { n })
 }
 
+/// True for pointers to types wider than one byte (or pointer-to-pointer), such as `int32_t *` or `char **`.
+pub fn is_wide_pointer(ty: &str) -> bool {
+    let t = ty.trim();
+    if !t.contains('*') {
+        return false;
+    }
+    let Some(base) = t.strip_suffix('*') else { return true };
+    if base.contains('*') {
+        return true;
+    }
+    let base = base
+        .trim()
+        .trim_start_matches("const ")
+        .trim_start_matches("volatile ")
+        .trim_start_matches("restrict ")
+        .trim_end_matches(" const")
+        .trim();
+    !matches!(
+        base,
+        "void" | "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "int1" | "uint1" | "byte" | "undefined" | "undefined1" | "xunknown1"
+    )
+}
+
 /// Visit every statement and expression, outermost first.
 pub fn walk(stmts: &mut [Stmt], on_expr: &mut dyn FnMut(&mut Expr), on_call: &mut dyn FnMut(&mut Call)) {
+    walk_with(stmts, &mut |e, _| on_expr(e), on_call);
+}
+
+/// Like [`walk`], also reporting whether each expression sits in a plain-value position (not inside
+/// arithmetic, bitwise, ordered comparison, dereference, indexing, or a wide-pointer cast).
+pub fn walk_with(stmts: &mut [Stmt], on_expr: &mut dyn FnMut(&mut Expr, bool), on_call: &mut dyn FnMut(&mut Call)) {
     for s in stmts {
         match s {
             Stmt::Assign { target, value } => {
-                walk_expr(target, on_expr, on_call);
-                walk_expr(value, on_expr, on_call);
+                walk_expr_with(target, false, on_expr, on_call);
+                walk_expr_with(value, true, on_expr, on_call);
             }
-            Stmt::Call(c) => walk_call(c, on_expr, on_call),
+            Stmt::Call(c) => walk_call_with(c, on_expr, on_call),
             Stmt::If { condition, then, otherwise } => {
-                walk_expr(condition, on_expr, on_call);
-                walk(then, on_expr, on_call);
-                walk(otherwise, on_expr, on_call);
+                walk_expr_with(condition, true, on_expr, on_call);
+                walk_with(then, on_expr, on_call);
+                walk_with(otherwise, on_expr, on_call);
             }
             Stmt::While { condition, body } | Stmt::DoWhile { body, condition } => {
-                walk_expr(condition, on_expr, on_call);
-                walk(body, on_expr, on_call);
+                walk_expr_with(condition, true, on_expr, on_call);
+                walk_with(body, on_expr, on_call);
             }
             Stmt::Switch { value, cases } => {
-                walk_expr(value, on_expr, on_call);
+                walk_expr_with(value, true, on_expr, on_call);
                 for c in cases {
-                    walk(&mut c.body, on_expr, on_call);
+                    walk_with(&mut c.body, on_expr, on_call);
                 }
             }
-            Stmt::Return(Some(e)) => walk_expr(e, on_expr, on_call),
+            Stmt::Return(Some(e)) => walk_expr_with(e, true, on_expr, on_call),
             _ => {}
         }
     }
 }
 
-fn walk_call(c: &mut Call, on_expr: &mut dyn FnMut(&mut Expr), on_call: &mut dyn FnMut(&mut Call)) {
+fn walk_call_with(c: &mut Call, on_expr: &mut dyn FnMut(&mut Expr, bool), on_call: &mut dyn FnMut(&mut Call)) {
     on_call(c);
     if let Target::Pointer(p) = &mut c.target {
-        walk_expr(p, on_expr, on_call);
+        walk_expr_with(p, false, on_expr, on_call);
     }
     for a in &mut c.arguments {
-        walk_expr(a, on_expr, on_call);
+        walk_expr_with(a, true, on_expr, on_call);
     }
 }
 
 pub fn walk_expr(e: &mut Expr, on_expr: &mut dyn FnMut(&mut Expr), on_call: &mut dyn FnMut(&mut Call)) {
-    on_expr(e);
+    walk_expr_with(e, true, &mut |e, _| on_expr(e), on_call);
+}
+
+fn walk_expr_with(e: &mut Expr, plain: bool, on_expr: &mut dyn FnMut(&mut Expr, bool), on_call: &mut dyn FnMut(&mut Call)) {
+    on_expr(e, plain);
     match e {
-        Expr::Unary { value, .. } | Expr::Cast { value, .. } => walk_expr(value, on_expr, on_call),
-        Expr::Deref(v) | Expr::AddressOf(v) => walk_expr(v, on_expr, on_call),
-        Expr::Field { base, .. } | Expr::Part { base, .. } => walk_expr(base, on_expr, on_call),
-        Expr::Binary { left, right, .. } => {
-            walk_expr(left, on_expr, on_call);
-            walk_expr(right, on_expr, on_call);
+        Expr::Unary { value, .. } | Expr::Deref(value) => walk_expr_with(value, false, on_expr, on_call),
+        Expr::AddressOf(v) => walk_expr_with(v, plain, on_expr, on_call),
+        Expr::Cast { to, value } => walk_expr_with(value, plain && !is_wide_pointer(to), on_expr, on_call),
+        Expr::Field { base, .. } | Expr::Part { base, .. } => walk_expr_with(base, false, on_expr, on_call),
+        Expr::Binary { op, left, right } => {
+            let p = match *op {
+                "==" | "!=" => plain,
+                "&&" | "||" => true,
+                _ => false,
+            };
+            walk_expr_with(left, p, on_expr, on_call);
+            walk_expr_with(right, p, on_expr, on_call);
         }
         Expr::Index { base, index } => {
-            walk_expr(base, on_expr, on_call);
-            walk_expr(index, on_expr, on_call);
+            walk_expr_with(base, false, on_expr, on_call);
+            walk_expr_with(index, false, on_expr, on_call);
         }
         Expr::Choose { condition, then, otherwise } => {
-            walk_expr(condition, on_expr, on_call);
-            walk_expr(then, on_expr, on_call);
-            walk_expr(otherwise, on_expr, on_call);
+            walk_expr_with(condition, true, on_expr, on_call);
+            walk_expr_with(then, plain, on_expr, on_call);
+            walk_expr_with(otherwise, plain, on_expr, on_call);
         }
         Expr::After { first, value } => {
-            walk(first, on_expr, on_call);
-            walk_expr(value, on_expr, on_call);
+            walk_with(first, on_expr, on_call);
+            walk_expr_with(value, plain, on_expr, on_call);
         }
-        Expr::Call(c) => walk_call(c, on_expr, on_call),
+        Expr::Call(c) => walk_call_with(c, on_expr, on_call),
         _ => {}
     }
 }

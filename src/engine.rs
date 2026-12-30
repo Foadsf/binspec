@@ -36,6 +36,7 @@ extern "C" {
     fn bs_add_truncation(s: *mut c_void, xml: *const c_char);
     fn bs_add_segment(s: *mut c_void, addr: u64, size: u64, data: *const u8, n: usize, readonly: c_int);
     fn bs_add_constant(s: *mut c_void, addr: u64, size: u64);
+    fn bs_add_reloc(s: *mut c_void, addr: u64, size: u64);
     fn bs_locate(s: *mut c_void);
     fn bs_init(s: *mut c_void) -> c_int;
     fn bs_address_ok(s: *mut c_void, addr: u64) -> c_int;
@@ -107,6 +108,12 @@ pub struct Output {
     /// Lines of `code` with the addresses of the instructions they come from; only with `Job::locate`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<(u32, Vec<u64>)>,
+    /// Values computed as PC- or relocation-dependent addresses in this function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<u64>,
+    /// Values loaded or used as shift-invariant plain numbers in this function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nums: Vec<u64>,
     /// Pre-lifted C AST produced inside the worker process so the coordinator avoids serial C parsing.
     #[serde(default)]
     pub lifted: Option<crate::clift::Lifted>,
@@ -173,6 +180,8 @@ extern "C" fn collect(ctx: *mut c_void, kind: c_int, value: u64, text: *const c_
         15 => out.lines.push((value as u32, Vec::new())),
         16 => out.lines.last_mut().unwrap().1.push(value),
         17 => out.places.push((text(), value)),
+        18 => out.addrs.push(value),
+        19 => out.nums.push(value),
         _ => {}
     }
 }
@@ -231,6 +240,9 @@ impl Engine {
         }
         for &(a, n) in &p.constant {
             unsafe { bs_add_constant(s, a, n) };
+        }
+        for &(a, n) in &p.reloc_slots {
+            unsafe { bs_add_reloc(s, a, n) };
         }
         if locate {
             unsafe { bs_locate(s) };
@@ -535,6 +547,7 @@ struct SnapshotHeader {
     compiler: String,
     segments: Vec<SegMeta>,
     constant: Vec<(u64, u64)>,
+    reloc_slots: Vec<(u64, u64)>,
     plain_slots: BTreeSet<u64>,
     imports: Vec<crate::image::Import>,
     seeds: BTreeMap<u64, crate::image::Seed>,
@@ -568,6 +581,7 @@ fn write_snapshot(p: &Program, debug: &DebugInfo) -> Result<PathBuf> {
         compiler: p.compiler.clone(),
         segments: p.segments.iter().map(|s| SegMeta { addr: s.addr, size: s.size, data_len: s.data.len(), write: s.write, exec: s.exec }).collect(),
         constant: p.constant.clone(),
+        reloc_slots: p.reloc_slots.clone(),
         plain_slots: p.plain_slots.clone(),
         imports: p
             .imports
@@ -633,6 +647,7 @@ fn read_snapshot(path: &str) -> Result<(Program, DebugInfo)> {
         compiler: hdr.compiler,
         segments,
         constant: hdr.constant,
+        reloc_slots: hdr.reloc_slots,
         plain_slots: hdr.plain_slots,
         imports: hdr.imports,
         seeds: hdr.seeds,
@@ -995,7 +1010,7 @@ fn check(job: &Job, facts: &[Known], read: &[u64], out: &Output, limit: Duration
         }
         w.ask(out.addr, false, delta, limit).ok()
     };
-    let same = |o: &Option<Output>| o.as_ref().is_none_or(|o| (&o.code, &o.globals, &o.warnings, &o.ranges, &o.lines) == (&out.code, &out.globals, &out.warnings, &out.ranges, &out.lines));
+    let same = |o: &Option<Output>| o.as_ref().is_none_or(|o| (&o.code, &o.globals, &o.warnings, &o.ranges, &o.lines, &o.addrs, &o.nums) == (&out.code, &out.globals, &out.warnings, &out.ranges, &out.lines, &out.addrs, &out.nums));
     let fresh = again(&[]);
     if same(&fresh) {
         return;
