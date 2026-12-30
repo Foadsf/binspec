@@ -30,6 +30,7 @@ Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user
 - **Short functions that end in a jump to a library function** were taken for that function even if they changed an argument first, so that `malloc(4 * n)` was shown as `malloc(n)`.
 - **Position-independent programs for Linux and FreeBSD** are called executables, not shared libraries.
 - **Fewer false findings**: a format string that is chosen among texts of the program itself is not reported.
+- **A crash on texts with letters outside ASCII**: an escape character right before such a letter, or a long menu of an Electron program with them, ended the whole analysis without a result.
 - A folder in place of a file gives a message that says so.
 
 ### Fixes and speed in v0.9.1

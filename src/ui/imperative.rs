@@ -244,7 +244,8 @@ fn strip_ansi_escapes(s: &str) -> String {
                 }
                 continue;
             } else {
-                i = (i + 2).min(bytes.len());
+                // A letter outside ASCII belongs to no sequence, and is more than one byte long.
+                i += 1 + usize::from(bytes.get(i + 1).is_some_and(u8::is_ascii));
                 continue;
             }
         }

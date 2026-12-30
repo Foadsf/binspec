@@ -392,6 +392,8 @@ mod tests {
                 "ctrl+c/ctrl+d clear/exit · tab agents · esc interrupt".into(),
                 "│ Save    Ctrl+S │\n│ Quit    Ctrl+Q │".into(),
                 "\x1b[4mF\x1b[0mile  \x1b[4mE\x1b[0mdit  \x1b[4mH\x1b[0melp".into(),
+                // An escape that starts no sequence, before a letter of two bytes, and one that starts a short sequence.
+                "┌─ \x1bИмя \x1b7─┐ \x1b".into(),
             ],
             body: Vec::new(),
         });
@@ -404,5 +406,6 @@ mod tests {
         assert!(ui.shortcuts.iter().any(|s| s.keys == "Tab" && s.action.as_deref() == Some("agents")));
         assert!(ui.menus.iter().any(|mn| mn.items.iter().any(|i| i.label == "Save" && i.shortcut.as_deref() == Some("Ctrl+S"))));
         assert!(ui.menus.iter().any(|mn| mn.items.iter().any(|i| i.label == "File" && i.shortcut.as_deref() == Some("Alt+F"))));
+        assert!(ui.views.iter().any(|v| v.widgets.iter().any(|w| w.label.as_deref() == Some("Имя"))));
     }
 }

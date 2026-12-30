@@ -127,6 +127,15 @@ pub fn extract_asar(data: &[u8], out: &mut BundleScanResult) -> bool {
     true
 }
 
+/// At most `most` bytes from the start of a text, without half a letter at the end.
+fn start_of(s: &str, most: usize) -> &str {
+    let mut end = s.len().min(most);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn extract_electron_js_hints(fpath: &str, js: &str, out: &mut BundleScanResult) {
     // 1. `ipcMain.handle('channel', ...)` / `ipcMain.on('channel', ...)`
     for pat in ["ipcMain.handle(", "ipcMain.on(", "ipcRenderer.invoke(", "ipcRenderer.send("] {
@@ -151,7 +160,7 @@ fn extract_electron_js_hints(fpath: &str, js: &str, out: &mut BundleScanResult) 
 
     // 2. `Menu.buildFromTemplate([... { label: 'File', accelerator: 'CmdOrCtrl+S' } ...])`
     if let Some(pos) = js.find("buildFromTemplate(") {
-        let slice = &js[pos..js.len().min(pos + 4096)];
+        let slice = start_of(&js[pos..], 4096);
         let mut items = Vec::new();
         let mut scan = slice;
         while let Some(lpos) = scan.find("label:") {
@@ -160,7 +169,7 @@ fn extract_electron_js_hints(fpath: &str, js: &str, out: &mut BundleScanResult) 
             if q == b'\'' || q == b'"' {
                 if let Some(end) = after[1..].find(q as char) {
                     let lbl = after[1..1 + end].to_string();
-                    let next_chunk = &after[1 + end..after.len().min(1 + end + 120)];
+                    let next_chunk = start_of(&after[1 + end..], 120);
                     let acc = next_chunk.find("accelerator:").and_then(|ap| {
                         let a = next_chunk[ap + 12..].trim_start();
                         let aq = a.as_bytes().first().copied()?;
@@ -468,5 +477,21 @@ mod tests {
         assert!(ares.views.iter().any(|v| v.title.as_deref() == Some("Electron Studio")));
         assert!(ares.menus.iter().any(|m| m.items.iter().any(|i| i.label == "Save" && i.shortcut.as_deref() == Some("CmdOrCtrl+S"))));
         assert!(ares.ipc_protocols.iter().any(|i| i.protocol == "electron-ipc" && i.evidence.contains("project:save")));
+    }
+
+    #[test]
+    fn long_menus_are_not_cut_inside_a_letter() {
+        // Letters of two bytes: with one of the two starts, the cut is inside one.
+        for (near, far) in [("", ""), ("a", ""), ("", "a"), ("a", "a")] {
+            let js = format!(
+                "Menu.buildFromTemplate([{{ label: 'Файл', accelerator: 'Ctrl+F', tip: '{near}{}' }}, {{ label: 'Правка', tip: '{far}{}' }}]);",
+                "я".repeat(100),
+                "я".repeat(3000)
+            );
+            let mut res = BundleScanResult::default();
+            extract_electron_js_hints("main.js", &js, &mut res);
+            let found: Vec<_> = res.menus[0].items.iter().map(|i| (i.label.as_str(), i.shortcut.as_deref())).collect();
+            assert_eq!(found, [("Файл", Some("Ctrl+F")), ("Правка", None)]);
+        }
     }
 }
