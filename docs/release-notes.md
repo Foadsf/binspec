@@ -1,6 +1,8 @@
 Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user interface and UX flows, and algorithms as SysML v2, PlantUML, Mermaid, Graphviz DOT, SARIF v2.1.0, interactive HTML, SysML v2 JSON-API, UI-XML, Slint, Qt QML, JSON or C-like pseudocode, link multi-binary systems with `--link`, compare two binaries semantically with `--diff`, or connect AI agents over stdio MCP (`--mcp`). Each file below is the complete program: download the one for your computer and run it.
 
-### Not yet released
+### Highlights in v0.10.0
+
+binspec now reads 16-bit Windows and MS-DOS programs, whole static libraries, programs packed with PyInstaller and user interfaces built with Qt. Programs for ARM, RISC-V, PowerPC and small processors are read far more completely and correctly than in v0.9.1, so expect different specifications for them.
 
 - **Programs for 16-bit Windows** (NE: programs, libraries, drivers, screen savers, Control Panel modules), MS-DOS programs (MZ) and virtual device drivers (LE) are read, with relocations, exports and decompiled functions. Imports by number get their names, and about 560 functions of Windows 3.1 their parameters. Before, all of these were taken for data.
 - **Their user interface**: menus, dialogs, shortcuts and message boxes go into the same model as those of 32-bit programs, so that every output format has them. Menu entries now also have their underlined letter and state, and controls more of their styles, for 32-bit programs too.
@@ -32,6 +34,8 @@ Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user
 - **Fewer false findings**: a format string that is chosen among texts of the program itself is not reported.
 - **A crash on texts with letters outside ASCII**: an escape character right before such a letter, or a long menu of an Electron program with them, ended the whole analysis without a result.
 - A folder in place of a file gives a message that says so.
+
+Known limits: AppImage files are recognised but not unpacked. Arguments that follow a format string which is not constant are missing. The descriptions of the 8051 and MSP430 that come with Ghidra are wrong in two rare cases: `addc` and `subb` with 255 plus carry, and `@Rn+` with the same register as destination. In a 32-bit ARM program without symbols, `--function` can misread a Thumb function. binspec still sees a graphical interface in some of its own executables, which have none.
 
 ### Fixes and speed in v0.9.1
 

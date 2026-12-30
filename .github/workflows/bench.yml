@@ -60,7 +60,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v0.9.0 -p 'binspec-linux-x86_64' -p 'binspec-windows-x86_64.exe' -D old
+          gh release download v0.9.1 -p 'binspec-linux-x86_64' -p 'binspec-windows-x86_64.exe' -D old
           chmod +x b/* old/binspec-linux-x86_64
       - run: ${{ matrix.run }}
       - if: always() && startsWith(matrix.name, 'everything')
