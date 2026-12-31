@@ -145,6 +145,41 @@ impl Program {
         self.sections[lo..i].iter().filter(move |s| s.mapped && a >= s.addr && a - s.addr < s.size)
     }
 
+    /// Bytes at the start of `s` occupied by the container's own headers (not program data).
+    pub(crate) fn header_end(&self, s: &Segment) -> u64 {
+        let rd = |o: usize, n: usize| -> Option<u64> {
+            let b = s.data.get(o..o + n)?;
+            let mut v = 0u64;
+            for i in 0..n {
+                v = v << 8 | b[if self.big { i } else { n - 1 - i }] as u64;
+            }
+            Some(v)
+        };
+        if self.format == "ELF" && s.data.starts_with(b"\x7fELF") {
+            let wide = s.data.get(4) == Some(&2);
+            let (eh, po, pe, pn, want_pe) = if wide { (64u64, 32, 54, 56, 56) } else { (52, 28, 42, 44, 32) };
+            let ph_off = rd(po, if wide { 8 } else { 4 }).unwrap_or(0);
+            let ph_ent = rd(pe, 2).unwrap_or(0);
+            let ph_num = rd(pn, 2).unwrap_or(0);
+            let ph_end = if ph_off >= eh && ph_off < s.size && ph_ent == want_pe && ph_num > 0 {
+                ph_off.saturating_add(ph_ent.saturating_mul(ph_num))
+            } else {
+                0
+            };
+            let end = if ph_end <= s.size && ph_end <= 65536 { eh.max(ph_end) } else { eh };
+            return end.min(s.size);
+        }
+        if self.format == "Mach-O"
+            && matches!(s.data.get(..4), Some([0xcf, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] | [0xce, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xce]))
+        {
+            let eh = if self.bits == 64 { 32u64 } else { 28 };
+            let cmds = rd(20, 4).unwrap_or(0);
+            let end = eh.saturating_add(cmds);
+            return if end <= s.size && end <= 65536 { end } else { eh.min(s.size) };
+        }
+        0
+    }
+
     /// Can this address hold a program text (not headers, linker tables, relocations, or unwind data)?
     pub fn can_hold_text(&self, a: u64) -> bool {
         if a == 0 {
@@ -159,15 +194,9 @@ impl Program {
                     )
             });
         }
-        if self.format == "ELF" {
-            if let Some(s) = self.segment_at(a).filter(|s| s.data.starts_with(b"\x7fELF")) {
-                let wide = s.data.get(4) == Some(&2);
-                let (eh, po, pe, pn) = if wide { (64u64, 32, 54, 56) } else { (52, 28, 42, 44) };
-                let ph_end = self.read(s.addr + po, if wide { 8 } else { 4 }).unwrap_or(0)
-                    .saturating_add(self.read(s.addr + pe, 2).unwrap_or(0).saturating_mul(self.read(s.addr + pn, 2).unwrap_or(0)));
-                if a - s.addr < eh.max(ph_end) {
-                    return false;
-                }
+        if let Some(s) = self.segment_at(a) {
+            if a - s.addr < self.header_end(s) {
+                return false;
             }
         }
         true
@@ -1040,17 +1069,6 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
             }
         }
     }
-    const LOADER_ONLY: &[&str] = &[".got", ".data.rel.ro", ".init_array", ".fini_array", ".dynamic", ".toc", "__got", "__const", "__auth_got"];
-    let fixed = |s: &&Section| s.size > 0 && s.mapped && (LOADER_ONLY.contains(&s.name.as_str()) || !s.write && s.kind != "debug");
-    p.constant.extend(p.sections.iter().filter(fixed).map(|s| (s.addr, s.size)));
-    if p.arch.starts_with("riscv") {
-        // `jalr` clears bit 0 of its target, which hides that the target is an import.
-        let tables: Vec<(u64, u64)> = p.sections.iter().filter(|s| s.name == ".got.plt" || s.name == ".got").map(|s| (s.addr, s.size)).collect();
-        for i in &p.imports {
-            p.plain_slots.extend(i.slots.iter().filter(|s| tables.iter().any(|t| **s >= t.0 && **s - t.0 < t.1)));
-        }
-    }
-    p.constant.extend(p.plain_slots.iter().map(|s| (*s, n as u64)));
     // Coalesce only contiguous pointer-aligned relocated slots so each range stays a clean array of pointers.
     let ptr = n as u64;
     p.reloc_slots.retain(|&(_, sz)| sz > 0 && ptr > 0 && sz % ptr == 0);
@@ -1070,6 +1088,61 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
         merged.push((a, sz));
     }
     p.reloc_slots = merged;
+    let is_reloc = |a: u64, relocs: &[(u64, u64)]| {
+        let i = relocs.partition_point(|r| r.0 <= a);
+        i > 0 && a - relocs[i - 1].0 < relocs[i - 1].1
+    };
+    const LOADER_ONLY: &[&str] = &[".data.rel.ro", ".init_array", ".fini_array", ".dynamic", ".toc", "__const"];
+    const GOT_SECTIONS: &[&str] = &[".got", "__got", "__auth_got"];
+    let trim_hdr = |p: &Program, a: u64, sz: u64| -> Option<(u64, u64)> {
+        if let Some(seg) = p.segment_at(a) {
+            let hdr = seg.addr.saturating_add(p.header_end(seg));
+            if a < hdr {
+                let end = a.saturating_add(sz);
+                return (end > hdr).then(|| (hdr, end - hdr));
+            }
+        }
+        (sz > 0).then_some((a, sz))
+    };
+    let mut extra_const: Vec<(u64, u64)> = Vec::new();
+    for s in &p.sections {
+        if s.size == 0 || !s.mapped {
+            continue;
+        }
+        if GOT_SECTIONS.contains(&s.name.as_str()) {
+            // An unrelocated GOT slot holds 0 in the file and must not fold into a null pointer.
+            if let Some(seg) = p.segment_at(s.addr) {
+                let end = s.addr.saturating_add(s.size).min(seg.addr.saturating_add(seg.data.len() as u64));
+                let mut run: Option<(u64, u64)> = None;
+                let mut a = s.addr;
+                while ptr > 0 && a.saturating_add(ptr) <= end {
+                    if p.read(a, n).is_some_and(|v| v != 0) || is_reloc(a, &p.reloc_slots) {
+                        match &mut run {
+                            Some((_, sz)) => *sz += ptr,
+                            None => run = Some((a, ptr)),
+                        }
+                    } else if let Some((ra, rsz)) = run.take() {
+                        extra_const.extend(trim_hdr(&p, ra, rsz));
+                    }
+                    a += ptr;
+                }
+                if let Some((ra, rsz)) = run {
+                    extra_const.extend(trim_hdr(&p, ra, rsz));
+                }
+            }
+        } else if LOADER_ONLY.contains(&s.name.as_str()) || (!s.write && s.kind != "debug") {
+            extra_const.extend(trim_hdr(&p, s.addr, s.size));
+        }
+    }
+    p.constant.extend(extra_const);
+    if p.arch.starts_with("riscv") {
+        // `jalr` clears bit 0 of its target, which hides that the target is an import.
+        let tables: Vec<(u64, u64)> = p.sections.iter().filter(|s| s.name == ".got.plt" || s.name == ".got").map(|s| (s.addr, s.size)).collect();
+        for i in &p.imports {
+            p.plain_slots.extend(i.slots.iter().filter(|s| tables.iter().any(|t| **s >= t.0 && **s - t.0 < t.1)));
+        }
+    }
+    p.constant.extend(p.plain_slots.iter().map(|s| (*s, n as u64)));
     p.entries.sort_unstable();
     p.entries.dedup();
     p.libraries.sort();
@@ -1375,8 +1448,247 @@ fn absolute(p: &mut Program, at: u64, s: u64, a: i64, r: &object::Relocation, by
     true
 }
 
+const SHT_RELR: u32 = object::elf::SHT_RELR.0;
+const SHT_ANDROID_REL: u32 = 0x6000_0001;
+const SHT_ANDROID_RELA: u32 = 0x6000_0002;
+const SHT_ANDROID_RELR: u32 = 0x6fff_ff00;
+const DT_ANDROID_REL: u64 = object::elf::DT_ANDROID_REL.0 as u64;
+const DT_ANDROID_RELSZ: u64 = object::elf::DT_ANDROID_RELSZ.0 as u64;
+const DT_ANDROID_RELA: u64 = object::elf::DT_ANDROID_RELA.0 as u64;
+const DT_ANDROID_RELASZ: u64 = object::elf::DT_ANDROID_RELASZ.0 as u64;
+const DT_RELR: u64 = object::elf::DT_RELR.0 as u64;
+const DT_RELRSZ: u64 = object::elf::DT_RELRSZ.0 as u64;
+const DT_ANDROID_RELR: u64 = object::elf::DT_ANDROID_RELR.0 as u64;
+const DT_ANDROID_RELRSZ: u64 = object::elf::DT_ANDROID_RELRSZ.0 as u64;
+
+const APS2_GROUPED_BY_INFO: i64 = 1;
+const APS2_GROUPED_BY_OFFSET_DELTA: i64 = 2;
+const APS2_GROUPED_BY_ADDEND: i64 = 4;
+const APS2_GROUP_HAS_ADDEND: i64 = 8;
+
+/// A few bytes can claim any number of relocations. The largest browsers have some hundred thousand;
+/// this many, all in a damaged file, take seconds and about 100 MB.
+const MAX_PACKED_RELOCS: usize = 4_000_000;
+const MAX_PACKED_BYTES: u64 = 64 << 20;
+
+fn read_sleb128(data: &[u8], pos: &mut usize) -> Option<i64> {
+    let mut result: u64 = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..10 {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        result |= ((b & 0x7f) as u64) << shift;
+        shift += 7;
+        if b & 0x80 == 0 {
+            if shift < 64 && b & 0x40 != 0 {
+                result |= !0u64 << shift;
+            }
+            return Some(result as i64);
+        }
+    }
+    None
+}
+
+/// Unpack Android APS2 dynamic relocations (`SHT_ANDROID_REL` / `SHT_ANDROID_RELA`).
+pub(crate) fn decode_aps2(data: &[u8], is_rela: bool, budget: &mut usize, mut emit: impl FnMut(u64, u64, i64)) {
+    if !data.starts_with(b"APS2") {
+        return;
+    }
+    let mut pos = 4;
+    let Some(total) = read_sleb128(data, &mut pos) else { return };
+    if total <= 0 {
+        return;
+    }
+    let mut remaining = total as u64;
+    let Some(init_off) = read_sleb128(data, &mut pos) else { return };
+    let mut r_offset = init_off as u64;
+    let mut r_addend: i64 = 0;
+    while remaining > 0 && *budget > 0 {
+        let (Some(group_size), Some(flags)) = (read_sleb128(data, &mut pos), read_sleb128(data, &mut pos)) else { break };
+        if group_size <= 0 || group_size as u64 > remaining || flags < 0 || (flags & !0xf) != 0 {
+            break;
+        }
+        let by_info = flags & APS2_GROUPED_BY_INFO != 0;
+        let by_offset = flags & APS2_GROUPED_BY_OFFSET_DELTA != 0;
+        let by_addend = flags & APS2_GROUPED_BY_ADDEND != 0;
+        let has_addend = flags & APS2_GROUP_HAS_ADDEND != 0;
+        if !is_rela && has_addend {
+            break;
+        }
+        let group_off_delta = if by_offset {
+            let Some(d) = read_sleb128(data, &mut pos) else { break };
+            d as u64
+        } else {
+            0
+        };
+        let group_info = if by_info {
+            let Some(i) = read_sleb128(data, &mut pos) else { break };
+            i as u64
+        } else {
+            0
+        };
+        if has_addend {
+            if by_addend {
+                let Some(d) = read_sleb128(data, &mut pos) else { break };
+                r_addend = r_addend.wrapping_add(d);
+            }
+        } else {
+            r_addend = 0;
+        }
+        let mut count = group_size as u64;
+        while count > 0 && *budget > 0 {
+            let off_delta = if by_offset {
+                group_off_delta
+            } else {
+                let Some(d) = read_sleb128(data, &mut pos) else { return };
+                d as u64
+            };
+            let r_info = if by_info {
+                group_info
+            } else {
+                let Some(i) = read_sleb128(data, &mut pos) else { return };
+                i as u64
+            };
+            if has_addend && !by_addend {
+                let Some(d) = read_sleb128(data, &mut pos) else { return };
+                r_addend = r_addend.wrapping_add(d);
+            }
+            r_offset = r_offset.wrapping_add(off_delta);
+            emit(r_offset, r_info, r_addend);
+            *budget -= 1;
+            count -= 1;
+            remaining -= 1;
+        }
+    }
+}
+
+/// Unpack ELF `SHT_RELR` / `SHT_ANDROID_RELR` relative relocation addresses.
+pub(crate) fn decode_relr(data: &[u8], is_64: bool, big: bool, budget: &mut usize, mut emit: impl FnMut(u64)) {
+    let step = if is_64 { 8usize } else { 4usize };
+    let mask = if is_64 { u64::MAX } else { u32::MAX as u64 };
+    let bits = step * 8 - 1;
+    let mut base: Option<u64> = None;
+    for chunk in data.chunks_exact(step) {
+        if *budget == 0 {
+            break;
+        }
+        let entry = if is_64 {
+            let b: [u8; 8] = chunk.try_into().unwrap();
+            if big { u64::from_be_bytes(b) } else { u64::from_le_bytes(b) }
+        } else {
+            let b: [u8; 4] = chunk.try_into().unwrap();
+            (if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }) as u64
+        };
+        if entry & 1 == 0 {
+            emit(entry);
+            *budget -= 1;
+            base = Some(entry.wrapping_add(step as u64) & mask);
+        } else if let Some(b) = base {
+            let mut bitmap = entry >> 1;
+            let mut i = 0u64;
+            while bitmap != 0 && *budget > 0 {
+                let tz = bitmap.trailing_zeros() as u64;
+                i += tz;
+                emit(b.wrapping_add(i.wrapping_mul(step as u64)) & mask);
+                *budget -= 1;
+                bitmap = (bitmap >> tz) >> 1;
+                i += 1;
+            }
+            base = Some(b.wrapping_add((bits as u64).wrapping_mul(step as u64)) & mask);
+        }
+    }
+}
+
+fn elf_packed_relocs<'d, Elf: object::read::elf::FileHeader>(
+    elf: &object::read::elf::ElfFile<'d, Elf, &'d [u8]>,
+    p: &mut Program,
+    is_64: bool,
+    relative_type: u32,
+    apply: &mut impl FnMut(&mut Program, u64, Option<object::SymbolIndex>, u32, i64, bool),
+) {
+    use object::read::elf::{Dyn, ProgramHeader, SectionHeader};
+    let e = elf.endian();
+    let raw = elf.data();
+    let mask = if is_64 { u64::MAX } else { u32::MAX as u64 };
+    let mut budget = MAX_PACKED_RELOCS;
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let run_aps2 = |p: &mut Program, buf: &[u8], is_rela: bool, budget: &mut usize, apply: &mut dyn FnMut(&mut Program, u64, Option<object::SymbolIndex>, u32, i64, bool)| {
+        decode_aps2(buf, is_rela, budget, |at, r_info, addend| {
+            let at = at & mask;
+            let (sym, r_type) = if is_64 {
+                ((r_info >> 32) as u32, (r_info & 0xffff_ffff) as u32)
+            } else {
+                ((r_info as u32) >> 8, (r_info as u32) & 0xff)
+            };
+            let target = (sym != 0).then_some(object::SymbolIndex(sym as usize));
+            apply(p, at, target, r_type, addend, !is_rela);
+        });
+    };
+    for sh in elf.elf_section_table().iter() {
+        if budget == 0 {
+            break;
+        }
+        let addr: u64 = sh.sh_addr(e).into();
+        let stype = sh.sh_type(e).0;
+        match stype {
+            SHT_ANDROID_REL | SHT_ANDROID_RELA => {
+                if let Ok(buf) = sh.data(e, raw) {
+                    if addr != 0 {
+                        seen.insert(addr);
+                    }
+                    run_aps2(p, buf, stype == SHT_ANDROID_RELA, &mut budget, apply);
+                }
+            }
+            SHT_RELR | SHT_ANDROID_RELR => {
+                if let Ok(buf) = sh.data(e, raw) {
+                    if addr != 0 {
+                        seen.insert(addr);
+                    }
+                    decode_relr(buf, is_64, p.big, &mut budget, |at| apply(p, at, None, relative_type, 0, true));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Fallback to PT_DYNAMIC when section headers are absent or do not carry the packed section type.
+    let mut tags: BTreeMap<u64, u64> = BTreeMap::new();
+    for ph in elf.elf_program_headers() {
+        if ph.p_type(e) != object::elf::PT_DYNAMIC {
+            continue;
+        }
+        if let Ok(Some(dyns)) = ph.dynamic(e, raw) {
+            for d in dyns {
+                let tag = i64::from(d.d_tag(e).0) as u64;
+                if tag == 0 {
+                    break;
+                }
+                tags.entry(tag).or_insert(d.d_val(e).into());
+            }
+        }
+    }
+    for (addr_tag, sz_tag, kind) in [
+        (DT_ANDROID_REL, DT_ANDROID_RELSZ, 0u8),
+        (DT_ANDROID_RELA, DT_ANDROID_RELASZ, 1),
+        (DT_RELR, DT_RELRSZ, 2),
+        (DT_ANDROID_RELR, DT_ANDROID_RELRSZ, 2),
+    ] {
+        if budget == 0 {
+            break;
+        }
+        let (Some(&addr), Some(&sz)) = (tags.get(&addr_tag), tags.get(&sz_tag)) else { continue };
+        if sz == 0 || sz > MAX_PACKED_BYTES || !seen.insert(addr) {
+            continue;
+        }
+        let Some(buf) = p.bytes(addr, sz as usize).map(|b| b.to_vec()) else { continue };
+        match kind {
+            0 => run_aps2(p, &buf, false, &mut budget, apply),
+            1 => run_aps2(p, &buf, true, &mut budget, apply),
+            _ => decode_relr(&buf, is_64, p.big, &mut budget, |at| apply(p, at, None, relative_type, 0, true)),
+        }
+    }
+}
+
 fn elf_relocations(f: &object::File, p: &mut Program) {
-    let Some(it) = f.dynamic_relocations() else { return };
     let relative: &[u32] = match p.arch.as_str() {
         "x86_64" => &[8, 37],
         "x86" => &[8, 42],
@@ -1390,44 +1702,58 @@ fn elf_relocations(f: &object::File, p: &mut Program) {
     let by_name: BTreeMap<String, usize> = p.imports.iter().enumerate().map(|(i, x)| (x.name.clone(), i)).collect();
     let n = p.ptr();
     let got_plt = f.section_by_name(".got.plt").map(|s| (s.address(), s.size()));
-    for (at, r) in it {
-        match r.target() {
-            RelocationTarget::Symbol(i) => {
-                let Some(s) = table.as_ref().and_then(|t| t.symbol_by_index(i).ok()) else { continue };
-                if s.kind() == SymbolKind::Tls || s.address() == at {
-                    continue;
+    let mut apply = |p: &mut Program, at: u64, sym: Option<object::SymbolIndex>, r_type: u32, addend: i64, implicit: bool| {
+        if let Some(i) = sym {
+            let Some(s) = table.as_ref().and_then(|t| t.symbol_by_index(i).ok()) else { return };
+            if s.kind() == SymbolKind::Tls || s.address() == at {
+                return;
+            }
+            if s.is_undefined() {
+                let Ok(name) = s.name() else { return };
+                let k = match by_name.get(name) {
+                    Some(&k) => k,
+                    None => import(p, None, name.to_string()),
+                };
+                p.imports[k].slots.push(at);
+                if s.kind() == SymbolKind::Data {
+                    p.imports[k].is_data = true;
                 }
-                if s.is_undefined() {
-                    let Ok(name) = s.name() else { continue };
-                    let k = match by_name.get(name) {
-                        Some(&k) => k,
-                        None => import(p, None, name.to_string()),
-                    };
-                    p.imports[k].slots.push(at);
-                    if s.kind() == SymbolKind::Data {
-                        p.imports[k].is_data = true;
-                    }
-                } else {
-                    let v = s.address().wrapping_add(r.addend() as u64);
-                    p.write(at, v, n);
-                    p.pointers.insert(v);
+            } else {
+                let v = s.address().wrapping_add(addend as u64);
+                p.write(at, v, n);
+                p.pointers.insert(v);
+                if p.segment_at(at).is_some() {
                     p.reloc_slots.push((at, n as u64));
-                    if got_plt.is_some_and(|(a, sz)| at >= a && at - a < sz) {
-                        p.constant.push((at, n as u64));
-                    }
+                }
+                if got_plt.is_some_and(|(a, sz)| at >= a && at - a < sz) {
+                    p.constant.push((at, n as u64));
                 }
             }
-            _ if relative.contains(&elf_type(&r)) => {
-                if !r.has_implicit_addend() {
-                    p.write(at, r.addend() as u64, n);
-                }
-                if let Some(v) = p.read(at, n) {
-                    p.pointers.insert(v);
-                }
+        } else if relative.contains(&r_type) {
+            if !implicit {
+                p.write(at, addend as u64, n);
+            }
+            if let Some(v) = p.read(at, n) {
+                p.pointers.insert(v);
+            }
+            if p.segment_at(at).is_some() {
                 p.reloc_slots.push((at, n as u64));
             }
-            _ => {}
         }
+    };
+    if let Some(it) = f.dynamic_relocations() {
+        for (at, r) in it {
+            let sym = match r.target() {
+                RelocationTarget::Symbol(i) => Some(i),
+                _ => None,
+            };
+            apply(p, at, sym, elf_type(&r), r.addend(), r.has_implicit_addend());
+        }
+    }
+    match f {
+        object::File::Elf32(elf) => elf_packed_relocs(elf, p, false, relative[0], &mut apply),
+        object::File::Elf64(elf) => elf_packed_relocs(elf, p, true, relative[0], &mut apply),
+        _ => {}
     }
 }
 
@@ -2284,5 +2610,199 @@ mod tests {
         let mut no_dir = orig.clone();
         no_dir[pe + 176..pe + 184].fill(0);
         assert!(!is_pic(&no_dir), "PE with empty base relocation directory must have pic=false");
+    }
+
+    fn enc_sleb128(mut v: i64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    #[test]
+    fn aps2_decodes_all_group_flags_and_resets_addend() {
+        // 4 groups covering all 4 flag bits (1, 2, 4, 8), negative addend delta, and addend reset when bit 8 is clear.
+        let mut buf = b"APS2".to_vec();
+        enc_sleb128(7, &mut buf);
+        enc_sleb128(0x2000, &mut buf);
+        // Group 1: INFO | OFFSET_DELTA | ADDEND | HAS_ADDEND (0xf), 2 entries, delta=8, info=0x403, addend=+0x100
+        for v in [2, 0xf, 8, 0x403, 0x100] {
+            enc_sleb128(v, &mut buf);
+        }
+        // Group 2: INFO | HAS_ADDEND (0x9), 2 entries, info=0x403, per-entry (off_delta, add_delta) including negative delta
+        for v in [2, 0x9, 0x403, 0x10, 0x20, 0x18, -0x10] {
+            enc_sleb128(v, &mut buf);
+        }
+        // Group 3: INFO | OFFSET_DELTA (0x3), no HAS_ADDEND -> resets r_addend to 0
+        for v in [2, 0x3, 8, (3i64 << 32) | 0x401] {
+            enc_sleb128(v, &mut buf);
+        }
+        // Group 4: HAS_ADDEND only (0x8), 1 entry -> adds from reset 0
+        for v in [1, 0x8, 0x20, (5i64 << 32) | 0x401, 0x50] {
+            enc_sleb128(v, &mut buf);
+        }
+        let mut got = Vec::new();
+        let mut budget = MAX_PACKED_RELOCS;
+        decode_aps2(&buf, true, &mut budget, |o, i, a| got.push((o, i, a)));
+        assert_eq!(
+            got,
+            vec![
+                (0x2008, 0x403, 0x100),
+                (0x2010, 0x403, 0x100),
+                (0x2020, 0x403, 0x120),
+                (0x2038, 0x403, 0x110),
+                (0x2040, (3u64 << 32) | 0x401, 0),
+                (0x2048, (3u64 << 32) | 0x401, 0),
+                (0x2068, (5u64 << 32) | 0x401, 0x50),
+            ]
+        );
+        // SHT_ANDROID_REL rejects groups with RELOCATION_GROUP_HAS_ADDEND_FLAG.
+        let mut rel_got = Vec::new();
+        let mut rel_budget = MAX_PACKED_RELOCS;
+        decode_aps2(&buf, false, &mut rel_budget, |o, i, a| rel_got.push((o, i, a)));
+        assert!(rel_got.is_empty());
+    }
+
+    #[test]
+    fn relr_decodes_addresses_bitmaps_and_text_slots_fixture() {
+        // 64-bit LE: leading odd bitmap ignored, then base 0x2000 + bitmap bits 0,2 -> 0x2008, 0x2018.
+        let mut raw64 = Vec::new();
+        for w in [0x3u64, 0x2000, 0b1010 | 1] {
+            raw64.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut got64 = Vec::new();
+        let mut budget = MAX_PACKED_RELOCS;
+        decode_relr(&raw64, true, false, &mut budget, |a| got64.push(a));
+        assert_eq!(got64, vec![0x2000, 0x2008, 0x2018]);
+
+        // 32-bit BE: base 0x1000 + bitmap bit 0 and bit 30 -> 0x1004, 0x1004 + 30*4 = 0x107c.
+        let mut raw32 = Vec::new();
+        for w in [0x1000u32, (1u32 << 31) | (1u32 << 1) | 1] {
+            raw32.extend_from_slice(&w.to_be_bytes());
+        }
+        let mut got32 = Vec::new();
+        decode_relr(&raw32, false, true, &mut budget, |a| got32.push(a));
+        assert_eq!(got32, vec![0x1000, 0x1004, 0x107c]);
+
+        // Real GNU ld -z pack-relative-relocs fixture: .relr.dyn slots 0x2e80 and 0x2e88 must enter reloc_slots and pointers.
+        let specs = Specs::open().unwrap();
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/text-slots.x86_64-linux-gnu")).unwrap();
+        let opts = LoadOptions { arch: None, base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
+        let Loaded::Program(p) = load(&bytes, &specs, &opts).unwrap() else { panic!("expected ELF program") };
+        assert!(p.reloc_slots.iter().any(|&(a, sz)| 0x2e80 >= a && 0x2e88 < a + sz), "missing .relr.dyn slots: {:?}", p.reloc_slots);
+        let p0 = p.read(0x2e80, 8).unwrap();
+        let p1 = p.read(0x2e88, 8).unwrap();
+        assert!(p.pointers.contains(&p0) && p.pointers.contains(&p1), "missing .relr.dyn targets {p0:#x}, {p1:#x} in {:?}", p.pointers);
+    }
+
+    #[test]
+    fn damaged_packed_relocs_end_quickly_within_budget() {
+        // 1. Cut off at every prefix of a valid stream, plus overlong SLEB128.
+        let mut valid = b"APS2".to_vec();
+        for v in [2, 0x1000, 2, 0xf, 8, 0x403, 0x200] {
+            enc_sleb128(v, &mut valid);
+        }
+        for cut in 0..valid.len() {
+            let mut budget = 1000;
+            decode_aps2(&valid[..cut], true, &mut budget, |_, _, _| {});
+        }
+        let overlong = [b"APS2".as_slice(), &[0x80; 32]].concat();
+        let mut budget = 1000;
+        let mut count = 0usize;
+        decode_aps2(&overlong, true, &mut budget, |_, _, _| count += 1);
+        assert_eq!(count, 0);
+
+        // 2. Zero group size, negative group size, group_size > remaining, unknown flags.
+        for (total, gs, flags) in [(5, 0, 0), (5, -1, 0), (2, 10, 0), (2, 2, 0x20)] {
+            let mut bad = b"APS2".to_vec();
+            for v in [total, 0, gs, flags] {
+                enc_sleb128(v, &mut bad);
+            }
+            let mut b = 1000;
+            let mut n = 0usize;
+            decode_aps2(&bad, true, &mut b, |_, _, _| n += 1);
+            assert_eq!(n, 0, "({total}, {gs}, {flags})");
+        }
+
+        // 3. Endless group count + huge wrapping offsets: stops cleanly at budget in milliseconds.
+        let mut endless = b"APS2".to_vec();
+        for v in [i64::MAX, -4, i64::MAX, 0xf, 8, 0x403, 0x100] {
+            enc_sleb128(v, &mut endless);
+        }
+        let cap = 4096usize;
+        let mut b = cap;
+        let mut n = 0usize;
+        decode_aps2(&endless, true, &mut b, |_, _, _| n += 1);
+        assert_eq!((n, b), (cap, 0));
+
+        // 4. Hostile RELR stream with dense all-ones bitmaps stops cleanly at budget.
+        let mut relr = Vec::with_capacity(8 * 200);
+        relr.extend_from_slice(&0x1000u64.to_le_bytes());
+        for _ in 0..199 {
+            relr.extend_from_slice(&u64::MAX.to_le_bytes());
+        }
+        let mut rb = 500usize;
+        let mut rn = 0usize;
+        decode_relr(&relr, true, false, &mut rb, |_| rn += 1);
+        assert_eq!((rn, rb), (500, 0));
+    }
+
+    #[test]
+    fn header_end_protects_elf_headers_and_spares_bare_metal() {
+        let mut ehdr = vec![0u8; 0x300];
+        ehdr[0..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        ehdr[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        ehdr[56..58].copy_from_slice(&5u16.to_le_bytes()); // e_phnum -> 64 + 280 = 344
+        let seg = Segment { addr: 0, size: 0x300, data: ehdr.clone(), write: false, exec: false };
+        let p = Program { format: "ELF".into(), bits: 64, ..Default::default() };
+        assert_eq!(p.header_end(&seg), 344);
+
+        // Corrupt e_phnum larger than segment falls back to ELF header size (64).
+        let mut corrupt = ehdr;
+        corrupt[56..58].copy_from_slice(&5000u16.to_le_bytes());
+        let seg_bad = Segment { addr: 0, size: 0x300, data: corrupt, write: false, exec: false };
+        assert_eq!(p.header_end(&seg_bad), 64);
+
+        // Bare-metal segment at address 0 without ELF magic is untouched.
+        let bare = Segment { addr: 0, size: 0x100, data: vec![0x11; 0x100], write: false, exec: true };
+        assert_eq!(p.header_end(&bare), 0);
+    }
+
+    #[test]
+    fn sectionless_and_damaged_relr_elfs_load_safely() {
+        let specs = Specs::open().unwrap();
+        let orig = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/text-slots.x86_64-linux-gnu")).unwrap();
+        let opts = LoadOptions { arch: None, base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
+
+        // 1. Strip all section headers (e_shoff=0, e_shnum=0, e_shstrndx=0): PT_DYNAMIC DT_RELR fallback still finds 0x2e80 and 0x2e88.
+        let mut sectionless = orig.clone();
+        sectionless[40..48].fill(0);
+        sectionless[60..64].fill(0);
+        let Loaded::Program(p) = load(&sectionless, &specs, &opts).unwrap() else { panic!("expected ELF") };
+        assert!(p.reloc_slots.iter().any(|&(a, sz)| 0x2e80 >= a && 0x2e88 < a + sz), "PT_DYNAMIC DT_RELR missed: {:?}", p.reloc_slots);
+
+        // 2. Damaged SHT_RELR (leading odd word + near-u64::MAX + dense bitmaps) through `load` ends quickly without panic.
+        let mut damaged = orig;
+        let shoff = u64::from_le_bytes(damaged[40..48].try_into().unwrap()) as usize;
+        let shent = u16::from_le_bytes(damaged[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(damaged[60..62].try_into().unwrap()) as usize;
+        let relr_sh = (0..shnum).map(|i| shoff + i * shent).find(|&s| u32::from_le_bytes(damaged[s + 4..s + 8].try_into().unwrap()) == 19).unwrap();
+        let payload_off = damaged.len();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x3u64.to_le_bytes()); // odd before any base
+        payload.extend_from_slice(&(u64::MAX - 7).to_le_bytes()); // near u64::MAX
+        for _ in 0..500 {
+            payload.extend_from_slice(&u64::MAX.to_le_bytes());
+        }
+        damaged.extend_from_slice(&payload);
+        damaged[relr_sh + 24..relr_sh + 32].copy_from_slice(&(payload_off as u64).to_le_bytes());
+        damaged[relr_sh + 32..relr_sh + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        let Loaded::Program(_) = load(&damaged, &specs, &opts).unwrap() else { panic!("expected ELF") };
     }
 }

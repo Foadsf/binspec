@@ -1600,3 +1600,69 @@ fn values_the_loader_writes_and_memory_behind_calls_prove_no_number() {
     // What is loaded right behind a call is not its return address, so the number next to it stays one.
     assert!(c.contains("return *param_1 | 0x1370;"), "{c}");
 }
+
+#[test]
+fn packed_relocations_are_read() {
+    for (name, kinds) in [
+        ("packed-relocs.aarch64-linux-gnu", &[0x6000_0002_u32][..]),               // SHT_ANDROID_RELA
+        ("packed-relocs.arm-linux-gnueabihf", &[0x6000_0001]),                     // SHT_ANDROID_REL
+        ("packed-relocs-relr.aarch64-linux-gnu", &[0x6000_0002, 0x6fff_ff00]),     // and SHT_ANDROID_RELR
+    ] {
+        let bytes = std::fs::read(fixture(name)).unwrap();
+        for k in kinds {
+            assert!(bytes.windows(4).any(|w| w == k.to_le_bytes()), "{name} has no section of type {k:#x}");
+        }
+        let c = text(&fixture(name), &["-f", "c"]);
+        assert!(c.contains("writeInterfaceToken(param_1, desc)"), "{name}:\n{c}");
+        assert!(c.contains("writeInterfaceToken(param_1, \"android.hardware.gnss.IGnssCallback\")"), "{name}:\n{c}");
+        assert!(c.contains("* 7 + 3"), "{name}, a function that only a relocation names:\n{c}");
+        assert!(!c.contains("464c457f"), "{name}:\n{c}");
+        // A program that reads its own header on purpose still does.
+        let magic = &c[c.find("ehdr_magic(").unwrap()..];
+        assert!(magic[..magic.find("\n}\n").unwrap()].contains("127"), "{name}:\n{magic}");
+
+        // Where the sections do not say what they hold, the dynamic segment does.
+        let mut hidden = bytes.clone();
+        for k in kinds {
+            let at = hidden.windows(4).position(|w| w == k.to_le_bytes()).unwrap();
+            hidden[at..at + 4].copy_from_slice(&1_u32.to_le_bytes()); // SHT_PROGBITS
+        }
+        let h = text(&temporary(&format!("hidden-{name}"), &hidden), &["-f", "c"]);
+        let code = |c: &str| c.lines().filter(|l| !l.contains("SHA-256")).collect::<Vec<_>>().join("\n");
+        assert_eq!(code(&h), code(&c), "{name}");
+
+        // Relocations that nobody can read leave the pointers 0. That is not the address of the ELF header.
+        let mut unread = bytes;
+        let at = unread.windows(4).position(|w| w == b"APS2").unwrap();
+        unread[at] = b'X';
+        let c = text(&temporary(&format!("unread-{name}"), &unread), &["-f", "c"]);
+        assert!(!c.contains("464c457f") && !c.contains(&0x464c_457f_u32.to_string()), "{name}, unread:\n{c}");
+    }
+}
+#[test]
+fn no_elf_sample_prints_elf_header_as_number() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        if bytes.len() < 16 || !bytes.starts_with(b"\x7fELF") {
+            continue;
+        }
+        checked += 1;
+        let big = bytes[5] == 2;
+        let hdr8 = if big {
+            u64::from_be_bytes(bytes[0..8].try_into().unwrap())
+        } else {
+            u64::from_le_bytes(bytes[0..8].try_into().unwrap())
+        };
+        let c = text(&path, &["-q", "-f", "c"]);
+        let hex8 = format!("{hdr8:x}");
+        let dec8 = format!("{hdr8}");
+        assert!(!c.contains(&hex8) && !c.contains(&dec8), "{} printed 8-byte ELF header {hdr8:#x}:\n{c}", path.display());
+    }
+    assert!(checked >= 30, "expected at least 30 ELF samples, checked {checked}");
+}

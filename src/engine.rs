@@ -236,7 +236,17 @@ impl Engine {
             unsafe { bs_add_truncation(s, xml.as_ptr()) };
         }
         for g in &p.segments {
-            unsafe { bs_add_segment(s, g.addr, g.size, g.data.as_ptr(), g.data.len(), (!g.write) as c_int) };
+            let skip = if g.write { 0 } else { p.header_end(g) };
+            if skip > 0 {
+                let cut = (skip as usize).min(g.data.len());
+                unsafe { bs_add_segment(s, g.addr, skip, g.data.as_ptr(), cut, 0) };
+                if skip < g.size {
+                    let rest = &g.data[cut..];
+                    unsafe { bs_add_segment(s, g.addr + skip, g.size - skip, rest.as_ptr(), rest.len(), 1) };
+                }
+            } else {
+                unsafe { bs_add_segment(s, g.addr, g.size, g.data.as_ptr(), g.data.len(), (!g.write) as c_int) };
+            }
         }
         for &(a, n) in &p.constant {
             unsafe { bs_add_constant(s, a, n) };
