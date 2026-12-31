@@ -477,6 +477,17 @@ fn refine_callgraph_signatures(m: &mut Model) {
     }
 }
 
+/// Follow forwarding stubs (PLT entries, ARM/Thumb veneers) to their final target.
+fn resolve_thunk(thunks: &BTreeMap<u64, u64>, mut a: u64) -> u64 {
+    for _ in 0..16 {
+        match thunks.get(&a) {
+            Some(&t) if t != a => a = t,
+            _ => break,
+        }
+    }
+    a
+}
+
 /// Addresses at which linkers put import stubs.
 fn stub_candidates(p: &Program) -> Vec<u64> {
     let mut v = Vec::new();
@@ -515,7 +526,22 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     candidates.extend(&p.stubs);
     d.thunks.extend(&p.aliases);
     d.known.extend(p.aliases.keys());
-    let of_stub = |a: u64| if p.mapped { thumb_at(p, a) } else { p.thumb.get(&a).copied().or((p.format == "ELF").then_some(false)) };
+    let of_stub = |a: u64| {
+        if p.mapped {
+            thumb_at(p, a)
+        } else {
+            p.thumb.get(&a).copied().or_else(|| {
+                if p.format != "ELF" {
+                    return None;
+                }
+                // GNU ld, gold and lld prepend `bx pc` (0x4778) + padding (`nop`/`b #-6`) to inline Thumb PLT entries.
+                let thumb_plt = p.arch == "arm"
+                    && p.read(a, 2) == Some(0x4778)
+                    && matches!(p.read(a + 2, 2), Some(0x46c0 | 0xbf00 | 0xe7fd | 0x0000));
+                Some(thumb_plt)
+            })
+        }
+    };
     pool.tell(candidates.iter().map(|&a| Known { addr: a, noreturn: false, thumb: of_stub(a), like: None, declare: None }));
     for out in pool.run(&candidates, true, &|_| ()) {
         if out.thunk && out.calls.len() == 1 && externals.contains_key(&out.calls[0].0) {
@@ -872,7 +898,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             let resolve = |c: &Call| {
                 let Target::Function(n) = &c.target else { return None };
                 let at = function_address(n)?;
-                Some((at, d.thunks.get(&at).copied().unwrap_or(at)))
+                Some((at, resolve_thunk(&d.thunks, at)))
             };
             let mut changed = BTreeSet::new();
             assigned(&l.body, &mut changed);
@@ -945,7 +971,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 .iter()
                 .map(|t| {
                     let t = p.aliases.get(t).copied().unwrap_or(*t);
-                    let t = d.thunks.get(&t).copied().unwrap_or(t);
+                    let t = resolve_thunk(&d.thunks, t);
                     let text = match externals.get(&t) {
                         Some(n) => crate::libc::prototype(crate::libc::bare(n), t, p.bits, p.format == "PE" || p.format == "COFF"),
                         None => d.done.get(&t).and_then(|g| header(&g.out.code, t)),
@@ -1157,13 +1183,8 @@ enum Callee {
 }
 
 impl Resolver<'_> {
-    fn callee(&self, mut a: u64) -> Callee {
-        for _ in 0..16 {
-            match self.thunks.get(&a) {
-                Some(&t) if t != a => a = t,
-                _ => break,
-            }
-        }
+    fn callee(&self, a: u64) -> Callee {
+        let a = resolve_thunk(self.thunks, a);
         if let Some(n) = self.imports.get(&a) {
             return Callee::Import(n.clone());
         }
@@ -1811,7 +1832,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         let Some(l) = d.done.get(e).and_then(|f| f.lifted.as_ref()) else { continue };
         walk_ref(&l.body, &mut |_| {}, &mut |c| {
             let Target::Function(n) = &c.target else { return };
-            let a = function_address(n).map(|a| d.thunks.get(&a).copied().unwrap_or(a));
+            let a = function_address(n).map(|a| resolve_thunk(&d.thunks, a));
             let start = a.and_then(|a| ext.get(&a)).copied().unwrap_or("");
             let Some(&(_, position)) = START.iter().find(|s| s.0 == start) else { return };
             // 64-bit PowerPC passes a structure that holds the pointer.

@@ -1383,4 +1383,71 @@ mod tests {
         let r2 = e.decompile(0x1000, 200, false);
         assert!(r2.code.contains("0x20010") || r2.code.contains("131088"), "gp=0x20000:\n{}", r2.code);
     }
+
+    /// Thumb `bx pc` transitions to ARM at `(pc + 4) & ~3` for both stubs and mixed functions,
+    /// computed ARM/Thumb stubs preserve target mode (bit 0), and no temporary TMode leaks.
+    #[test]
+    fn arm_bx_pc_and_interworking_stubs() {
+        let _lock = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 0x1000: Thumb mixed_fn (bx pc at 4n+2, no nop): adds r0,#3; bx pc; .arm add r0,r0,#5; bx lr
+        // 0x100c: Thumb stub_b: bx pc; nop; .arm ldr ip,[pc]; add pc,ip,pc; .word 0; (0x101c) b 0x1040
+        // 0x1020: Thumb stub_c: bx pc; nop; .arm ldr pc,[pc,#-4]; .word 0x1040
+        // 0x102c: Thumb stub_v7 (ARM target 0x1040): movw ip,#0x1040; movt ip,#0; bx ip
+        // 0x1038: Thumb neighbor: adds r0,r0,r1; bx lr (must stay Thumb after mixed_fn/stubs!)
+        // 0x1040: ARM target: add r0,r0,#17; bx lr
+        let code: Vec<u8> = [
+            // 0x1000: adds r0, #3 (0x3003); bx pc (0x4778)
+            0x03, 0x30, 0x78, 0x47,
+            // 0x1004: .arm add r0, r0, #5 (0xe2800005); bx lr (0xe12fff1e)
+            0x05, 0x00, 0x80, 0xe2, 0x1e, 0xff, 0x2f, 0xe1,
+            // 0x100c: bx pc (0x4778); nop (0x46c0)
+            0x78, 0x47, 0xc0, 0x46,
+            // 0x1010: .arm ldr ip, [pc] (0xe59fc000); add pc, ip, pc (0xe08cf00f); .word 0x24 (0x1040 - 0x1014 - 8 = 0x24)
+            0x00, 0xc0, 0x9f, 0xe5, 0x0f, 0xf0, 0x8c, 0xe0, 0x24, 0x00, 0x00, 0x00,
+            // 0x101c: .arm b 0x1040 (imm = (0x1040 - 0x1024)/4 = 7 -> 0xea000007)
+            0x07, 0x00, 0x00, 0xea,
+            // 0x1020: bx pc (0x4778); b #-6 (0xe7fd); .arm ldr pc, [pc, #-4] (0xe51ff004); .word 0x1040
+            0x78, 0x47, 0xfd, 0xe7, 0x04, 0xf0, 0x1f, 0xe5, 0x40, 0x10, 0x00, 0x00,
+            // 0x102c: movw ip, #0x1040 (f241 0c40); movt ip, #0 (f2c0 0c00); bx ip (4760); nop (bf00)
+            0x41, 0xf2, 0x40, 0x0c, 0xc0, 0xf2, 0x00, 0x0c, 0x60, 0x47, 0x00, 0xbf,
+            // 0x1038: Thumb neighbor: adds r0, r0, r1 (0x1840); bx lr (0x4770); nop; nop
+            0x40, 0x18, 0x70, 0x47, 0x00, 0xbf, 0x00, 0xbf,
+            // 0x1040: ARM target: add r0, r0, #17 (0xe2800011); bx lr (0xe12fff1e)
+            0x11, 0x00, 0x80, 0xe2, 0x1e, 0xff, 0x2f, 0xe1,
+        ].to_vec();
+        let e = raw_engine("ARM:LE:32:v8", 0x1000, &code, &[(0x1000, true), (0x1040, false)]);
+        for (a, t) in [(0x1000, true), (0x100c, true), (0x1020, true), (0x102c, true), (0x1038, true), (0x1040, false)] {
+            e.function(&Known { addr: a, noreturn: false, thumb: Some(t), like: None, declare: None }, true).unwrap();
+        }
+        // Mixed Thumb->ARM function without nop (bx pc at 4n+2) computes param_1 + 8 cleanly.
+        let mixed = e.decompile(0x1000, 200, false);
+        assert!(mixed.warnings.is_empty() && mixed.code.contains("param_1 + 8"), "mixed_fn:\n{}\nwarns={:?}", mixed.code, mixed.warnings);
+        // All three stub forms resolve to ARM target 0x1040 with thumb=Some(false) and thunk=true.
+        for stub_addr in [0x100c, 0x1020, 0x102c] {
+            let s = e.decompile(stub_addr, 200, false);
+            assert!(s.warnings.is_empty() && s.thunk && s.calls == [(0x1040, Some(false))], "stub {stub_addr:#x}: thunk={} calls={:?} warns={:?}\n{}", s.thunk, s.calls, s.warnings, s.code);
+        }
+        // Temporary ARM context inside mixed_fn/stubs must not leak to Thumb neighbor 0x1038.
+        let mut tmode = 0;
+        assert_eq!(unsafe { bs_get_context(e.s, c"TMode".as_ptr(), 0x1004, &mut tmode) }, 0);
+        assert_eq!(tmode, 1, "TMode at 0x1004 leaked after mixed_fn");
+        let nb = e.decompile(0x1038, 200, false);
+        assert!(nb.warnings.is_empty() && nb.code.contains("param_1 + param_2"), "neighbor:\n{}", nb.code);
+        // Safety net: falling through past symbol end into a known function warns; tail call does not.
+        let tail = e.attempt(0x101c, 200, false, 0x1020, false);
+        assert!(!tail.warnings.iter().any(|w| w.contains("past the size")), "tail call warned: {:?}", tail.warnings);
+        let ov_code = [0x01, 0x30, 0x02, 0x30, 0x70, 0x47]; // 0x1000: adds r0,#1; 0x1002: adds r0,#2; bx lr
+        let ov = raw_engine("ARM:LE:32:v8", 0x1000, &ov_code, &[(0x1000, true)]);
+        for a in [0x1000, 0x1002] {
+            ov.function(&Known { addr: a, noreturn: false, thumb: Some(true), like: None, declare: None }, true).unwrap();
+        }
+        let ov_out = ov.attempt(0x1000, 200, false, 0x1002, false);
+        assert!(ov_out.warnings.iter().any(|w| w.contains("past the size of this symbol")), "missing overrun warning: {:?}", ov_out.warnings);
+        // Big-endian ARM (BE32): Thumb `bx pc; nop` -> ARM `add r0, r0, #5; bx lr`.
+        let be_code = [0x47, 0x78, 0x46, 0xc0, 0xe2, 0x80, 0x00, 0x05, 0xe1, 0x2f, 0xff, 0x1e];
+        let be = raw_engine("ARM:BE:32:v8", 0x1000, &be_code, &[(0x1000, true)]);
+        be.function(&Known { addr: 0x1000, noreturn: false, thumb: Some(true), like: None, declare: None }, true).unwrap();
+        let be_out = be.decompile(0x1000, 200, false);
+        assert!(be_out.warnings.is_empty() && be_out.code.contains("param_1 + 5"), "BE32 bx pc:\n{}\nwarns={:?}", be_out.code, be_out.warnings);
+    }
 }

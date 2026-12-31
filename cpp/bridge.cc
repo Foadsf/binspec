@@ -209,6 +209,8 @@ public:
   }
 };
 
+class ShiftedContext;
+
 class MemorySleigh : public Sleigh {
   const uint1 *sla;
   size_t slaLen;
@@ -236,6 +238,9 @@ class MemorySleigh : public Sleigh {
   }
 
 public:
+  bool isArm = false;
+  ShiftedContext *shifted = nullptr;
+
   MemorySleigh(LoadImage *ld, ContextDatabase *c, const uint1 *p, size_t n) : Sleigh(ld, c), sla(p), slaLen(n), img(ld), ctx(c) {}
   void invalidate(void) const
   {
@@ -266,15 +271,7 @@ public:
   }
   /// Code that goes on where the program has ended is bad code, and no reason to give up on what comes
   /// before it: a function whose last call does not return may well be the last one in its segment.
-  int4 oneInstruction(PcodeEmit &emit, const Address &a) const override
-  {
-    refresh();
-    try {
-      return Sleigh::oneInstruction(emit, a);
-    } catch (const DataUnavailError &e) {
-      throw BadDataError(e.explain);
-    }
-  }
+  int4 oneInstruction(PcodeEmit &emit, const Address &a) const override;
 };
 
 /// V < c || V == c  =>  V < c + 1, where the comparisons see V through different sums.
@@ -442,26 +439,52 @@ public:
   }
 };
 
-/// Maps shifted code addresses back to their real context (e.g. ARM `TMode`) without poisoning ContextCache.
+/// Maps shifted code addresses back to their real context (e.g. ARM `TMode`) without poisoning ContextCache,
+/// and holds temporary per-function ARM-mode addresses behind Thumb `bx pc` without mutating ContextInternal.
 class ShiftedContext : public ContextInternal {
 public:
   uintb shift = 0;
   AddrSpace *codeSpace = nullptr;
+  int4 tmodeWord = -1;
+  uintm tmodeMask = 0;
+  std::set<uintb> localArm;
+  mutable std::vector<uintm> localBuf;
 
+  void registerVariable(const string &nm, int4 sbit, int4 ebit) override
+  {
+    ContextInternal::registerVariable(nm, sbit, ebit);
+    if (nm == "TMode") {
+      ContextBitRange r(sbit, ebit);
+      tmodeWord = r.getWord();
+      tmodeMask = r.getMask() << r.getShift();
+    }
+  }
+  const uintm *patch(const Address &real, const uintm *res) const
+  {
+    if (localArm.count(real.getOffset()) == 0 || tmodeWord < 0) return res;
+    int4 sz = getContextSize();
+    if ((int4)localBuf.size() < sz) localBuf.resize(sz);
+    std::memcpy(localBuf.data(), res, (size_t)sz * sizeof(uintm));
+    localBuf[tmodeWord] &= ~tmodeMask;
+    return localBuf.data();
+  }
   const uintm *getContext(const Address &addr) const override
   {
-    if (shift != 0 && addr.getSpace() == codeSpace)
-      return ContextInternal::getContext(Address(codeSpace, codeSpace->wrapOffset(addr.getOffset() - shift)));
-    return ContextInternal::getContext(addr);
+    Address real = (shift != 0 && addr.getSpace() == codeSpace)
+      ? Address(codeSpace, codeSpace->wrapOffset(addr.getOffset() - shift))
+      : addr;
+    const uintm *res = ContextInternal::getContext(real);
+    return (!localArm.empty() && addr.getSpace() == codeSpace) ? patch(real, res) : res;
   }
   const uintm *getContext(const Address &addr, uintb &first, uintb &last) const override
   {
-    if (shift != 0 && addr.getSpace() == codeSpace) {
+    if (addr.getSpace() == codeSpace && (shift != 0 || !localArm.empty())) {
+      Address real = shift != 0 ? Address(codeSpace, codeSpace->wrapOffset(addr.getOffset() - shift)) : addr;
       uintb f = 0, l = 0;
-      const uintm *res = ContextInternal::getContext(Address(codeSpace, codeSpace->wrapOffset(addr.getOffset() - shift)), f, l);
+      const uintm *res = ContextInternal::getContext(real, f, l);
       first = 1;
       last = 0;
-      return res;
+      return !localArm.empty() ? patch(real, res) : res;
     }
     return ContextInternal::getContext(addr, first, last);
   }
@@ -531,7 +554,10 @@ protected:
   }
   Translate *buildTranslator(DocumentStorage &) override
   {
-    return new MemorySleigh(loader, context, sla.data(), sla.size());
+    auto *sl = new MemorySleigh(loader, context, sla.data(), sla.size());
+    sl->isArm = family == ARM;
+    sl->shifted = shiftedContext;
+    return sl;
   }
   void modifySpaces(Translate *trans) override
   {
@@ -580,6 +606,13 @@ bool isExchange(const MemoryArchitecture *arch, uintb at, bool thumb)
 {
   if (!thumb) return wordAt(arch, at, 4) >> 25 == 0x7d;
   return (wordAt(arch, at, 2) & 0xf800) == 0xf000 && (wordAt(arch, at + 2, 2) & 0xd000) == 0xc000;
+}
+
+/// Thumb `bx pc` (0x4778) jumps to `(pc + 4) & ~3` in ARM state (ARM ARM A8.8.27).
+bool isThumbBxPc(const MemoryArchitecture *arch, uintb at)
+{
+  return arch->family == MemoryArchitecture::ARM && arch->shiftedContext != nullptr && arch->shiftedContext->tmodeWord >= 0 &&
+    arch->context->getVariable("TMode", Address(arch->getDefaultCodeSpace(), at)) != 0 && wordAt(arch, at, 2) == 0x4778;
 }
 
 /// Light control-flow walk over raw p-code. Finds jumps that are really tail calls, and
@@ -878,6 +911,154 @@ public:
     ops.push_back(r);
   }
 };
+
+/// Thumb `bx pc` (0x4778) switches to ARM at `Align(pc + 4, 4)` without polluting ContextDatabase.
+/// SLEIGH's ARM description emits an indirect branch to unaligned `pc + 4` and leaves `TMode` unchanged.
+int4 MemorySleigh::oneInstruction(PcodeEmit &emit, const Address &a) const
+{
+  refresh();
+  try {
+    if (isArm && shifted != nullptr && shifted->tmodeWord >= 0 && a.getSpace() == shifted->codeSpace &&
+        (ctx->getContext(a)[shifted->tmodeWord] & shifted->tmodeMask) != 0) {
+      uint1 b[2] = {0};
+      img->loadFill(b, 2, a);
+      uint4 hw = a.getSpace()->isBigEndian() ? ((uint4)b[0] << 8 | b[1]) : ((uint4)b[1] << 8 | b[0]);
+      if (hw == 0x4778) {
+        RawCollect raw;
+        bool hadShift = shifted->shift != 0;
+        if (!hadShift) const_cast<MemorySleigh *>(this)->allowContextSet(false);
+        try {
+          Sleigh::oneInstruction(raw, a);
+        } catch (...) {
+          if (!hadShift) const_cast<MemorySleigh *>(this)->allowContextSet(true);
+          throw;
+        }
+        if (!hadShift) const_cast<MemorySleigh *>(this)->allowContextSet(true);
+        uintb dstOff = a.getSpace()->wrapOffset((a.getOffset() + 4) & ~(uintb)3);
+        VarnodeData dst{a.getSpace(), dstOff, a.getSpace()->getAddrSize()};
+        bool hasCond = false;
+        for (const RawOp &o : raw.ops)
+          if (o.opc == CPUI_CBRANCH) hasCond = true;
+        if (!hasCond) {
+          emit.dump(a, CPUI_BRANCH, nullptr, &dst, 1);
+        } else {
+          for (RawOp &o : raw.ops) {
+            if (o.opc == CPUI_BRANCHIND) emit.dump(a, CPUI_BRANCH, nullptr, &dst, 1);
+            else emit.dump(a, o.opc, o.hasOut ? &o.out : nullptr, o.n > 0 ? o.in : nullptr, o.n);
+          }
+        }
+        return 2;
+      }
+    }
+    return Sleigh::oneInstruction(emit, a);
+  } catch (const DataUnavailError &e) {
+    throw BadDataError(e.explain);
+  }
+}
+
+/// Evaluates a short straight-line ARM/Thumb stub ending in an indirect jump (`bx ip`, `ldr pc,[pc,#-4]`,
+/// `add pc,ip,pc`, `movw/movt/[add pc]/bx ip`) to recover the exact target address and Thumb bit (bit 0).
+/// It does not look back past `joins`, where a jump from elsewhere can bring other values along.
+bool armStubTarget(const MemoryArchitecture *arch, AddrSpace *spc, const std::map<uintb, int4> &seen, const std::set<uintb> &joins, uintb at, uintb &target, bool &thumb)
+{
+  if (arch->family != MemoryArchitecture::ARM) return false;
+  std::vector<uintb> path{at};
+  for (auto i = seen.find(at); path.size() < 8 && i != seen.begin() && joins.count(i->first) == 0;) {
+    auto prev = std::prev(i);
+    if (prev->first + prev->second != i->first) break;
+    path.push_back(prev->first);
+    i = prev;
+  }
+  struct Val { bool ok = false; uintb v = 0, raw = 0; int4 size = 0; };
+  typedef std::pair<AddrSpace *, uintb> Place;
+  std::map<Place, Val> regs;
+  std::vector<std::pair<uintb, Val>> uniq;
+  bool big = spc->isBigEndian();
+  auto loadConst = [&](uintb addr, int4 sz) -> Val {
+    if (sz <= 0 || sz > 8 || arch->extSlots.count(addr) != 0 || !isReadonlyAddr(arch->image, addr)) return {};
+    uint1 b[8] = {0};
+    try { arch->image->loadFill(b, sz, Address(spc, addr)); } catch (const LowlevelError &) { return {}; }
+    uintb v = 0;
+    for (int4 k = 0; k < sz; ++k) v = (v << 8) | b[big ? k : sz - 1 - k];
+    return {true, v, v, sz};
+  };
+  auto rd = [&](const VarnodeData &d) -> Val {
+    if (d.space->getType() == IPTR_CONSTANT) return {true, d.offset, d.offset, (int4)d.size};
+    if (d.space == spc) return loadConst(d.offset, (int4)d.size);
+    if (d.space->getType() == IPTR_INTERNAL) {
+      for (auto it = uniq.rbegin(); it != uniq.rend(); ++it)
+        if (it->first == d.offset && it->second.size == (int4)d.size) return it->second;
+      return {};
+    }
+    auto it = regs.find(Place(d.space, d.offset));
+    return it != regs.end() && it->second.size == (int4)d.size ? it->second : Val{};
+  };
+  auto wr = [&](const VarnodeData &d, const Val &x) {
+    if (d.space->getType() == IPTR_INTERNAL) { uniq.push_back({d.offset, x}); return; }
+    if (d.space == spc) return;
+    if (x.ok) regs[Place(d.space, d.offset)] = x;
+    else regs.erase(Place(d.space, d.offset));
+  };
+  RawCollect raw;
+  for (auto p = path.rbegin(); p != path.rend(); ++p) {
+    raw.ops.clear();
+    uniq.clear();
+    try { arch->translate->oneInstruction(raw, Address(spc, *p)); } catch (const LowlevelError &) { return false; }
+    bool lastInsn = *p == at;
+    for (const RawOp &o : raw.ops) {
+      if (o.opc == CPUI_CBRANCH) return false;
+      if (o.opc == CPUI_BRANCHIND && lastInsn && o.n > 0) {
+        Val dst = rd(o.in[0]);
+        if (!dst.ok) return false;
+        target = dst.v & ~(uintb)1;
+        thumb = (dst.raw & 1) != 0;
+        return true;
+      }
+      if (!o.hasOut) continue;
+      int4 osz = (int4)o.out.size;
+      uintb omask = calc_mask(osz);
+      Val va = o.opc == CPUI_LOAD ? Val{} : (o.n > 0 ? rd(o.in[0]) : Val{});
+      Val vb = o.n > 1 ? rd(o.in[1]) : Val{};
+      Val r;
+      if (o.opc == CPUI_LOAD && o.n >= 2 && vb.ok) {
+        r = loadConst(vb.v, osz);
+      } else if (o.opc == CPUI_COPY && va.ok) {
+        r = {true, va.v & omask, lastInsn ? va.raw : (va.v & omask), osz};
+      } else if (o.opc == CPUI_INT_ZEXT && va.ok) {
+        uintb v = (va.v & calc_mask(o.in[0].size)) & omask;
+        r = {true, v, v, osz};
+      } else if (o.opc == CPUI_INT_SEXT && va.ok) {
+        uintb v = sign_extend(va.v, o.in[0].size, osz) & omask;
+        r = {true, v, v, osz};
+      } else if (o.opc == CPUI_SUBPIECE && va.ok && vb.ok) {
+        uintb sh = vb.v * 8, v = sh < 64 ? ((va.v >> sh) & omask) : 0;
+        r = {true, v, v, osz};
+      } else if (o.opc == CPUI_PIECE && va.ok && vb.ok) {
+        uintb v = ((va.v << (o.in[1].size * 8)) | (vb.v & calc_mask(o.in[1].size))) & omask;
+        r = {true, v, v, osz};
+      } else if (va.ok && vb.ok) {
+        uintb v = 0;
+        bool good = true;
+        switch (o.opc) {
+        case CPUI_INT_ADD: v = (va.v + vb.v) & omask; break;
+        case CPUI_INT_SUB: v = (va.v - vb.v) & omask; break;
+        case CPUI_INT_OR:  v = (va.v | vb.v) & omask; break;
+        case CPUI_INT_AND: v = (va.v & vb.v) & omask; break;
+        case CPUI_INT_XOR: v = (va.v ^ vb.v) & omask; break;
+        case CPUI_INT_LEFT: if (vb.v < 64) v = (va.v << vb.v) & omask; else good = false; break;
+        case CPUI_INT_RIGHT: if (vb.v < 64) v = ((va.v & calc_mask(o.in[0].size)) >> vb.v) & omask; else good = false; break;
+        default: good = false; break;
+        }
+        if (good) {
+          bool keepRaw = lastInsn && o.opc == CPUI_INT_AND && (vb.v == 0xfffffffeULL || vb.v == 0xfffffffcULL);
+          r = {true, v, keepRaw ? va.raw : v, osz};
+        }
+      }
+      wr(o.out, r);
+    }
+  }
+  return false;
+}
 
 /// Differential shifted-address p-code evaluator: decodes each instruction at `pc` and `pc + D`
 /// so values that move by `D` are addresses and values that stay fixed are plain numbers.
@@ -2093,6 +2274,17 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     // Clearing a function keeps these, among them the calls an earlier reading resolved.
     fd->getOverride() = Override();
     MemoryArchitecture *arch = s->arch.get();
+    // Temporary ARM-mode addresses after Thumb `bx pc` live only for this function.
+    struct LocalArmGuard {
+      MemoryArchitecture *a;
+      ~LocalArmGuard()
+      {
+        if (a->shiftedContext != nullptr && !a->shiftedContext->localArm.empty()) {
+          a->shiftedContext->localArm.clear();
+          if (auto *sl = dynamic_cast<const MemorySleigh *>(a->translate)) sl->invalidate();
+        }
+      }
+    } localArmGuard{arch};
     // A SLEIGH context commit in an earlier function can have changed this.
     auto mode = s->modes.find(entry.getOffset());
     if (mode != s->modes.end() && arch->context->getVariable("TMode", entry) != mode->second) {
@@ -2108,7 +2300,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     FlowScan scan;
     scan.model = arch->defaultfp;
     std::map<uintb, int4> seen;
-    std::vector<uintb> work{entry.getOffset()};
+    std::vector<std::pair<uintb, bool>> work{{entry.getOffset(), false}};
     std::vector<uintb> tails, indirects;
     std::set<uintb> jumps, forwards, checks, targets;
     std::map<uintb, std::vector<uintb>> sites; // calls, and what they call if that is known
@@ -2116,6 +2308,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     bool plainReturn = false;
     uint64_t decisions = 0;
     bool anyBranch = false;
+    uintb overrunAt = 0;
     std::map<uintb, std::vector<Address>> read; // jump tables found here, by position of the jump
     std::map<uintb, std::pair<uintb, int4>> bases; // where they start, and the size of an entry
     std::map<uintb, uintb> far; // targets of jumps in two steps, by position of the second
@@ -2127,9 +2320,14 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     };
     auto follow = [&] {
     while (!work.empty() && seen.size() < max_insns) {
-      uintb pc = work.back();
+      uintb pc = work.back().first;
+      bool arm = work.back().second;
       work.pop_back();
       while (seen.size() < max_insns && seen.find(pc) == seen.end()) {
+        if (arm && arch->shiftedContext != nullptr && arch->shiftedContext->localArm.insert(pc).second) {
+          if (auto *sl = dynamic_cast<const MemorySleigh *>(arch->translate)) sl->invalidate();
+        }
+        bool bxpc = !arm && isThumbBxPc(arch, pc);
         int4 len;
         scan.reset();
         try {
@@ -2146,7 +2344,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           anyBranch = true;
           checks.insert(pc);
           if (t != pc + (uintb)len) targets.insert(t);
-          work.push_back(t);
+          work.push_back({t, arm});
         }
         for (auto v = scan.indirect.begin(); v != scan.indirect.end();) {
           uintb t;
@@ -2159,16 +2357,23 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           v = scan.indirect.erase(v);
         }
         for (uintb t : scan.branch) {
+          if (bxpc) {
+            // Inline Thumb->ARM switch (`bx pc`): keep following in ARM mode as part of this function/stub.
+            work.push_back({t, true});
+            continue;
+          }
           arch->lookups->asked.insert(Address(spc, t));
           auto f = s->functions.find(t);
           if (f != s->functions.end() && t != entry.getOffset()) {
             tails.push_back(pc);
             forwards.insert(t);
+            if (arch->family == MemoryArchitecture::ARM && !s->modes.empty())
+              callModes[t] = arch->context->getVariable("TMode", Address(spc, pc)) != 0;
           } else {
             anyBranch = true;
             jumps.insert(t);
             if (t != pc + (uintb)len) targets.insert(t);
-            work.push_back(t);
+            work.push_back({t, arm});
           }
         }
         for (const VarnodeData &v : scan.indirect) {
@@ -2202,10 +2407,27 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
         }
         if (!scan.falls || stops) break;
         pc += len;
+        if (!is_stub && last != 0 && overrunAt == 0 && pc >= last && pc != entry.getOffset()) {
+          if (pc < last + 16) arch->lookups->asked.insert(Address(spc, pc));
+          if (s->functions.count(pc) != 0) overrunAt = pc;
+        }
       }
     }
     };
     follow();
+    // Resolve constant ARM/Thumb indirect-jump stubs (`ldr ip,[pc]; add pc,ip,pc`, `ldr pc,[pc,#-4]`,
+    // `movw/movt/[add pc]/bx ip`) so the target address and its ARM/Thumb bit (bit 0) are preserved.
+    if (arch->family == MemoryArchitecture::ARM && !is_stub) {
+      for (uintb at : indirects) {
+        uintb t = 0;
+        bool thumb = false;
+        if (armStubTarget(arch, spc, seen, targets, at, t, thumb) && t != entry.getOffset() && arch->image->find(t) != nullptr) {
+          far[at] = t;
+          if (!s->modes.empty()) callModes[t] = thumb;
+          arch->lookups->asked.insert(Address(spc, t));
+        }
+      }
+    }
     // On a retry, read the tables the decompiler found no end for. The first time, only those with
     // an index of one byte that nothing tests: the decompiler takes them to have 256 entries, and
     // following what lies behind the real ones can take minutes.
@@ -2268,7 +2490,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
           list.push_back(Address(spc, v));
         }
         if (list.size() < 2) continue;
-        for (const Address &a : list) work.push_back(a.getOffset());
+        bool jtArm = arch->shiftedContext != nullptr && arch->shiftedContext->localArm.count(at) != 0;
+        for (const Address &a : list) work.push_back({a.getOffset(), jtArm});
         decisions += std::set<Address>(list.begin(), list.end()).size() - 1;
         anyBranch = true;
         read[at] = list;
@@ -2349,7 +2572,8 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       std::set<uintb> targets;
       for (int4 k = 0; k < jt->numEntries(); ++k) targets.insert(jt->getAddressByIndex(k).getOffset());
       if (targets.empty() || !tabled.insert(jt->getOpAddress().getOffset()).second) continue;
-      work.insert(work.end(), targets.begin(), targets.end());
+      bool jtArm = arch->shiftedContext != nullptr && arch->shiftedContext->localArm.count(jt->getOpAddress().getOffset()) != 0;
+      for (uintb t : targets) work.push_back({t, jtArm});
       decisions += targets.size() - 1;
       anyBranch = true;
     }
@@ -2510,6 +2734,17 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     // Contiguous extent from the entry; out-of-line parts do not count towards the size.
     for (auto it = seen.find(end); it != seen.end() && it->first <= end + 16; ++it)
       end = std::max<uintb>(end, it->first + it->second);
+    if (overrunAt != 0) {
+      bool live = false;
+      for (auto o = fd->beginOpAlive(); o != fd->endOpAlive(); ++o) {
+        uintb oa = (*o)->getAddr().getOffset();
+        if (oa >= overrunAt && oa < end) { live = true; break; }
+      }
+      if (live) {
+        const char msg[] = "Code continues past the size of this symbol into another function";
+        emit(ctx, K_WARNING, s->bytes(Address(spc, overrunAt)), msg, sizeof(msg) - 1);
+      }
+    }
     for (uintb t : jumps)
       if (t < entry.getOffset() || t >= end) emit(ctx, K_JUMP, s->bytes(Address(spc, t)), "", 0);
     if (s->locate) {

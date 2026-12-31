@@ -83,6 +83,8 @@ fn output_does_not_depend_on_scheduling() {
         "sample.x86_64-windows-gnu",
         "sample.arm-linux-gnueabihf",
         "modes.arm-linux-gnueabihf",
+        "stubs-pic.arm-linux-gnueabihf",
+        "arm-mixed.arm-linux-gnueabihf",
         "sample.mips-linux-gnueabi",
         "sample.aarch64-macos",
         "sample.riscv64-linux-gnu",
@@ -106,9 +108,11 @@ fn nothing_survives_in_a_worker() {
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(!said.contains("not the same"), "{name}, with places: {said}");
     }
-    let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture("modes.arm-linux-gnueabihf")).args(["-q", "-f", "json", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
-    let said = String::from_utf8_lossy(&o.stderr);
-    assert!(o.status.success() && !said.contains("not the same"), "modes.arm-linux-gnueabihf: {said}");
+    for name in ["modes.arm-linux-gnueabihf", "stubs-pic.arm-linux-gnueabihf", "arm-mixed.arm-linux-gnueabihf"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture(name)).args(["-q", "-f", "json", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && !said.contains("not the same"), "{name}: {said}");
+    }
 }
 
 #[test]
@@ -1892,4 +1896,42 @@ fn pe_cross_section_and_delay_load_imports() {
     assert!(imps.contains(&"malloc") && imps.contains(&"exit"), "valid imports lost: {imps:?}");
     let c = text(&f, &["-f", "c"]);
     assert!(c.contains(&format!("{want_str}(")) && c.contains(&format!("{want_util}(")), "calls lost names:\n{c}");
+}
+
+#[test]
+fn arm_thumb_to_arm_stubs_and_mixed_functions() {
+    let summary = |name: &str| {
+        let m = json(&fixture(name), &[]);
+        let mut fns: Vec<(String, Value, Value, Value, Value, Value)> = m["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap().into(), f["recovery"].clone(), f["warnings"].clone(), f["calls"].clone(), f["uses"].clone(), f["body"].clone()))
+            .collect();
+        fns.sort_by(|a, b| a.0.cmp(&b.0));
+        fns
+    };
+    let direct = summary("stubs-direct.arm-linux-gnueabihf");
+    assert_eq!(direct.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["checked", "get", "next"]);
+    assert!(direct[0].4.to_string().contains("__stack_chk_fail"), "direct checked uses: {}", direct[0].4);
+    assert!(!direct[0].5.to_string().contains("\"value\":7"), "direct checked ran into next: {}", direct[0].5);
+    for stub in ["stubs-b", "stubs-pic", "stubs-ldr", "stubs-plt", "stubs-v7"] {
+        assert_eq!(summary(&format!("{stub}.arm-linux-gnueabihf")), direct, "{stub} differed from stubs-direct");
+    }
+    let mixed = json(&fixture("arm-mixed.arm-linux-gnueabihf"), &[]);
+    let fns = mixed["functions"].as_array().unwrap();
+    assert_eq!(fns.len(), 6, "stubs leaked as functions: {:?}", names(&mixed["functions"]));
+    assert!(fns.iter().all(|f| f["recovery"] == "complete" && f["warnings"].as_array().is_none_or(|w| w.is_empty())), "{mixed}");
+    let c = text(&fixture("arm-mixed.arm-linux-gnueabihf"), &["-f", "c"]);
+    let fn_c = |w: &str| -> &str {
+        let at = c.match_indices(&format!("{w}(")).find(|&(i, _)| c[..i].rfind('\n').is_none_or(|n| !c[n + 1..].starts_with(' '))).unwrap().0;
+        &c[at..c[at..].find("\n}\n").map_or(c.len(), |i| at + i + 3)]
+    };
+    assert!(fn_c("mixed_unaligned").contains("param_1 + 8"), "{}", fn_c("mixed_unaligned"));
+    assert!(fn_c("mixed_aligned").contains("param_1 + 11"), "{}", fn_c("mixed_aligned"));
+    assert!(fn_c("thumb_after").contains("param_1 + param_2"), "{}", fn_c("thumb_after"));
+    let helper = fns.iter().find(|f| f["name"].as_str().unwrap().starts_with("fn_")).expect("missing helper")["name"].as_str().unwrap();
+    assert!(fn_c(helper).contains("param_1 + 19"), "{}", fn_c(helper));
+    assert!(fn_c("call_via_pic_thumb").contains(&format!("{helper}(")), "{}", fn_c("call_via_pic_thumb"));
+    assert!(fn_c("call_via_v7_thumb").contains(&format!("{helper}(")), "{}", fn_c("call_via_v7_thumb"));
 }
