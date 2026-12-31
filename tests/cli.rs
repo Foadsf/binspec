@@ -1666,3 +1666,230 @@ fn no_elf_sample_prints_elf_header_as_number() {
     }
     assert!(checked >= 30, "expected at least 30 ELF samples, checked {checked}");
 }
+
+struct PePatch {
+    data: Vec<u8>,
+    is_64: bool,
+    pe_off: usize,
+    sec_off: usize,
+    nsec: usize,
+}
+
+impl PePatch {
+    fn new(data: Vec<u8>) -> Self {
+        let pe_off = u32::from_le_bytes(data[0x3c..0x40].try_into().unwrap()) as usize;
+        let nsec = u16::from_le_bytes(data[pe_off + 6..pe_off + 8].try_into().unwrap()) as usize;
+        let opt = u16::from_le_bytes(data[pe_off + 20..pe_off + 22].try_into().unwrap()) as usize;
+        let magic = u16::from_le_bytes(data[pe_off + 24..pe_off + 26].try_into().unwrap());
+        let is_64 = magic == object::pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        Self { data, is_64, pe_off, sec_off: pe_off + 24 + opt, nsec }
+    }
+
+    fn u32(&self, off: usize) -> u32 {
+        u32::from_le_bytes(self.data[off..off + 4].try_into().unwrap())
+    }
+
+    fn put_u32(&mut self, off: usize, v: u32) {
+        self.data[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn section(&self, want: &str) -> (usize, u32, u32, u32, u32) {
+        for i in 0..self.nsec {
+            let o = self.sec_off + 40 * i;
+            let name = std::str::from_utf8(&self.data[o..o + 8]).unwrap().trim_end_matches('\0');
+            if name == want {
+                return (o, self.u32(o + 12), self.u32(o + 8), self.u32(o + 20), self.u32(o + 16));
+            }
+        }
+        panic!("missing section {want}");
+    }
+
+    fn rva_to_off(&self, rva: u32) -> usize {
+        for i in 0..self.nsec {
+            let o = self.sec_off + 40 * i;
+            let (vs, va, rs, rp) = (self.u32(o + 8), self.u32(o + 12), self.u32(o + 16), self.u32(o + 20));
+            if rva >= va && rva - va < vs.min(rs) {
+                return (rp + (rva - va)) as usize;
+            }
+        }
+        panic!("unmapped rva {rva:#x}");
+    }
+
+    fn cstr(&self, rva: u32) -> Vec<u8> {
+        let o = self.rva_to_off(rva);
+        let n = self.data[o..].iter().position(|&b| b == 0).unwrap();
+        self.data[o..=o + n].to_vec()
+    }
+
+    fn thunk_bytes(&self, rva: u32) -> Vec<u8> {
+        let step = if self.is_64 { 8 } else { 4 };
+        let o = self.rva_to_off(rva);
+        let mut end = o;
+        while self.data[end..end + step].iter().any(|&b| b != 0) {
+            end += step;
+        }
+        self.data[o..end + step].to_vec()
+    }
+
+    fn place_in(&mut self, sec: &str, bytes: &[u8]) -> u32 {
+        let (sh, va, vs, rp, rs) = self.section(sec);
+        let pos = (vs + 7) & !7;
+        assert!(pos as usize + bytes.len() <= rs as usize, "{sec} out of slack space");
+        self.data[rp as usize + pos as usize..rp as usize + pos as usize + bytes.len()].copy_from_slice(bytes);
+        self.put_u32(sh + 8, pos + bytes.len() as u32);
+        va + pos
+    }
+
+    fn dir(&self, entry: usize) -> (u32, u32) {
+        let o = self.pe_off + 24 + if self.is_64 { 112 } else { 96 } + entry * 8;
+        (self.u32(o), self.u32(o + 4))
+    }
+
+    fn set_dir(&mut self, entry: usize, rva: u32, size: u32) {
+        let o = self.pe_off + 24 + if self.is_64 { 112 } else { 96 } + entry * 8;
+        self.put_u32(o, rva);
+        self.put_u32(o + 4, size);
+    }
+
+    fn descriptors(&self) -> (usize, Vec<object::pe::ImageImportDescriptor>) {
+        let (rva, _) = self.dir(object::pe::IMAGE_DIRECTORY_ENTRY_IMPORT);
+        let base = self.rva_to_off(rva);
+        let mut out = Vec::new();
+        let mut o = base;
+        loop {
+            let d: object::pe::ImageImportDescriptor = *object::pod::from_bytes(&self.data[o..]).unwrap().0;
+            if d.is_null() {
+                break;
+            }
+            out.push(d);
+            o += std::mem::size_of::<object::pe::ImageImportDescriptor>();
+        }
+        (base, out)
+    }
+}
+
+#[test]
+fn pe_cross_section_and_delay_load_imports() {
+    use object::pe::{ImageDelayloadDescriptor, ImageImportDescriptor, IMAGE_DELAYLOAD_RVA_BASED, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DIRECTORY_ENTRY_IMPORT};
+    use object::{LittleEndian as LE, U32};
+
+    for (sample, tag) in [("sample.x86_64-windows-gnu", "64"), ("sample.x86-windows-gnu", "32")] {
+        let orig = std::fs::read(fixture(sample)).unwrap();
+        let want = json(&fixture(sample), &["--detail", "structure"]);
+        let want_libs = names_of(&want["libraries"]);
+        let want_imps = names(&want["imports"]);
+        assert!(want_libs.len() >= 9 && want_imps.len() >= 30, "{sample}");
+
+        // 1. First library name moved to another section (.buildid), matching delvewheel.
+        let mut p = PePatch::new(orig.clone());
+        let (base, descs) = p.descriptors();
+        let name0 = p.cstr(descs[0].name.get(LE));
+        let new_rva = p.place_in(".buildid", &name0);
+        p.put_u32(base + 12, new_rva);
+        let f = temporary(&format!("pe_split_first_{tag}.exe"), &p.data);
+        let m = json(&f, &[]);
+        assert_eq!(names_of(&m["libraries"]), want_libs, "{tag} split_first libs");
+        assert_eq!(names(&m["imports"]), want_imps, "{tag} split_first imports");
+        assert!(!m["diagnostics"].to_string().contains("import name"), "{tag} split_first diag: {}", m["diagnostics"]);
+        let c = text(&f, &["-f", "c"]);
+        for call in ["malloc(", "strncpy(", "qsort(", "exit("] {
+            assert!(c.contains(call), "{tag} split_first missing {call}");
+        }
+
+        // 2. Two library names in two sections (.buildid, .data) and thunk lists in a third (.tls).
+        let mut p = PePatch::new(orig.clone());
+        let (base, descs) = p.descriptors();
+        let n0 = p.cstr(descs[0].name.get(LE));
+        let n1 = p.cstr(descs[1].name.get(LE));
+        let t0 = p.thunk_bytes(descs[0].original_first_thunk.get(LE));
+        let t1 = p.thunk_bytes(descs[1].original_first_thunk.get(LE));
+        let n0_rva = p.place_in(".buildid", &n0);
+        let n1_rva = p.place_in(".data", &n1);
+        let t0_rva = p.place_in(".tls", &t0);
+        let t1_rva = p.place_in(".tls", &t1);
+        p.put_u32(base + 12, n0_rva);
+        p.put_u32(base, t0_rva);
+        p.put_u32(base + 20 + 12, n1_rva);
+        p.put_u32(base + 20, t1_rva);
+        let f = temporary(&format!("pe_three_sec_{tag}.exe"), &p.data);
+        let m = json(&f, &[]);
+        assert_eq!(names_of(&m["libraries"]), want_libs, "{tag} three_sec libs");
+        assert_eq!(names(&m["imports"]), want_imps, "{tag} three_sec imports");
+        let c = text(&f, &["-f", "c"]);
+        for call in ["malloc(", "strncpy(", "qsort(", "exit("] {
+            assert!(c.contains(call), "{tag} three_sec missing {call}");
+        }
+
+        // 3. Delay-load descriptors in .buildid, DLL names in .data, INT thunks in .tls, hint/names in .rdata.
+        let mut p = PePatch::new(orig.clone());
+        let (base, descs) = p.descriptors();
+        let util_idx = descs.iter().position(|d| p.cstr(d.name.get(LE)).starts_with(b"api-ms-win-crt-utility")).unwrap();
+        let mut delay_bytes = Vec::new();
+        for idx in [0usize, util_idx] {
+            let d = descs[idx];
+            let dll_rva = p.place_in(".data", &p.cstr(d.name.get(LE)));
+            let int_rva = p.place_in(".tls", &p.thunk_bytes(d.original_first_thunk.get(LE)));
+            let dd = ImageDelayloadDescriptor {
+                attributes: U32::new(LE, IMAGE_DELAYLOAD_RVA_BASED),
+                dll_name_rva: U32::new(LE, dll_rva),
+                module_handle_rva: U32::new(LE, 0),
+                import_address_table_rva: d.first_thunk,
+                import_name_table_rva: U32::new(LE, int_rva),
+                bound_import_address_table_rva: U32::new(LE, 0),
+                unload_information_table_rva: U32::new(LE, 0),
+                time_date_stamp: U32::new(LE, 0),
+            };
+            delay_bytes.extend_from_slice(object::pod::bytes_of(&dd));
+        }
+        delay_bytes.extend_from_slice(&[0u8; std::mem::size_of::<ImageDelayloadDescriptor>()]);
+        let delay_rva = p.place_in(".buildid", &delay_bytes);
+        p.set_dir(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, delay_rva, delay_bytes.len() as u32);
+        // Remove the moved descriptors from the regular import table so only delay-load supplies malloc and qsort.
+        let kept: Vec<ImageImportDescriptor> = descs.iter().enumerate().filter(|&(i, _)| i != 0 && i != util_idx).map(|(_, &d)| d).collect();
+        let mut reg_bytes = Vec::new();
+        for d in &kept {
+            reg_bytes.extend_from_slice(object::pod::bytes_of(d));
+        }
+        reg_bytes.extend_from_slice(&[0u8; std::mem::size_of::<ImageImportDescriptor>()]);
+        p.data[base..base + reg_bytes.len()].copy_from_slice(&reg_bytes);
+        p.set_dir(IMAGE_DIRECTORY_ENTRY_IMPORT, p.dir(IMAGE_DIRECTORY_ENTRY_IMPORT).0, reg_bytes.len() as u32);
+
+        let f = temporary(&format!("pe_delay_split_{tag}.exe"), &p.data);
+        let m = json(&f, &[]);
+        assert_eq!(names_of(&m["libraries"]), want_libs, "{tag} delay_split libs");
+        assert_eq!(names(&m["imports"]), want_imps, "{tag} delay_split imports");
+        let c = text(&f, &["-f", "c"]);
+        for call in ["malloc(", "qsort(", "strncpy(", "exit("] {
+            assert!(c.contains(call), "{tag} delay_split missing {call}");
+        }
+    }
+
+    // 4. Unreadable names: one diagnostic with the count, and the import keeps its IAT slot.
+    let orig = std::fs::read(fixture("sample.x86_64-windows-gnu")).unwrap();
+    let mut p = PePatch::new(orig);
+    let (base, descs) = p.descriptors();
+    let str_idx = descs.iter().position(|d| p.cstr(d.name.get(LE)).starts_with(b"api-ms-win-crt-string")).unwrap();
+    let util_idx = descs.iter().position(|d| p.cstr(d.name.get(LE)).starts_with(b"api-ms-win-crt-utility")).unwrap();
+    let image_base = 0x1_4000_0000u64;
+    let str_slot = image_base + descs[str_idx].first_thunk.get(LE) as u64;
+    let util_slot = image_base + descs[util_idx].first_thunk.get(LE) as u64;
+    // 1 unreadable DLL name (unmapped RVA) + 2 unreadable function names (unmapped RVA and empty name).
+    p.put_u32(base + 20 + 12, 0x999000);
+    let util_oft = p.rva_to_off(descs[util_idx].original_first_thunk.get(LE));
+    p.data[util_oft..util_oft + 8].copy_from_slice(&0x999000u64.to_le_bytes());
+    let empty_hint = p.place_in(".buildid", &[0, 0, 0]);
+    let str_oft = p.rva_to_off(descs[str_idx].original_first_thunk.get(LE));
+    p.data[str_oft..str_oft + 8].copy_from_slice(&(empty_hint as u64).to_le_bytes());
+
+    let f = temporary("pe_unreadable_names.exe", &p.data);
+    let m = json(&f, &[]);
+    let diags: Vec<&str> = m["diagnostics"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    let imp_diags: Vec<&&str> = diags.iter().filter(|d| d.contains("import name")).collect();
+    assert_eq!(imp_diags, vec![&"3 import names could not be read"], "diags: {diags:?}");
+    let imps = names(&m["imports"]);
+    let (want_str, want_util) = (format!("import_{str_slot:x}"), format!("import_{util_slot:x}"));
+    assert!(imps.contains(&want_str.as_str()) && imps.contains(&want_util.as_str()), "missing slot names in {imps:?}");
+    assert!(imps.contains(&"malloc") && imps.contains(&"exit"), "valid imports lost: {imps:?}");
+    let c = text(&f, &["-f", "c"]);
+    assert!(c.contains(&format!("{want_str}(")) && c.contains(&format!("{want_util}(")), "calls lost names:\n{c}");
+}

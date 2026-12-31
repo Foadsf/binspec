@@ -2,7 +2,7 @@
 //! the container format and processor.
 
 use crate::specs::Specs;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use object::read::macho::{MachHeader, MachOFile};
 use object::read::pe::{ImageNtHeaders, PeFile};
 use object::{
@@ -823,30 +823,35 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
     let clean = |n: &str| clean(f, n);
 
     // Imports, exports, relocations.
-    if let Ok(libs) = f.import_libraries() {
-        p.libraries = libs.flatten().map(|l| lossy(l.name())).collect();
+    let is_pe = format == BinaryFormat::Pe;
+    if !is_pe {
+        if let Ok(libs) = f.import_libraries() {
+            p.libraries = libs.flatten().map(|l| lossy(l.name())).collect();
+        }
     }
     match f {
         object::File::Pe32(x) => {
-            pe_imports(x, &mut p)?;
+            pe_imports(x, &mut p);
             pe_relocations(x, &mut p);
         }
         object::File::Pe64(x) => {
-            pe_imports(x, &mut p)?;
+            pe_imports(x, &mut p);
             pe_relocations(x, &mut p);
         }
         object::File::MachO32(x) => macho_fixups(x, data, &mut p),
         object::File::MachO64(x) => macho_fixups(x, data, &mut p),
         _ => {}
     }
-    if let Ok(it) = f.imports() {
-        for i in it.flatten() {
-            let name = match i.name() {
-                object::read::NameOrOrdinal::Name(n) => clean(&lossy(n)),
-                object::read::NameOrOrdinal::Ordinal(n) => format!("ordinal_{n}"),
-            };
-            let lib = Some(lossy(i.library())).filter(|l| !l.is_empty());
-            import(&mut p, lib, name);
+    if !is_pe {
+        if let Ok(it) = f.imports() {
+            for i in it.flatten() {
+                let name = match i.name() {
+                    object::read::NameOrOrdinal::Name(n) => clean(&lossy(n)),
+                    object::read::NameOrOrdinal::Ordinal(n) => format!("ordinal_{n}"),
+                };
+                let lib = Some(lossy(i.library())).filter(|l| !l.is_empty());
+                import(&mut p, lib, name);
+            }
         }
     }
     let data_imports: BTreeSet<String> = f
@@ -2201,45 +2206,191 @@ pub(crate) fn scan_prologues(p: &mut Program) {
     }
 }
 
-fn pe_imports<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) -> Result<()> {
+/// File bytes starting at `rva` up to the end of its section (or the PE headers before the first section),
+/// together with whether virtual zero-fill follows the slice in memory.
+fn pe_rva_bytes<'d, Pe: ImageNtHeaders>(f: &PeFile<'d, Pe>, rva: u32) -> Option<(&'d [u8], bool)> {
+    use object::read::pe::ImageOptionalHeader;
     use object::LittleEndian as LE;
+    if rva == 0 {
+        return None;
+    }
+    let data = f.data();
+    let sections = f.section_table();
+    for s in sections.iter() {
+        let va = s.virtual_address.get(LE);
+        let Some(off) = rva.checked_sub(va) else { continue };
+        let (vs, rs) = (s.virtual_size.get(LE), s.size_of_raw_data.get(LE));
+        let mapped = if vs == 0 { rs } else { vs };
+        let raw = mapped.min(rs);
+        if off < raw {
+            let Some(start) = (s.pointer_to_raw_data.get(LE) as usize).checked_add(off as usize) else { continue };
+            let want = start.saturating_add((raw - off) as usize);
+            let end = want.min(data.len());
+            if start < end {
+                return Some((&data[start..end], want <= data.len() && mapped > raw));
+            }
+        }
+    }
+    let first = sections.iter().map(|s| s.virtual_address.get(LE)).filter(|&v| v > 0).min().unwrap_or(u32::MAX);
+    let hdr_end = (f.nt_headers().optional_header().size_of_headers() as usize).min(first as usize).min(data.len());
+    ((rva as usize) < hdr_end).then(|| (&data[rva as usize..hdr_end], false))
+}
+
+fn pe_cstr(bytes: &[u8], zero_tail: bool) -> Option<&[u8]> {
+    const MAX_NAME: usize = 65_536;
+    let slice = &bytes[..bytes.len().min(MAX_NAME)];
+    let n = match memchr::memchr(0, slice) {
+        Some(n) => n,
+        None if zero_tail && bytes.len() <= MAX_NAME => slice.len(),
+        None => return None,
+    };
+    (n > 0).then_some(&slice[..n])
+}
+
+fn pe_imports<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) {
+    use object::pe::{self, ImageDelayloadDescriptor, ImageImportDescriptor};
+    use object::read::pe::ImageThunkData;
+    use object::LittleEndian as LE;
+    // Above any real Windows binary: API-set-heavy executables import a few hundred DLLs,
+    // and PE export ordinals are 16-bit (at most 65,535 exports per DLL).
+    const MAX_DESCRIPTORS: usize = 4_096;
+    const MAX_THUNKS: usize = 65_536;
+    const MAX_IMPORTS: usize = 131_072;
+
     let base = f.relative_address_base();
-    let n = if f.is_64() { 8 } else { 4 };
-    let mut found: Vec<(String, String, u64)> = Vec::new();
-    if let Some(t) = f.import_table().map_err(|e| anyhow!("import table: {e}"))? {
-        let mut it = t.descriptors()?;
-        while let Ok(Some(d)) = it.next() {
-            let lib = t.name(d.name.get(LE)).map(lossy).unwrap_or_default();
-            let (names, iat) = (d.original_first_thunk.get(LE), d.first_thunk.get(LE));
-            let Ok(mut thunks) = t.thunks(if names != 0 { names } else { iat }) else { continue };
-            let mut slot = base + iat as u64;
-            while let Ok(Some(th)) = thunks.next::<Pe>() {
-                if let Ok(i) = t.import::<Pe>(th) {
-                    found.push((lib.clone(), pe_import_name(i), slot));
-                }
-                slot += n;
+    let ptr = if f.is_64() { 8u64 } else { 4u64 };
+    let mut found: Vec<(Option<String>, String, Option<u64>)> = Vec::new();
+    let mut unreadable = 0usize;
+    let mut truncated = false;
+
+    let read_name = |rva: u32| -> Option<String> {
+        let (b, z) = pe_rva_bytes(f, rva)?;
+        Some(lossy(pe_cstr(b, z)?))
+    };
+    let read_hint_name = |rva: u32| -> Option<String> {
+        let (b, z) = pe_rva_bytes(f, rva)?;
+        Some(lossy(pe_cstr(b.get(2..)?, z)?))
+    };
+
+    let read_thunks = |thunks_rva: u32,
+                       iat_rva: u32,
+                       va_based: bool,
+                       lib: &Option<String>,
+                       found: &mut Vec<(Option<String>, String, Option<u64>)>,
+                       unreadable: &mut usize,
+                       truncated: &mut bool| {
+        let Some((slice, _)) = pe_rva_bytes(f, thunks_rva) else { return };
+        let mut bytes = object::read::Bytes(slice);
+        let mut i = 0usize;
+        while let Ok(th) = bytes.read::<Pe::ImageThunkData>() {
+            if th.raw() == 0 {
+                break;
             }
+            if i >= MAX_THUNKS || found.len() >= MAX_IMPORTS {
+                *truncated = true;
+                break;
+            }
+            let slot = (iat_rva != 0).then(|| base.checked_add(iat_rva as u64).and_then(|a| a.checked_add(i as u64 * ptr))).flatten();
+            let name = if th.is_ordinal() {
+                format!("ordinal_{}", th.ordinal())
+            } else {
+                let hrva = if va_based {
+                    th.raw().checked_sub(base).and_then(|r| u32::try_from(r).ok()).filter(|&r| r != 0)
+                } else {
+                    (th.raw() <= 0x7fff_ffff).then_some(th.address()).filter(|&r| r != 0)
+                };
+                match hrva.and_then(read_hint_name) {
+                    Some(n) => n,
+                    None => {
+                        *unreadable += 1;
+                        let tag = slot.unwrap_or_else(|| base.wrapping_add(thunks_rva as u64).wrapping_add(i as u64 * ptr));
+                        format!("import_{tag:x}")
+                    }
+                }
+            };
+            found.push((lib.clone(), name, slot));
+            i += 1;
+        }
+    };
+
+    if let Some(dir) = f.data_directory(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) {
+        if let Some((slice, _)) = pe_rva_bytes(f, dir.virtual_address.get(LE)) {
+            let mut bytes = object::read::Bytes(slice);
+            let mut count = 0usize;
+            while let Ok(d) = bytes.read::<ImageImportDescriptor>() {
+                if d.is_null() {
+                    break;
+                }
+                if count >= MAX_DESCRIPTORS || found.len() >= MAX_IMPORTS {
+                    truncated = true;
+                    break;
+                }
+                let lib = read_name(d.name.get(LE));
+                match &lib {
+                    Some(l) => p.libraries.push(l.clone()),
+                    None => unreadable += 1,
+                }
+                let (oft, iat) = (d.original_first_thunk.get(LE), d.first_thunk.get(LE));
+                let thunks_rva = if oft != 0 { oft } else { iat };
+                if thunks_rva != 0 {
+                    read_thunks(thunks_rva, iat, false, &lib, &mut found, &mut unreadable, &mut truncated);
+                }
+                count += 1;
+            }
+        } else {
+            p.notes.push("import directory could not be read".into());
         }
     }
-    if let Ok(Some(t)) = f.delay_load_import_table() {
-        let mut it = t.descriptors()?;
-        while let Ok(Some(d)) = it.next() {
-            let lib = t.name(d.dll_name_rva.get(LE)).map(lossy).unwrap_or_default();
-            let Ok(mut thunks) = t.thunks(d.import_name_table_rva.get(LE)) else { continue };
-            let mut slot = base + d.import_address_table_rva.get(LE) as u64;
-            while let Ok(Some(th)) = thunks.next::<Pe>() {
-                if let Ok(i) = t.import::<Pe>(th) {
-                    found.push((lib.clone(), pe_import_name(i), slot));
+
+    if let Some(dir) = f.data_directory(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
+        if let Some((slice, _)) = pe_rva_bytes(f, dir.virtual_address.get(LE)) {
+            let mut bytes = object::read::Bytes(slice);
+            let mut count = 0usize;
+            while let Ok(d) = bytes.read::<ImageDelayloadDescriptor>() {
+                if d.is_null() {
+                    break;
                 }
-                slot += n;
+                if count >= MAX_DESCRIPTORS || found.len() >= MAX_IMPORTS {
+                    truncated = true;
+                    break;
+                }
+                let rva_based = d.attributes.get(LE) & pe::IMAGE_DELAYLOAD_RVA_BASED != 0;
+                let to_rva = |v: u32| -> u32 {
+                    if rva_based {
+                        v
+                    } else {
+                        (v as u64).checked_sub(base).and_then(|r| u32::try_from(r).ok()).unwrap_or(0)
+                    }
+                };
+                let lib = read_name(to_rva(d.dll_name_rva.get(LE)));
+                match &lib {
+                    Some(l) => p.libraries.push(l.clone()),
+                    None => unreadable += 1,
+                }
+                let (int_rva, iat_rva) = (to_rva(d.import_name_table_rva.get(LE)), to_rva(d.import_address_table_rva.get(LE)));
+                if int_rva != 0 {
+                    read_thunks(int_rva, iat_rva, !rva_based, &lib, &mut found, &mut unreadable, &mut truncated);
+                }
+                count += 1;
             }
+        } else {
+            p.notes.push("delay-load import directory could not be read".into());
         }
     }
+
     for (lib, name, slot) in found {
-        let k = import(p, Some(lib), name);
-        p.imports[k].slots.push(slot);
+        let k = import(p, lib, name);
+        if let Some(s) = slot {
+            p.imports[k].slots.push(s);
+        }
     }
-    Ok(())
+    if unreadable > 0 {
+        let noun = if unreadable == 1 { "name" } else { "names" };
+        p.notes.push(format!("{unreadable} import {noun} could not be read"));
+    }
+    if truncated {
+        p.notes.push("import table stopped at safety limit".into());
+    }
 }
 
 fn pe_has_relocs<Pe: ImageNtHeaders>(f: &PeFile<Pe>) -> bool {
@@ -2316,13 +2467,6 @@ fn pointers_at(p: &mut Program, places: Vec<u64>) {
         found.retain(|&a| (a % 16 == 0 || p.bytes(a.wrapping_sub(1), 1) == Some(&[0xcc])) && !hands_over(a));
     }
     p.pointers.extend(found);
-}
-
-fn pe_import_name(i: object::read::pe::Import) -> String {
-    match i {
-        object::read::pe::Import::Ordinal(o) => format!("ordinal_{o}"),
-        object::read::pe::Import::Name(_, n) => lossy(n),
-    }
 }
 
 fn macho_fixups<'d, M: MachHeader>(f: &MachOFile<'d, M, &'d [u8]>, data: &'d [u8], p: &mut Program) {
@@ -2804,5 +2948,224 @@ mod tests {
         damaged[relr_sh + 24..relr_sh + 32].copy_from_slice(&(payload_off as u64).to_le_bytes());
         damaged[relr_sh + 32..relr_sh + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         let Loaded::Program(_) = load(&damaged, &specs, &opts).unwrap() else { panic!("expected ELF") };
+    }
+
+    fn pe_sec(buf: &[u8], want: &str) -> (usize, u32, u32, u32, u32) {
+        let pe = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+        let nsec = u16::from_le_bytes(buf[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let opt = u16::from_le_bytes(buf[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let sh = pe + 24 + opt;
+        for i in 0..nsec {
+            let o = sh + 40 * i;
+            let name = std::str::from_utf8(&buf[o..o + 8]).unwrap().trim_end_matches('\0');
+            if name == want {
+                let u = |k| u32::from_le_bytes(buf[o + k..o + k + 4].try_into().unwrap());
+                return (o, u(12), u(8), u(20), u(16));
+            }
+        }
+        panic!("missing section {want}");
+    }
+
+    fn pe_set_dir(buf: &mut [u8], is_64: bool, entry: usize, rva: u32, size: u32) {
+        let pe = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+        let o = pe + 24 + if is_64 { 112 } else { 96 } + entry * 8;
+        buf[o..o + 4].copy_from_slice(&rva.to_le_bytes());
+        buf[o + 4..o + 8].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn load_pe(buf: &[u8]) -> Program {
+        let specs = Specs::open().unwrap();
+        let opts = LoadOptions { arch: None, base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
+        match load(buf, &specs, &opts).unwrap() {
+            Loaded::Program(p) => *p,
+            _ => panic!("expected PE program"),
+        }
+    }
+
+    #[test]
+    fn pe_imports_cover_ordinals_missing_oft_header_names_bss_and_va_delayload() {
+        use object::pe::{ImageDelayloadDescriptor, ImageImportDescriptor, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_ORDINAL_FLAG32, IMAGE_ORDINAL_FLAG64};
+        use object::{LittleEndian as LE, U32};
+
+        let orig64 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/sample.x86_64-windows-gnu")).unwrap();
+        let orig32 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/sample.x86-windows-gnu")).unwrap();
+
+        // 1. 64-bit: ordinals (including 0), missing OFT with IAT in another section (.tls), header-area names, and VirtualSize > SizeOfRawData tail.
+        let mut b = orig64.clone();
+        let (sh_b, va_b, _, rp_b, rs_b) = pe_sec(&b, ".buildid");
+        let (sh_t, va_t, _, rp_t, _) = pe_sec(&b, ".tls");
+        // Put DLL name and hint/name inside PE header padding (0x380 < SizeOfHeaders 0x400 < .text 0x1000).
+        b[0x380..0x388].copy_from_slice(b"hdr.dll\0");
+        b[0x388..0x391].copy_from_slice(b"\0\0hdr_fn\0");
+        // Put a DLL name at the exact end of .buildid raw data (no explicit NUL) with VirtualSize > SizeOfRawData.
+        let bss_name = b"bss_tail.dll";
+        let bss_off = rs_b as usize - bss_name.len();
+        b[rp_b as usize + bss_off..rp_b as usize + rs_b as usize].copy_from_slice(bss_name);
+        b[sh_b + 8..sh_b + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize = 0x1000 > SizeOfRawData = 0x200
+        // Put thunk list for descriptor 0 (missing OFT) into .tls ending right at SizeOfRawData with VirtualSize > SizeOfRawData:
+        // [hdr_fn, ordinal_0, ordinal_77], no explicit zero thunk (zero-filled tail in virtual memory).
+        let (_, _, _, _, rs_t) = pe_sec(&b, ".tls");
+        let th_off = rs_t as usize - 24;
+        b[rp_t as usize + th_off..rp_t as usize + th_off + 8].copy_from_slice(&0x388u64.to_le_bytes());
+        b[rp_t as usize + th_off + 8..rp_t as usize + th_off + 16].copy_from_slice(&IMAGE_ORDINAL_FLAG64.to_le_bytes());
+        b[rp_t as usize + th_off + 16..rp_t as usize + th_off + 24].copy_from_slice(&(IMAGE_ORDINAL_FLAG64 | 77).to_le_bytes());
+        b[sh_t + 8..sh_t + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        let th_rva = va_t + th_off as u32;
+        // Put two descriptors + null terminator into .buildid at offset 0x40.
+        let d0 = ImageImportDescriptor {
+            original_first_thunk: U32::new(LE, 0),
+            time_date_stamp: U32::new(LE, 0),
+            forwarder_chain: U32::new(LE, 0),
+            name: U32::new(LE, 0x380),
+            first_thunk: U32::new(LE, th_rva),
+        };
+        let d1 = ImageImportDescriptor {
+            original_first_thunk: U32::new(LE, th_rva),
+            time_date_stamp: U32::new(LE, 0),
+            forwarder_chain: U32::new(LE, 0),
+            name: U32::new(LE, va_b + bss_off as u32),
+            first_thunk: U32::new(LE, th_rva),
+        };
+        let mut descs = Vec::new();
+        descs.extend_from_slice(object::pod::bytes_of(&d0));
+        descs.extend_from_slice(object::pod::bytes_of(&d1));
+        descs.extend_from_slice(&[0u8; 20]);
+        b[rp_b as usize + 0x40..rp_b as usize + 0x40 + descs.len()].copy_from_slice(&descs);
+        pe_set_dir(&mut b, true, IMAGE_DIRECTORY_ENTRY_IMPORT, va_b + 0x40, descs.len() as u32);
+        let p = load_pe(&b);
+        assert_eq!(p.libraries, vec!["bss_tail.dll", "hdr.dll"]);
+        let names: Vec<(&str, &str)> = p.imports.iter().map(|i| (i.library.as_deref().unwrap_or(""), i.name.as_str())).collect();
+        assert!(names.contains(&("hdr.dll", "hdr_fn")), "{names:?}");
+        assert!(names.contains(&("hdr.dll", "ordinal_0")), "{names:?}");
+        assert!(names.contains(&("hdr.dll", "ordinal_77")), "{names:?}");
+        assert!(names.contains(&("bss_tail.dll", "hdr_fn")), "{names:?}");
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+
+        // 2. 32-bit: old-kind VA-based delay-load descriptor (attributes bit 0 clear) across sections + ordinals.
+        let mut b32 = orig32.clone();
+        let (sh_b, va_b, _, rp_b, _) = pe_sec(&b32, ".buildid");
+        let (sh_d, va_d, _, rp_d, _) = pe_sec(&b32, ".data");
+        let (sh_t, va_t, _, rp_t, _) = pe_sec(&b32, ".tls");
+        let base32 = 0x0040_0000u32;
+        b32[rp_d as usize + 0xc0..rp_d as usize + 0xcc].copy_from_slice(b"legacy32.dll");
+        b32[rp_d as usize + 0xcc] = 0;
+        b32[rp_d as usize + 0xd0..rp_d as usize + 0xd9].copy_from_slice(b"\0\0va_sym\0");
+        b32[sh_d + 8..sh_d + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        // INT in .tls holds 32-bit VA to hint/name, ordinal 0, ordinal 9, and null terminator.
+        let int_off = rp_t as usize + 0x40;
+        b32[int_off..int_off + 4].copy_from_slice(&(base32 + va_d + 0xd0).to_le_bytes());
+        b32[int_off + 4..int_off + 8].copy_from_slice(&IMAGE_ORDINAL_FLAG32.to_le_bytes());
+        b32[int_off + 8..int_off + 12].copy_from_slice(&(IMAGE_ORDINAL_FLAG32 | 9).to_le_bytes());
+        b32[int_off + 12..int_off + 16].fill(0);
+        b32[sh_t + 8..sh_t + 12].copy_from_slice(&0x80u32.to_le_bytes());
+        let dd = ImageDelayloadDescriptor {
+            attributes: U32::new(LE, 0), // old VA-based format (bit 0 clear)
+            dll_name_rva: U32::new(LE, base32 + va_d + 0xc0),
+            module_handle_rva: U32::new(LE, 0),
+            import_address_table_rva: U32::new(LE, base32 + va_t + 0x80),
+            import_name_table_rva: U32::new(LE, base32 + va_t + 0x40),
+            bound_import_address_table_rva: U32::new(LE, 0),
+            unload_information_table_rva: U32::new(LE, 0),
+            time_date_stamp: U32::new(LE, 0),
+        };
+        let mut dbytes = Vec::new();
+        dbytes.extend_from_slice(object::pod::bytes_of(&dd));
+        dbytes.extend_from_slice(&[0u8; 32]);
+        b32[rp_b as usize + 0x40..rp_b as usize + 0x40 + dbytes.len()].copy_from_slice(&dbytes);
+        b32[sh_b + 8..sh_b + 12].copy_from_slice(&0xc0u32.to_le_bytes());
+        pe_set_dir(&mut b32, false, IMAGE_DIRECTORY_ENTRY_IMPORT, 0, 0);
+        pe_set_dir(&mut b32, false, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, va_b + 0x40, dbytes.len() as u32);
+        let p32 = load_pe(&b32);
+        assert_eq!(p32.libraries, vec!["legacy32.dll"]);
+        let names32: Vec<&str> = p32.imports.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names32, vec!["ordinal_0", "ordinal_9", "va_sym"]);
+        let va_sym = p32.imports.iter().find(|i| i.name == "va_sym").unwrap();
+        assert_eq!(va_sym.slots, vec![(base32 + va_t + 0x80) as u64]);
+        assert!(p32.notes.is_empty(), "{:?}", p32.notes);
+    }
+
+    #[test]
+    fn pe_imports_reject_invalid_rvas_and_bound_damaged_tables() {
+        use object::pe::{ImageImportDescriptor, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DIRECTORY_ENTRY_IMPORT};
+        use object::{LittleEndian as LE, U32};
+
+        let orig64 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/sample.x86_64-windows-gnu")).unwrap();
+
+        // 1. PE with no import directories: 0 libraries, 0 imports, 0 import diagnostics.
+        let mut empty = orig64.clone();
+        pe_set_dir(&mut empty, true, IMAGE_DIRECTORY_ENTRY_IMPORT, 0, 0);
+        pe_set_dir(&mut empty, true, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, 0, 0);
+        let p = load_pe(&empty);
+        assert!(p.libraries.is_empty() && p.imports.is_empty() && p.notes.is_empty());
+
+        // 2. Counter-examples: rva=0 (must NOT read "MZ"), unmapped gap (0x500), unterminated string at section end (vs <= rs),
+        //    and 64-bit non-ordinal thunk with upper bits set (bound VA).
+        let mut bad = orig64.clone();
+        let (sh_b, va_b, _, rp_b, _) = pe_sec(&bad, ".buildid");
+        let (sh_t, va_t, _, rp_t, _) = pe_sec(&bad, ".tls");
+        // Section .tls with VirtualSize == 0x20 <= SizeOfRawData (0x200), filled with non-NUL bytes at 0x10..0x20.
+        bad[rp_t as usize + 0x10..rp_t as usize + 0x20].fill(b'A');
+        bad[sh_t + 8..sh_t + 12].copy_from_slice(&0x20u32.to_le_bytes());
+        // Thunks in .buildid: [gap 0x500, unterminated .tls+0x10, 64-bit bound VA with upper bits set, 0].
+        let th_off = rp_b as usize + 0x80;
+        bad[th_off..th_off + 8].copy_from_slice(&0x500u64.to_le_bytes());
+        bad[th_off + 8..th_off + 16].copy_from_slice(&((va_t + 0x10) as u64).to_le_bytes());
+        bad[th_off + 16..th_off + 24].copy_from_slice(&0x0000_7ff8_0001_2345u64.to_le_bytes());
+        bad[th_off + 24..th_off + 32].fill(0);
+        // Descriptor with name RVA = 0 (must NOT read "MZ" from DOS header!).
+        let d = ImageImportDescriptor {
+            original_first_thunk: U32::new(LE, va_b + 0x80),
+            time_date_stamp: U32::new(LE, 0),
+            forwarder_chain: U32::new(LE, 0),
+            name: U32::new(LE, 0),
+            first_thunk: U32::new(LE, va_b + 0x100),
+        };
+        bad[rp_b as usize + 0x40..rp_b as usize + 0x54].copy_from_slice(object::pod::bytes_of(&d));
+        bad[rp_b as usize + 0x54..rp_b as usize + 0x68].fill(0);
+        bad[sh_b + 8..sh_b + 12].copy_from_slice(&0x180u32.to_le_bytes());
+        pe_set_dir(&mut bad, true, IMAGE_DIRECTORY_ENTRY_IMPORT, va_b + 0x40, 40);
+        let p = load_pe(&bad);
+        assert!(p.libraries.is_empty(), "must not read MZ or garbage as library: {:?}", p.libraries);
+        assert_eq!(p.imports.len(), 3, "all 3 slots kept: {:?}", p.imports.iter().map(|i| &i.name).collect::<Vec<_>>());
+        assert!(p.imports.iter().all(|i| i.name.starts_with("import_")));
+        assert!(p.notes.iter().any(|n| n == "4 import names could not be read"), "{:?}", p.notes);
+
+        // 3. Invalid import directory RVA does not fail loading and adds a diagnostic.
+        let mut bad_dir = orig64.clone();
+        pe_set_dir(&mut bad_dir, true, IMAGE_DIRECTORY_ENTRY_IMPORT, 0x999000, 40);
+        let p = load_pe(&bad_dir);
+        assert!(p.notes.iter().any(|n| n == "import directory could not be read"), "{:?}", p.notes);
+
+        // 4. Endless descriptor list (> MAX_DESCRIPTORS) and aliasing thunk bomb (> MAX_IMPORTS) terminate quickly within caps.
+        let mut bomb = orig64.clone();
+        let (sh_rel, va_rel, _, _, _) = pe_sec(&bomb, ".reloc");
+        let extra_off = bomb.len() as u32;
+        // Append 128 KB of non-zero descriptors pointing to a 64 KB non-zero thunk array (no null terminators anywhere).
+        let desc_bytes = 5_000 * 20;
+        let thunk_bytes = 8_192 * 8;
+        let total = (desc_bytes + thunk_bytes) as u32;
+        let thunk_rva = va_rel + desc_bytes as u32;
+        let d = ImageImportDescriptor {
+            original_first_thunk: U32::new(LE, thunk_rva),
+            time_date_stamp: U32::new(LE, 0),
+            forwarder_chain: U32::new(LE, 0),
+            name: U32::new(LE, va_rel),
+            first_thunk: U32::new(LE, thunk_rva),
+        };
+        let raw_d = object::pod::bytes_of(&d);
+        for _ in 0..5_000 {
+            bomb.extend_from_slice(raw_d);
+        }
+        // Fill thunks with valid ordinal values (fast, non-zero) so all 8,192 per descriptor would run if uncapped.
+        for i in 0..8_192u64 {
+            bomb.extend_from_slice(&(object::pe::IMAGE_ORDINAL_FLAG64 | (i & 0xffff)).to_le_bytes());
+        }
+        bomb[sh_rel + 8..sh_rel + 12].copy_from_slice(&total.to_le_bytes());
+        bomb[sh_rel + 16..sh_rel + 20].copy_from_slice(&total.to_le_bytes());
+        bomb[sh_rel + 20..sh_rel + 24].copy_from_slice(&extra_off.to_le_bytes());
+        pe_set_dir(&mut bomb, true, IMAGE_DIRECTORY_ENTRY_IMPORT, va_rel, total);
+        let p = load_pe(&bomb);
+        assert!(p.imports.len() <= 131_072, "import cap exceeded: {}", p.imports.len());
+        assert!(p.notes.iter().any(|n| n.contains("safety limit")), "{:?}", p.notes);
     }
 }
