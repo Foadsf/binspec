@@ -2038,3 +2038,36 @@ fn init_arrays_and_elf_header_exclude_non_functions() {
     assert_eq!(fm["functions"][0]["address"], "0x0");
     assert_eq!(fm["functions"][0]["recovery"], "complete");
 }
+
+#[test]
+fn qt_unreadable_texts_do_not_become_wrong_labels() {
+    for name in ["qt-labels.x86_64-windows-msvc.dll", "qt-labels.x86_64-linux-gnu", "qt-labels.arm-linux-gnueabihf"] {
+        let m = json(&fixture(name), &[]);
+        let views = m["ui"]["views"].as_array().unwrap();
+        let by = |sub: &str| views.iter().filter(|v| v["builder_function"].as_str().is_some_and(|n| n.contains(sub))).collect::<Vec<_>>();
+        fn labels(v: &Value) -> Vec<Option<&str>> {
+            v["widgets"].as_array().unwrap().iter().map(|w| w["label"].as_str()).collect()
+        }
+        assert_eq!((by("setupUi")[0]["title"].as_str(), labels(by("setupUi")[0])), (Some("Sheet sizes"), vec![Some("A4"), Some("OK"), Some("User")]), "{name}");
+        assert_eq!(labels(by("var_with_disambig")[0]), vec![None, Some("Apply")], "{name}");
+        assert_eq!(labels(by("first_unreadable")[0]), vec![None, Some("Close")], "{name}");
+        assert_eq!(labels(by("second_unreadable")[0]), vec![Some("First"), None], "{name}");
+        assert_eq!(labels(by("unused_and_live")[0]), vec![None, Some("Fresh")], "{name}");
+        assert_eq!(labels(by("build_tr")[0]), vec![Some("Save"), None], "{name}");
+        assert_eq!(labels(by("build_meta_tr")[0]), vec![Some("Save"), None], "{name}");
+        assert_eq!(labels(by("plural_and_qt4")[0]), vec![Some("%n file(s)"), None], "{name}");
+        let mt = by("menu_tip_title")[0];
+        assert_eq!((mt["title"].as_str(), labels(mt), mt["widgets"][0].get("properties")), (None, vec![Some("Run")], None), "{name}");
+        let menu = &m["ui"]["menus"][0]["items"][0];
+        let items: Vec<_> = menu["children"].as_array().unwrap().iter().map(|c| (c["label"].as_str(), c["shortcut"].as_str())).collect();
+        assert_eq!((menu["label"].as_str(), items), (Some(""), vec![(Some("Open"), None), (Some(""), Some("Ctrl+S"))]), "{name}");
+        let dq = by("dialogs_and_query");
+        assert_eq!(labels(dq[0]), vec![None], "{name} startsWith leaked");
+        let titles: Vec<_> = dq[1..].iter().map(|v| (v["title"].as_str(), v["widgets"].as_array().and_then(|a| a.first()).and_then(|w| w["label"].as_str()))).collect();
+        assert_eq!(titles, vec![(None, None), (Some("Pick file"), None), (None, Some("Disk full"))], "{name}");
+        let va = by("views_and_assign")[0];
+        assert_eq!((va["title"].as_str(), va["widgets"][0]["properties"]["tooltip"].as_str()), (Some("View title"), Some("Tip")), "{name}");
+        assert_eq!(labels(va), vec![Some("FromView"), Some("Latin"), Some("Latin view"), Some("Latin string"), Some("Local"), Some("One"), Some("Three")], "{name}");
+        assert_eq!(labels(by("mutated_and_branches")[0]), vec![None, None, None], "{name}");
+    }
+}

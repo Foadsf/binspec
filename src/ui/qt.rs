@@ -14,23 +14,29 @@ struct Method<'a> {
     class: &'a str,
     name: &'a str,
     parameters: Vec<&'a str>,
+    msvc: bool,
+    thiscall: bool,
+    is_const: bool,
 }
 
 fn method(demangled: &str) -> Option<Method<'_>> {
     let open = demangled.find('(')?;
     let (before, after) = (&demangled[..open], &demangled[open + 1..]);
+    let thiscall = before.contains("__thiscall");
+    let msvc = thiscall || before.contains("__cdecl") || before.contains("__stdcall") || before.contains("__fastcall") || before.contains("__vectorcall");
     let path = before.rsplit([' ', '*', '&']).next()?;
     let (class, name) = path.rsplit_once("::")?;
     if !class.starts_with('Q') || class.contains("::") {
         return None;
     }
     let mut parameters = Vec::new();
-    let (mut depth, mut from) = (0, 0);
+    let (mut depth, mut from, mut close) = (0, 0, None);
     for (i, c) in after.char_indices() {
         match c {
             '<' | '(' => depth += 1,
             ')' if depth == 0 => {
                 parameters.push(after[from..i].trim());
+                close = Some(i);
                 break;
             }
             '>' | ')' => depth -= 1,
@@ -41,8 +47,34 @@ fn method(demangled: &str) -> Option<Method<'_>> {
             _ => {}
         }
     }
+    let is_const = close.is_some_and(|i| after[i + 1..].contains("const"));
     parameters.retain(|p| !p.is_empty() && *p != "void");
-    Some(Method { class, name, parameters })
+    Some(Method { class, name, parameters, msvc, thiscall, is_const })
+}
+
+fn is_char_ptr(p: &str) -> bool {
+    (p.contains("char") || p.contains("QChar")) && p.contains('*')
+}
+
+/// Whether a parameter points to characters of two or four bytes. Of such a text, only the first
+/// character shows where it was taken for one of single bytes.
+fn is_wide(p: &str) -> bool {
+    p.contains('*') && ["QChar", "char16_t", "char32_t", "wchar_t", "unsigned short", "unsigned int"].iter().any(|k| p.contains(k))
+}
+
+/// `QString::from...`, and what the inline ones of Qt 4 and 5 call.
+fn makes_text(name: &str) -> bool {
+    let name = name.strip_suffix("_helper").unwrap_or(name);
+    matches!(name, "fromUtf8" | "fromLatin1" | "fromLocal8Bit" | "fromRawData" | "fromAscii" | "fromUtf16" | "fromUcs4" | "fromWCharArray" | "asprintf")
+}
+
+/// These return a pointer that is the whole `QString` of Qt 4 and 5, so there is no hidden place for the result.
+fn returns_data(name: &str) -> bool {
+    matches!(name, "fromAscii_helper" | "fromLatin1_helper")
+}
+
+fn is_text_param(p: &str) -> bool {
+    is_char_ptr(p) || ["QString", "QByteArray", "QLatin1String", "QAnyStringView", "QUtf8StringView"].iter().any(|k| p.contains(k))
 }
 
 /// The role of a class of controls, and whether its constructor may take a text.
@@ -158,6 +190,22 @@ impl<'a> Context<'a> {
     }
 }
 
+/// What a variable holds: either a whole `QString`/`QKeySequence` (`None` when a call overwrote it with
+/// a text that could not be read) or a literal pointer written directly into a stack slot.
+enum Stored {
+    Value(Option<String>),
+    Field(String),
+}
+
+impl Stored {
+    fn text(&self) -> Option<String> {
+        match self {
+            Stored::Value(t) => t.clone(),
+            Stored::Field(t) => Some(t.clone()),
+        }
+    }
+}
+
 struct Reader<'a> {
     known: &'a Context<'a>,
     /// Of the variables of the function that is being read.
@@ -168,7 +216,7 @@ struct Reader<'a> {
     /// What an expression points to.
     objects: BTreeMap<String, usize>,
     /// The text in a variable.
-    texts: BTreeMap<String, String>,
+    texts: BTreeMap<String, Stored>,
     /// Pointers, and the variable they lead to.
     copies: BTreeMap<String, String>,
     /// The variable that a call returns a pointer to.
@@ -265,6 +313,28 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn nearest_field(&self, at: i64) -> Option<String> {
+        self.texts
+            .iter()
+            .filter_map(|(n, s)| matches!(s, Stored::Field(_)).then_some(n).and_then(|n| Some((offset(n)?, n))).filter(|(o, _)| at > *o && at - *o <= 16))
+            .min_by_key(|(o, _)| at - *o)
+            .map(|(_, n)| n.clone())
+    }
+
+    /// Looks up a variable, its stack-offset alias, or the nearest inline-assigned stack field.
+    /// Keeps `Stored::Value` when `keep_value` is set (copy/move), and always consumes `Stored::Field`.
+    fn lookup(&mut self, v: &str, keep_value: bool) -> Option<Option<String>> {
+        let key = self.texts.contains_key(v).then(|| v.to_string()).or_else(|| {
+            let at = offset(v)?;
+            self.texts.keys().find(|n| offset(n) == Some(at)).cloned().or_else(|| self.nearest_field(at))
+        })?;
+        Some(if keep_value && matches!(self.texts.get(&key), Some(Stored::Value(_))) {
+            self.texts.get(&key)?.text()
+        } else {
+            self.texts.remove(&key)?.text()
+        })
+    }
+
     /// The text that an argument stands for. Uses it up.
     fn label(&mut self, e: Option<&Expr>) -> Option<String> {
         let e = e?;
@@ -273,25 +343,67 @@ impl<'a> Reader<'a> {
             return Some(t.into());
         }
         let v = self.holder(e)?;
-        if let Some(t) = self.texts.remove(&v) {
-            return Some(t);
-        }
-        // A text known when compiling is put together in place: owner, address of the text, length.
-        if let Some(at) = offset(&v) {
-            let near = self.texts.keys().find(|n| offset(n).is_some_and(|o| at > o && at - o <= 16)).cloned();
-            if let Some(t) = near.and_then(|n| self.texts.remove(&n)) {
-                return Some(t);
-            }
+        if let Some(found) = self.lookup(&v, false) {
+            return found;
         }
         // Only the function that made the text can have filled a variable that nothing else is known about.
-        matches!(bare(e), Expr::AddressOf(_)).then_some(pending).flatten()
+        (matches!(bare(e), Expr::AddressOf(_)) || offset(&v).is_some()).then_some(pending).flatten()
     }
 
-    fn remember(&mut self, target: Option<String>, t: &str) {
+    fn set_slot(&mut self, target: Option<String>, val: Option<String>) {
         if let Some(v) = target {
-            self.texts.insert(v, t.into());
+            if let Some(at) = offset(&v) {
+                self.texts.retain(|n, _| offset(n) != Some(at));
+            }
+            self.texts.insert(v, Stored::Value(val));
+            self.pending = None;
+        } else {
+            self.pending = val;
         }
-        self.pending = Some(t.into());
+    }
+
+    fn store_result(&mut self, c: &'a Call, to: Option<String>, made: Option<String>) {
+        if let (Some(_), Some(v)) = (&made, &to) {
+            self.results.insert(std::ptr::from_ref(c), v.clone());
+        }
+        self.set_slot(to, made);
+    }
+
+    /// Result slot and source-text argument for `translate`, `QObject::tr` and `QMetaObject::tr`.
+    fn text_call(&self, m: &Method, args: &'a [Expr], member: bool, src_param: usize) -> (Option<String>, Option<&'a Expr>) {
+        let n = m.parameters.len();
+        if n <= src_param || !(0..=src_param).all(|i| is_char_ptr(m.parameters[i])) {
+            return (None, None);
+        }
+        let has_this = member && !m.thiscall;
+        let (no_sret, ret) = (usize::from(has_this), usize::from(has_this && m.msvc));
+        let with_sret = no_sret + 1;
+        if args.len() == n + with_sret && args[..with_sret].iter().all(|a| self.written(a).is_none()) {
+            (self.holder(&args[ret]), args.get(with_sret + src_param))
+        } else if args.len() == n + no_sret && args[..no_sret].iter().all(|a| self.written(a).is_none()) && self.written(&args[no_sret]).is_some() {
+            (None, args.get(no_sret + src_param))
+        } else {
+            (args.get(ret).filter(|a| self.written(a).is_none()).and_then(|a| self.holder(a)), None)
+        }
+    }
+
+    fn read_source(&mut self, p: &str, src_args: &[Expr]) -> Option<String> {
+        if is_wide(p) {
+            src_args.first().and_then(|a| self.written(a)).filter(|t| t.chars().nth(1).is_some())
+        } else if is_char_ptr(p) {
+            src_args.first().and_then(|a| self.written(a))
+        } else if is_text_param(p) {
+            src_args.iter().find_map(|a| self.written(a)).or_else(|| src_args.first().and_then(|a| self.lookup(&self.holder(a)?, true).flatten()))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `e` is the data of a `QString` that a call has just made.
+    fn is_data(&self, e: &Expr) -> bool {
+        let Expr::Call(c) = bare(e) else { return false };
+        let (Target::Function(raw) | Target::Import(raw)) = &c.target else { return false };
+        self.known.names.get(raw.as_str()).and_then(|d| method(d)).is_some_and(|m| m.class == "QString" && returns_data(m.name))
     }
 
     /// The object that `e` points to, or a new one if nothing has been seen of it.
@@ -331,50 +443,54 @@ impl<'a> Reader<'a> {
         let first_text = (0..m.parameters.len()).find(|i| takes_text(*i));
 
         match (m.class, m.name) {
-            ("QString" | "QStringLiteral" | "QByteArray" | "QLatin1String" | "QAnyStringView" | "QUtf8StringView", _) | ("QObject" | "QMetaObject", "tr") => {
-                let made = args.iter().find_map(|a| self.written(a));
-                let mut places: Vec<String> = args.iter().filter(|a| text(a).is_none()).filter_map(|a| self.holder(a)).collect();
-                if m.name == "arg" {
-                    // `tr("%1 files").arg(n)`: what is filled in is not known, and which argument is the result
-                    // depends on the compiler.
-                    places.truncate(2);
-                    if let Some(i) = places.iter().position(|p| self.texts.contains_key(p)) {
-                        let t = self.texts.remove(&places.remove(i))?;
-                        self.remember(places.first().cloned(), &t);
-                    }
-                } else if let Some(t) = made {
-                    self.remember(places.first().cloned(), &t);
-                } else if m.name.starts_with("operator=") || m.name == "QString" {
-                    // One text becomes another, or an empty one.
-                    self.pending = None;
-                    let t = places.get(1).and_then(|p| self.texts.get(p)).cloned();
-                    match (places.first(), t) {
-                        (Some(to), Some(t)) => self.remember(Some(to.clone()), &t),
-                        (Some(to), None) => {
-                            self.texts.remove(to);
-                        }
-                        _ => {}
-                    }
-                } else if m.name.starts_with('~') {
-                    if let Some(p) = places.first() {
-                        self.texts.remove(p);
-                    }
-                }
-                if let Some(to) = places.into_iter().next() {
-                    self.results.insert(std::ptr::from_ref(c), to);
-                }
+            ("QCoreApplication" | "QApplication", "translate") | ("QObject" | "QMetaObject", "tr" | "trUtf8") => {
+                let (to, src) = self.text_call(&m, args, m.class == "QMetaObject", usize::from(m.name == "translate"));
+                self.store_result(c, to, src.and_then(|a| self.written(a)));
                 return None;
             }
-            ("QCoreApplication" | "QApplication", "translate") => {
-                // Context, then text.
-                let mut found = args.iter().filter_map(text);
-                let (context, t) = (found.next(), found.next());
-                let to = args.iter().filter(|a| text(a).is_none()).find_map(|a| self.holder(a));
-                if let Some(t) = t.or(context) {
-                    self.remember(to.clone(), t);
-                }
-                if let Some(to) = to {
-                    self.results.insert(std::ptr::from_ref(c), to);
+            ("QString" | "QStringLiteral" | "QByteArray" | "QLatin1String" | "QLatin1StringView" | "QByteArrayView" | "QAnyStringView" | "QUtf8StringView", _) => {
+                if m.name == "arg" {
+                    let (dst, src) = if m.thiscall {
+                        (args.first().and_then(|a| self.holder(a)), None)
+                    } else if m.msvc {
+                        (args.get(1).and_then(|a| self.holder(a)), args.first().and_then(|a| self.holder(a)))
+                    } else if args.len() == m.parameters.len() + 1 && args.first().and_then(|a| self.holder(a)).is_some_and(|h| self.texts.get(&h).and_then(Stored::text).is_some()) {
+                        (None, args.first().and_then(|a| self.holder(a)))
+                    } else {
+                        (args.first().and_then(|a| self.holder(a)), args.get(1).and_then(|a| self.holder(a)))
+                    };
+                    let made = src.and_then(|s| self.texts.remove(&s)).and_then(|s| s.text());
+                    self.store_result(c, dst, made);
+                } else if m.name == m.class || m.name == "operator=" {
+                    let to = (!m.thiscall).then(|| args.first().and_then(|a| self.holder(a))).flatten();
+                    let src_args = if m.thiscall { args.as_slice() } else { args.get(1..).unwrap_or(&[]) };
+                    let made = m.parameters.first().and_then(|p| self.read_source(p, src_args));
+                    self.store_result(c, to, made);
+                } else if makes_text(m.name) {
+                    let (to, src_args) = if returns_data(m.name) || args.first().is_some_and(|a| self.written(a).is_some()) {
+                        (None, args.as_slice())
+                    } else {
+                        (args.first().and_then(|a| self.holder(a)), args.get(1..).unwrap_or(&[]))
+                    };
+                    let made = m.parameters.first().and_then(|p| self.read_source(p, src_args));
+                    self.store_result(c, to, made);
+                } else if m.name.starts_with('~') {
+                    if let Some(p) = args.first().and_then(|a| self.holder(a)) {
+                        self.texts.remove(&p);
+                    }
+                } else if !m.is_const {
+                    // Non-const mutators (`append`, `insert`, `replace`, `operator+=`, ...) and unhandled
+                    // static factories (`number`, `fromStdString`, ...) leave their target with an unknown text.
+                    if !m.thiscall {
+                        self.set_slot(args.first().and_then(|a| self.holder(a)), None);
+                    }
+                } else if !matches!(m.name, "startsWith" | "endsWith" | "contains" | "indexOf" | "lastIndexOf" | "count" | "compare" | "localeAwareCompare" | "isEmpty" | "isNull" | "size" | "length")
+                    && !m.name.starts_with("operator")
+                {
+                    let extra64 = if self.known.pointer == 4 { m.parameters.iter().filter(|p| p.contains("long long") || p.contains("__int64")).count() } else { 0 };
+                    if args.len() == m.parameters.len() + extra64 + 2 && !m.thiscall {
+                        self.set_slot(args.get(usize::from(m.msvc)).and_then(|a| self.holder(a)), None);
+                    }
                 }
                 return None;
             }
@@ -388,11 +504,12 @@ impl<'a> Reader<'a> {
                     }),
                 };
                 let to = args.first().and_then(|a| self.holder(a));
-                if let Some(k) = keys {
-                    self.remember(to.clone(), &k);
-                }
-                if let Some(to) = to {
-                    self.results.insert(std::ptr::from_ref(c), to);
+                self.store_result(c, to, keys);
+                return None;
+            }
+            ("QKeySequence", name) if name.starts_with('~') => {
+                if let Some(p) = args.first().and_then(|a| self.holder(a)) {
+                    self.texts.remove(&p);
                 }
                 return None;
             }
@@ -404,9 +521,13 @@ impl<'a> Reader<'a> {
             }
             ("QFileDialog", "getOpenFileName" | "getOpenFileNames" | "getSaveFileName" | "getExistingDirectory") => {
                 self.seen = true;
-                // The result comes first.
-                let places: Vec<String> = args.iter().skip(1).filter_map(|a| self.holder(a)).collect();
-                let title = places.iter().find_map(|v| self.texts.remove(v));
+                // Caption is parameter 1 (after `parent`), shifted by 1 when a hidden return pointer comes first.
+                let idx = (m.parameters.len() >= 2 && takes_text(1)).then(|| match args.len().checked_sub(m.parameters.len()) {
+                    Some(1) => Some(2),
+                    Some(0) => Some(1),
+                    _ => None,
+                }).flatten();
+                let title = idx.and_then(|i| self.label(args.get(i)));
                 self.pending = None;
                 self.boxes.push((format!("QFileDialog::{}", m.name), title, None));
                 return None;
@@ -578,12 +699,23 @@ impl<'a> Reader<'a> {
                     }
                     let own = self.holder(target);
                     if let Some(t) = text(value) {
-                        self.remember(own, t);
+                        if let Some(v) = own {
+                            self.texts.insert(v, Stored::Field(t.into()));
+                        } else {
+                            self.pending = Some(t.into());
+                        }
+                    } else if own.is_some() && self.is_data(value) {
+                        let made = self.pending.take();
+                        self.set_slot(own, made);
                     } else if let Some(v) = own {
                         match self.written(value) {
-                            Some(t) => self.texts.insert(v, t),
-                            None => self.texts.remove(&v),
-                        };
+                            Some(t) => {
+                                self.texts.insert(v, Stored::Field(t));
+                            }
+                            None => {
+                                self.texts.remove(&v);
+                            }
+                        }
                     }
                     if let (Expr::Var(n), Some(to)) = (target, to.filter(|to| offset(to).is_some())) {
                         if *n != to {
@@ -1010,5 +1142,98 @@ mod tests {
         assert_eq!(found.menus[0].items[0].label, "Tools", "{shown}");
         // Nothing of this in a program without Qt.
         assert!(Context::new(&m, &BTreeMap::from([("main", "main(int, char**)")])).is_none());
+    }
+
+    #[test]
+    fn unreadable_or_uncertain_texts_never_become_labels() {
+        let names = BTreeMap::from([
+            ("tr_s", "QCoreApplication::translate(char const*, char const*, char const*, int)"),
+            ("tr_qt4", "QCoreApplication::translate(char const*, char const*, char const*, QCoreApplication::Encoding, int)"),
+            ("obj_tr", "QObject::tr(char const*, char const*, int)"),
+            ("meta_it", "QMetaObject::tr(char const*, char const*, int) const"),
+            ("meta_ms", "public: class QString __cdecl QMetaObject::tr(char const *, char const *, int) const"),
+            ("meta_tc", "public: class QString __thiscall QMetaObject::tr(char const *, char const *, int) const"),
+            ("from8", "QString::fromUtf8(char const*, long long)"),
+            ("starts", "QString::startsWith(char const*) const"),
+            ("btn", "QPushButton::QPushButton(QWidget*)"),
+            ("set_text", "QAbstractButton::setText(QString const&)"),
+            ("warn", "QMessageBox::warning(QWidget*, QString const&, QString const&, int)"),
+            ("open", "QFileDialog::getOpenFileName(QWidget*, QString const&, QString const&, QString const&)"),
+        ]);
+        let code = r#"void check(int8 *u,int8 w,int8 dyn,int8 mo)
+{
+  int8 local_58;
+  int8 local_48;
+  int8 local_38;
+  int8 local_28;
+  btn(u[0],w); tr_s(&local_38,"Ctx",dyn,"hint",0xffffffff); set_text(u[0],&local_38);
+  btn(u[1],w); tr_s(&local_38,"Ctx",0x51b8,"hint",0xffffffff); set_text(u[1],&local_38);
+  btn(u[2],w); tr_s(&local_38,"Ctx","",0,0xffffffff); set_text(u[2],&local_38);
+  btn(u[3],w); tr_s("Ctx","NoSret","hint",0xffffffff); set_text(u[3],&local_38);
+  btn(u[4],w); tr_s("Ctx",dyn,"hint",0xffffffff); set_text(u[4],&local_38);
+  btn(u[5],w); tr_s(&local_38,"Ctx","Stale",0,0xffffffff); tr_s(&local_38,"Ctx","Drop",0); set_text(u[5],&local_38);
+  btn(u[6],w); tr_qt4(&local_38,"Ctx","Legacy","hint",1,2); set_text(u[6],&local_38);
+  btn(u[7],w); tr_qt4(&local_38,"Ctx",dyn,"hint",1,2); set_text(u[7],&local_38);
+  btn(u[8],w); obj_tr("Direct","verb",0xffffffff); set_text(u[8],&local_38);
+  btn(u[9],w); obj_tr(dyn,"verb",0xffffffff); set_text(u[9],&local_38);
+  btn(u[10],w); meta_it(&local_38,mo,"It","verb",0xffffffff); set_text(u[10],&local_38);
+  btn(u[11],w); meta_ms(mo,&local_38,"Ms","verb",0xffffffff); set_text(u[11],&local_38);
+  btn(u[12],w); meta_tc(&local_38,"Tc","verb",0xffffffff); set_text(u[12],&local_38);
+  btn(u[13],w); meta_it(mo,"NoSretMeta","verb",0xffffffff); set_text(u[13],&local_38);
+  btn(u[14],w); meta_ms(mo,&local_38,dyn,"verb",0xffffffff); starts(&local_38,"http"); set_text(u[14],&local_38);
+  tr_s(&local_38,"Dlg",dyn,0,0xffffffff); tr_s(&local_28,"Dlg","Disk full",0,0xffffffff); warn(w,&local_38,&local_28,0x400);
+  tr_s(&local_58,"Dlg",dyn,0,0xffffffff); from8(&local_48,"/tmp",4); from8(&local_38,"*.txt",5); open(&local_28,w,&local_58,&local_48,&local_38);
+  return;
+}"#;
+        let mut m = crate::analyze::empty_model();
+        m.bits = 64;
+        m.strings.push(StringRef { address: 0x51b8, value: "Tools".into() });
+        let calls: Vec<&str> = names.keys().copied().collect();
+        m.functions.push(function("check", &calls, code));
+        let found = read(&m.functions[0], &Context::new(&m, &names).unwrap(), &mut 0).unwrap();
+        let got: Vec<Option<&str>> = found.views[0].widgets.iter().map(|w| w.label.as_deref()).collect();
+        let want = [
+            None, Some("Tools"), Some(""), Some("NoSret"), None, None, Some("Legacy"), None,
+            Some("Direct"), None, Some("It"), Some("Ms"), Some("Tc"), Some("NoSretMeta"), None,
+        ];
+        assert_eq!(got, want);
+        assert_eq!((found.views[1].title.as_deref(), found.views[1].widgets[0].label.as_deref()), (None, Some("Disk full")));
+        assert_eq!(found.views[2].title.as_deref(), None);
+    }
+
+    /// `QString("...")`, `fromUtf8` and `fromLatin1` are inline in Qt 5 and leave these calls.
+    #[test]
+    fn the_helpers_of_qt_5_make_texts() {
+        let names = BTreeMap::from([
+            ("ascii", "QString::fromAscii_helper(char const*, int)"),
+            ("latin", "private: static struct QTypedArrayData<unsigned short> * __cdecl QString::fromLatin1_helper(char const *, int)"),
+            ("utf8", "QString::fromUtf8_helper(char const*, int)"),
+            ("wide", "QString::QString(QChar const*, int)"),
+            ("btn", "QPushButton::QPushButton(QString const&, QWidget*)"),
+            ("warn", "QMessageBox::warning(QWidget*, QString const&, QString const&, int)"),
+        ]);
+        let code = r#"void check(int8 *u,int8 w,int8 dyn)
+{
+  int4 *piStack_28;
+  int4 *piStack_20;
+  piStack_28 = (int4 *)ascii("Plain",5); btn(u[0],&piStack_28,w);
+  piStack_28 = (int4 *)latin("Latin",5); btn(u[1],&piStack_28,w);
+  utf8(&piStack_28,"Utf",3); btn(u[2],&piStack_28,w);
+  wide(&piStack_28,"Wide",4); btn(u[3],&piStack_28,w);
+  wide(&piStack_28,"W",4); btn(u[4],&piStack_28,w);
+  piStack_28 = (int4 *)ascii(dyn,0xffffffff); btn(u[5],&piStack_28,w);
+  piStack_28 = (int4 *)ascii("Title",5); piStack_20 = (int4 *)ascii("Message",7); warn(w,&piStack_28,&piStack_20,0x400);
+  piStack_28 = (int4 *)ascii(dyn,0xffffffff); piStack_20 = (int4 *)ascii("Only message",12); warn(w,&piStack_28,&piStack_20,0x400);
+  return;
+}"#;
+        let mut m = crate::analyze::empty_model();
+        m.bits = 64;
+        let calls: Vec<&str> = names.keys().copied().collect();
+        m.functions.push(function("check", &calls, code));
+        let found = read(&m.functions[0], &Context::new(&m, &names).unwrap(), &mut 0).unwrap();
+        let labels = |v: usize| found.views[v].widgets.iter().map(|w| w.label.as_deref()).collect::<Vec<_>>();
+        assert_eq!(labels(0), [Some("Plain"), Some("Latin"), Some("Utf"), Some("Wide"), None, None]);
+        assert_eq!((found.views[1].title.as_deref(), labels(1)), (Some("Title"), vec![Some("Message")]));
+        assert_eq!((found.views[2].title.as_deref(), labels(2)), (None, vec![Some("Only message")]));
     }
 }
