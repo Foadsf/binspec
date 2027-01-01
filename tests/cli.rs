@@ -2160,3 +2160,36 @@ fn guessed_signatures_are_not_breaking_changes() {
     let pdb_m = json(&fixture("pdb_sample.x86_64-windows-msvc"), &["--pdb", pdb.to_str().unwrap()]);
     assert!(pdb_m["functions"].as_array().unwrap().iter().any(|f| f["name"] == "compute" && f["signature_from"] == "pdb"));
 }
+
+#[test]
+fn names_in_gnu_debugdata() {
+    let code = |f: &Path| text(f, &["-f", "c"]).lines().filter(|l| !l.starts_with("// SHA-256") && !l.starts_with("// Note")).collect::<Vec<_>>().join("\n");
+    // The small table gives what the whole one gives, also for ARM next to Thumb code.
+    for (full, packed) in [
+        ("debugdata-full.x86_64-linux-gnu", "debugdata-android.x86_64-linux-gnu"),
+        ("arm-stub-names.arm-linux-gnueabihf", "arm-stub-debugdata.arm-linux-gnueabihf"),
+    ] {
+        assert_eq!(code(&fixture(full)), code(&fixture(packed)), "{packed}");
+    }
+    let full = fixture("debugdata-full.x86_64-linux-gnu");
+    // Fedora leaves out the names of static variables.
+    let fedora = json(&fixture("debugdata-fedora.x86_64-linux-gnu"), &[]);
+    assert_eq!(names(&fedora["functions"]), names(&json(&full, &[])["functions"]));
+    assert_eq!(fedora["stripped"], false);
+    for packed in ["debugdata-android.x86_64-linux-gnu", "debugdata-fedora.x86_64-linux-gnu"] {
+        let d = json(&full, &["--diff", fixture(packed).to_str().unwrap()]);
+        assert!(d["functions"]["added"].is_null() && d["functions"]["removed"].is_null(), "{packed}: {}", d["functions"]);
+    }
+
+    // A table that cannot be used changes nothing but the note.
+    let mut data = std::fs::read(fixture("debugdata-android.x86_64-linux-gnu")).unwrap();
+    let at = data.windows(6).position(|w| w == b"\xfd7zXZ\0").unwrap();
+    data[at + 40] ^= 0xff;
+    for (file, why) in [(temporary("debugdata_damaged.so", &data), "it is damaged"), (fixture("debugdata-wrong.x86_64-linux-gnu"), "it is not for this file")] {
+        let m = json(&file, &[]);
+        assert!(m["diagnostics"].to_string().contains(why), "{}", m["diagnostics"]);
+        assert_eq!(m["stripped"], true);
+        let found = names(&m["functions"]);
+        assert!(found.contains(&"visible") && found.iter().filter(|n| n.starts_with("fn_")).count() == 3, "{found:?}");
+    }
+}

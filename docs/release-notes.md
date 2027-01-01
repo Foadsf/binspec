@@ -2,6 +2,7 @@ Point `binspec` at any binary and get its architecture, interfaces, TUI/GUI user
 
 ### Not yet released
 
+- **Names of local functions in stripped libraries** of Android and Fedora are read from `.gnu_debugdata`, where these systems keep them. Before, such functions were called `fn_...`, and `--diff` counted them as removed and added.
 - **32-bit ARM libraries that mix ARM and Thumb code** are read in the right instruction set much more often, also when they are stripped. Before, an ARM function behind a Thumb function, or a Thumb function at the start of a library, came out as bad code, and a function read wrongly could spoil others, differently from run to run. Files whose only hints are pointers into code no longer come out without any function.
 - **Functions that run at the start and end of an ELF program** are also found in the older tables `.ctors` and `.dtors`. Empty and imported entries of such tables are no functions, and no function begins inside the header of a file any more. Before, some Android libraries showed a wrong function at address 0.
 - **Qt labels**: when the text of a Qt button, menu, tooltip, window title or dialog cannot be read or is changed in code, binspec now leaves it unlabelled instead of showing the translation context, a translator note, or text from another control. Message boxes of Qt 5 programs show both their title and their message.

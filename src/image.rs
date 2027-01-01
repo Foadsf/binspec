@@ -708,8 +708,11 @@ fn clean(f: &object::File, name: &str) -> String {
 }
 
 /// Takes over sections and symbols. `chosen`: for files that are not linked yet, where every global name
-/// is defined. Returns how many functions have a name, and the table of contents on PowerPC.
-fn describe(f: &object::File, p: &mut Program, bases: &BTreeMap<usize, u64>, chosen: Option<&BTreeMap<String, u64>>) -> (usize, Option<u64>) {
+/// is defined. `more`: a second symbol table for the same file, whose names count where the file itself has none.
+/// Returns how many functions have a name in the file and in that table, and the table of contents on PowerPC.
+fn describe(
+    f: &object::File, p: &mut Program, bases: &BTreeMap<usize, u64>, chosen: Option<&BTreeMap<String, u64>>, more: Option<&object::File>,
+) -> (usize, usize, Option<u64>) {
     let relocatable = chosen.is_some();
     let arch = p.arch.clone();
     for s in f.sections() {
@@ -745,14 +748,20 @@ fn describe(f: &object::File, p: &mut Program, bases: &BTreeMap<usize, u64>, cho
         }
     };
     let opd = descriptors(f, p);
-    let mut text_symbols = 0;
+    let (mut text_symbols, mut more_symbols) = (0, 0);
     let mut toc = None;
-    for s in f.symbols().chain(f.dynamic_symbols()) {
+    let own = f.symbols().chain(f.dynamic_symbols()).map(|s| (s, false));
+    for (s, more) in own.chain(more.into_iter().flat_map(|m| m.symbols()).map(|s| (s, true))) {
         let Ok(name) = s.name() else { continue };
         if arch == "arm" && matches!(s.section(), SymbolSection::Section(_)) {
             let kind = name.split('.').next().unwrap_or("");
             if kind == "$t" || kind == "$a" {
-                p.arm_mapping.insert(sym_addr(&s) & !1, kind == "$t");
+                let a = sym_addr(&s) & !1;
+                if !more {
+                    p.arm_mapping.insert(a, kind == "$t");
+                } else if p.is_code(a) {
+                    p.arm_mapping.entry(a).or_insert(kind == "$t");
+                }
                 continue;
             }
         }
@@ -764,35 +773,111 @@ fn describe(f: &object::File, p: &mut Program, bases: &BTreeMap<usize, u64>, cho
             continue; // the linker keeps one of several equal definitions
         }
         match name {
-            "__global_pointer$" if arch.starts_with("riscv") => p.registers.push(("gp", a)),
-            ".TOC." => toc = Some(a),
+            "__global_pointer$" if arch.starts_with("riscv") && !(more && p.registers.iter().any(|r| r.0 == "gp")) => p.registers.push(("gp", a)),
+            ".TOC." if !more || toc.is_none() => toc = Some(a),
             _ => {}
         }
         match s.kind() {
             SymbolKind::Text => {
                 if let Some((oa, on)) = opd {
                     if a >= oa && a - oa < on {
-                        toc = p.read(a + 8, 8).or(toc);
+                        toc = p.read(a.wrapping_add(8), 8).or(toc);
                         a = p.read(a, 8).unwrap_or(a);
                     }
                 }
                 if name.contains(".cold") {
                     continue; // out-of-line part of another function
                 }
-                text_symbols += 1;
+                if !more {
+                    text_symbols += 1;
+                } else if p.is_code(if arch == "arm" { a & !1 } else { a }) {
+                    more_symbols += 1;
+                }
                 p.seed(a, Some(clean(f, name)), Some(s.size()), "symbol");
             }
             SymbolKind::Data | SymbolKind::Unknown | SymbolKind::Label if a != 0 => {
-                if matches!(s.section(), SymbolSection::Section(_)) && !p.is_code(a) {
+                if matches!(s.section(), SymbolSection::Section(_)) && !p.is_code(a) && (!more || p.segment_at(a).is_some()) {
                     p.objects.entry(a).or_insert((clean(f, name), s.size()));
                 }
             }
             _ => {}
         }
     }
-    (text_symbols, toc)
+    (text_symbols, more_symbols, toc)
 }
 
+/// The largest table in `.gnu_debugdata` that is unpacked, and the most memory that its blocks may ask for (`xz -9`).
+const DEBUGDATA_LIMIT: usize = 64 << 20;
+
+/// The most memory that a block of an xz file asks for. The reader reserves it before it looks at the data.
+/// This follows only the sizes in the file from block to block and leaves every other check to the reader.
+fn xz_memory(data: &[u8]) -> Option<u64> {
+    fn number(b: &[u8], at: &mut usize) -> Option<u64> {
+        let mut v = 0;
+        for i in 0..9 {
+            let x = *b.get(*at)?;
+            *at += 1;
+            v |= u64::from(x & 0x7f) << (7 * i);
+            if x & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let check = match data.get(7)? & 15 {
+        0 => 0,
+        n => 4usize << ((n - 1) / 3),
+    };
+    let (mut at, mut most) = (12, 0);
+    loop {
+        let size = (usize::from(*data.get(at)?) + 1) * 4;
+        if size == 4 {
+            return Some(most); // the index, behind the last block
+        }
+        let header = data.get(at..at + size)?;
+        let mut i = 2;
+        for _ in 0..(header[1] >> 6).count_ones() {
+            number(header, &mut i)?;
+        }
+        for _ in 0..=header[1] & 3 {
+            let (filter, length) = (number(header, &mut i)?, number(header, &mut i)?);
+            if filter == 0x21 {
+                let n = u32::from(*header.get(i)?);
+                most = most.max((2 | u64::from(n & 1)) << (n / 2 + 11).min(40));
+            }
+            i = i.checked_add(usize::try_from(length).ok()?)?;
+        }
+        at += size;
+        loop {
+            let kind = *data.get(at)?;
+            let length = |i: usize| Some(usize::from(u16::from_be_bytes([*data.get(at + i)?, *data.get(at + i + 1)?])) + 1);
+            at += match kind {
+                0 => 1,
+                1 | 2 => 3 + length(1)?,
+                0x80..=0xbf => 5 + length(3)?,
+                0xc0.. => 6 + length(3)?,
+                _ => return None,
+            };
+            if kind == 0 {
+                break;
+            }
+        }
+        at = at.next_multiple_of(4) + check;
+    }
+}
+
+fn unxz(data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    if xz_memory(data).context("it is damaged")? > DEBUGDATA_LIMIT as u64 {
+        bail!("it asks for too much memory");
+    }
+    let mut out = Vec::new();
+    lzma_rust2::XzReader::new(data, false).take(limit as u64 + 1).read_to_end(&mut out).context("it is damaged")?;
+    if out.len() > limit {
+        bail!("it is too large");
+    }
+    Ok(out)
+}
 /// Puts object files into one address space and connects them, as a linker would.
 fn link(files: &[object::File], mut p: Program, o: &LoadOptions) -> Result<(Program, Vec<BTreeMap<usize, u64>>)> {
     let bases: Vec<_> = files.iter().map(|f| layout_sections(f, &mut p)).collect();
@@ -809,7 +894,7 @@ fn link(files: &[object::File], mut p: Program, o: &LoadOptions) -> Result<(Prog
     }
     let mut named = 0;
     for (f, b) in files.iter().zip(&bases) {
-        named += describe(f, &mut p, b, Some(&chosen)).0;
+        named += describe(f, &mut p, b, Some(&chosen), None).0;
     }
     p.sections.sort_by(|a, b| (a.addr, &a.name, a.size).cmp(&(b.addr, &b.name, b.size)));
     p.stripped = named == 0;
@@ -835,9 +920,21 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
         return Ok(link(std::slice::from_ref(f), p, o)?.0);
     }
     let bases = load_segments(f, &mut p);
-    let (text_symbols, mut toc) = describe(f, &mut p, &bases, None);
+    // Fedora and Android strip their files, but keep the names of the local functions in a small packed ELF file.
+    let packed = f.section_by_name(".gnu_debugdata").filter(|_| format == BinaryFormat::Elf);
+    let unpacked = packed.map(|s| s.data().context("it is damaged").and_then(|d| unxz(d, DEBUGDATA_LIMIT)));
+    let same = |x: &object::File| (x.format(), x.architecture(), x.endianness(), x.is_64()) == (format, f.architecture(), f.endianness(), f.is_64());
+    let more = unpacked.as_ref().map(|u| match u {
+        Ok(d) => object::File::parse(&**d).ok().filter(same).context("it is not for this file"),
+        Err(e) => bail!("{e}"),
+    });
+    if let Some(Err(e)) = &more {
+        p.notes.push(format!("the names of local functions in .gnu_debugdata are not used: {e}"));
+    }
+    let more = more.and_then(Result::ok);
+    let (text_symbols, more_symbols, mut toc) = describe(f, &mut p, &bases, None, more.as_ref());
     p.sections.sort_by(|a, b| (a.addr, &a.name, a.size).cmp(&(b.addr, &b.name, b.size)));
-    p.stripped = text_symbols == 0 || f.symbols().next().is_none();
+    p.stripped = more_symbols == 0 && (text_symbols == 0 || f.symbols().next().is_none());
     let arch = p.arch.clone();
     let arch = arch.as_str();
     let clean = |n: &str| clean(f, n);
@@ -3455,5 +3552,33 @@ mod tests {
         let raw_opts = LoadOptions { arch: Some("avr"), base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
         let Loaded::Program(p_fw) = load(&[0x89, 0x0f, 0x08, 0x95], &specs, &raw_opts).unwrap() else { panic!("expected raw") };
         assert!(p_fw.is_code(0) && p_fw.seeds.contains_key(&0));
+    }
+
+    #[test]
+    fn damaged_xz_files_are_refused() {
+        let file = include_bytes!("../tests/bin/debugdata-android.x86_64-linux-gnu");
+        let f = object::File::parse(&file[..]).unwrap();
+        let good = f.section_by_name(".gnu_debugdata").unwrap().data().unwrap();
+        let out = unxz(good, DEBUGDATA_LIMIT).unwrap();
+        assert!(object::File::parse(&*out).unwrap().symbols().any(|s| s.name() == Ok("hidden_helper")));
+        assert_eq!(xz_memory(good), Some(8 << 20), "what `xz` asks for without an option");
+        // The limit holds whatever the file says.
+        assert!(unxz(good, out.len()).is_ok());
+        assert_eq!(unxz(good, out.len() - 1).unwrap_err().to_string(), "it is too large");
+        // The header of the first block begins at 12; its filter is 0x21 with one byte for the memory.
+        let at = 12 + good[12..].windows(2).position(|w| w == [0x21, 1]).unwrap() + 2;
+        for (memory, refused) in [(28, false), (29, true), (40, true), (255, true)] {
+            let mut bad = good.to_vec();
+            bad[at] = memory;
+            assert_eq!(unxz(&bad, DEBUGDATA_LIMIT).unwrap_err().to_string() == "it asks for too much memory", refused, "{memory}");
+        }
+        for n in 0..good.len() {
+            if n < good.len() - 12 {
+                assert!(unxz(&good[..n], DEBUGDATA_LIMIT).is_err(), "cut at {n}");
+            }
+            let mut bad = good.to_vec();
+            bad[n] ^= 0xff;
+            let _ = unxz(&bad, DEBUGDATA_LIMIT); // no panic
+        }
     }
 }
