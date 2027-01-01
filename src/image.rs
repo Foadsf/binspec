@@ -140,7 +140,7 @@ impl Program {
     }
 
     pub fn is_code(&self, a: u64) -> bool {
-        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.data.len() as u64) && !self.in_data_section(a)
+        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr >= self.header_end(s) && a - s.addr < s.data.len() as u64) && !self.in_data_section(a)
     }
 
     fn sections_at(&self, a: u64) -> impl Iterator<Item = &Section> {
@@ -151,6 +151,9 @@ impl Program {
 
     /// Bytes at the start of `s` occupied by the container's own headers (not program data).
     pub(crate) fn header_end(&self, s: &Segment) -> u64 {
+        if matches!(self.kind, "relocatable_object" | "archive" | "raw_code") {
+            return 0;
+        }
         let rd = |o: usize, n: usize| -> Option<u64> {
             let b = s.data.get(o..o + n)?;
             let mut v = 0u64;
@@ -165,7 +168,8 @@ impl Program {
             let ph_off = rd(po, if wide { 8 } else { 4 }).unwrap_or(0);
             let ph_ent = rd(pe, 2).unwrap_or(0);
             let ph_num = rd(pn, 2).unwrap_or(0);
-            let ph_end = if ph_off >= eh && ph_off < s.size && ph_ent == want_pe && ph_num > 0 {
+            // Tools that edit files move the table behind the code, which is no header then.
+            let ph_end = if (eh..eh + 16).contains(&ph_off) && ph_ent == want_pe && ph_num > 0 {
                 ph_off.saturating_add(ph_ent.saturating_mul(ph_num))
             } else {
                 0
@@ -1901,10 +1905,19 @@ fn arm_exidx(f: &object::File, p: &mut Program) {
 
 fn init_arrays(f: &object::File, p: &mut Program) {
     let n = p.ptr();
-    for name in [".preinit_array", ".init_array", ".fini_array"] {
+    if n == 0 {
+        return;
+    }
+    let sentinel = u64::MAX >> (64 - 8 * n.min(8));
+    let imports: BTreeSet<u64> = p.imports.iter().flat_map(|i| i.slots.iter().copied()).collect();
+    for name in [".preinit_array", ".init_array", ".fini_array", ".ctors", ".dtors"] {
         let Some(s) = f.section_by_name(name) else { continue };
         for i in 0..s.size() / n as u64 {
-            let Some(a) = p.read(s.address() + i * n as u64, n) else { break };
+            let Some(at) = s.address().checked_add(i * n as u64) else { break };
+            let Some(a) = p.read(at, n) else { break };
+            if a == 0 || a == sentinel || imports.contains(&at) {
+                continue;
+            }
             p.seed(a, None, None, "init_array");
         }
     }
@@ -3247,5 +3260,200 @@ mod tests {
         // 4. Mapping symbols ($a/$t) stay above everything.
         let mapped = load_arm(&fix("stubs-plt.arm-linux-gnueabihf"));
         assert!(mapped.mapped, "stubs-plt has $t/$a mapping symbols");
+    }
+
+    #[test]
+    fn init_arrays_skip_sentinels_imports_and_cover_relocs_and_ctors() {
+        let specs = Specs::open().unwrap();
+        let opts = LoadOptions { arch: None, base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
+        let load_elf = |bytes: &[u8]| match load(bytes, &specs, &opts).unwrap() {
+            Loaded::Program(p) => *p,
+            _ => panic!("expected ELF program"),
+        };
+
+        // 1. 64-bit shared library with R E first segment: .init_array/.fini_array/.ctors/.dtors hold 0, -1, 4 RELATIVE entries, and 1 import.
+        let orig64 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/init-array.aarch64-linux-gnu")).unwrap();
+        let p64 = load_elf(&orig64);
+        let init_seeds: Vec<u64> = p64.seeds.iter().filter(|(_, s)| s.source == "init_array").map(|(&a, _)| a).collect();
+        assert_eq!(init_seeds.len(), 4, "64-bit RELATIVE init_array seeds: {init_seeds:#x?}");
+        assert!(!p64.seeds.contains_key(&0) && !p64.seeds.contains_key(&u64::MAX), "sentinel seeded: {:?}", p64.seeds.keys().collect::<Vec<_>>());
+        assert_eq!(p64.seeds.len(), 5, "expected 4 constructors + visible, got {:?}", p64.seeds.keys().collect::<Vec<_>>());
+
+        // Non-zero stale bytes in the import slot (.init_array[3] at offset 0x1018) must still be ignored because it has an import relocation.
+        let visible_addr = p64.exports.iter().find(|e| e.name == "visible").unwrap().addr;
+        let fake_code = visible_addr + 4;
+        assert!(p64.is_code(fake_code) && !p64.seeds.contains_key(&fake_code));
+        let mut stale_imp = orig64.clone();
+        stale_imp[0x1018..0x1020].copy_from_slice(&fake_code.to_le_bytes());
+        let p_stale = load_elf(&stale_imp);
+        assert!(!p_stale.seeds.contains_key(&fake_code), "import slot with non-zero file bytes was seeded");
+
+        // 2. APS2 (SHT_ANDROID_RELA): pack the 4 RELATIVE entries and ext_init into APS2; file bytes stay 0.
+        let mut aps2 = orig64.clone();
+        let shoff = u64::from_le_bytes(aps2[40..48].try_into().unwrap()) as usize;
+        let shent = u16::from_le_bytes(aps2[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(aps2[60..62].try_into().unwrap()) as usize;
+        let rela_sh = (0..shnum).map(|i| shoff + i * shent).find(|&s| u32::from_le_bytes(aps2[s + 4..s + 8].try_into().unwrap()) == 4).unwrap();
+        let rela_off = u64::from_le_bytes(aps2[rela_sh + 24..rela_sh + 32].try_into().unwrap()) as usize;
+        let rela_sz = u64::from_le_bytes(aps2[rela_sh + 32..rela_sh + 40].try_into().unwrap()) as usize;
+        let mut rels: Vec<(u64, u64, i64)> = Vec::new();
+        for chunk in aps2[rela_off..rela_off + rela_sz].chunks_exact(24) {
+            let off = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let info = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let add = i64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            rels.push((off, info, add));
+        }
+        let mut packed = b"APS2".to_vec();
+        enc_sleb128(rels.len() as i64, &mut packed);
+        enc_sleb128(0, &mut packed);
+        enc_sleb128(rels.len() as i64, &mut packed);
+        enc_sleb128(APS2_GROUP_HAS_ADDEND, &mut packed);
+        let (mut prev_off, mut prev_add) = (0u64, 0i64);
+        for &(off, info, add) in &rels {
+            enc_sleb128(off.wrapping_sub(prev_off) as i64, &mut packed);
+            enc_sleb128(info as i64, &mut packed);
+            enc_sleb128(add.wrapping_sub(prev_add), &mut packed);
+            (prev_off, prev_add) = (off, add);
+        }
+        let payload_off = aps2.len();
+        aps2.extend_from_slice(&packed);
+        aps2[rela_sh + 4..rela_sh + 8].copy_from_slice(&SHT_ANDROID_RELA.to_le_bytes());
+        aps2[rela_sh + 24..rela_sh + 32].copy_from_slice(&(payload_off as u64).to_le_bytes());
+        aps2[rela_sh + 32..rela_sh + 40].copy_from_slice(&(packed.len() as u64).to_le_bytes());
+        let p_aps2 = load_elf(&aps2);
+        let aps2_inits: Vec<u64> = p_aps2.seeds.iter().filter(|(_, s)| s.source == "init_array").map(|(&a, _)| a).collect();
+        assert_eq!(aps2_inits, init_seeds, "APS2 init_array seeds differed");
+        assert!(!p_aps2.seeds.contains_key(&0));
+
+        // 3. RELR (SHT_RELR): store in-place values for the 4 relative slots and replace .rela.dyn with SHT_RELR.
+        let mut relr = orig64.clone();
+        let mut relr_buf = Vec::new();
+        for &(off, info, add) in &rels {
+            if (info & 0xffff_ffff) == 1027 {
+                relr[off as usize..off as usize + 8].copy_from_slice(&(add as u64).to_le_bytes());
+                relr_buf.extend_from_slice(&off.to_le_bytes());
+            }
+        }
+        let relr_off = relr.len();
+        relr.extend_from_slice(&relr_buf);
+        relr[rela_sh + 4..rela_sh + 8].copy_from_slice(&SHT_RELR.to_le_bytes());
+        relr[rela_sh + 24..rela_sh + 32].copy_from_slice(&(relr_off as u64).to_le_bytes());
+        relr[rela_sh + 32..rela_sh + 40].copy_from_slice(&(relr_buf.len() as u64).to_le_bytes());
+        let p_relr = load_elf(&relr);
+        let relr_inits: Vec<u64> = p_relr.seeds.iter().filter(|(_, s)| s.source == "init_array").map(|(&a, _)| a).collect();
+        assert_eq!(relr_inits, init_seeds, "RELR init_array seeds differed");
+        assert!(!p_relr.seeds.contains_key(&0));
+
+        // 4. 32-bit shared library: skips 0 and 0xffffffff, finds all 4 real entries.
+        let orig32 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/init-array.x86-linux-gnu")).unwrap();
+        let p32 = load_elf(&orig32);
+        let init32: Vec<u64> = p32.seeds.iter().filter(|(_, s)| s.source == "init_array").map(|(&a, _)| a).collect();
+        assert_eq!(init32.len(), 4, "32-bit init_array seeds: {init32:#x?}");
+        assert!(!p32.seeds.contains_key(&0) && !p32.seeds.contains_key(&(u32::MAX as u64)));
+
+        // On 32-bit ARM, a -1 (0xffffffff) sentinel must be skipped before seed() so bit 0 cannot pollute p.thumb.
+        let mut arm32 = orig32;
+        arm32[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        let p_arm = load_elf(&arm32);
+        assert!(!p_arm.thumb.contains_key(&0xffff_fffe), "ARM -1 sentinel polluted p.thumb: {:?}", p_arm.thumb);
+
+        // 5. Static non-PIE executable with no relocations: .preinit_array/.init_array/.fini_array/.ctors/.dtors all work without p.pointers.
+        let exec = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/init-array-exec.aarch64-linux-gnu")).unwrap();
+        let p_exec = load_elf(&exec);
+        assert!(p_exec.pointers.is_empty(), "static non-PIE should have no relocated pointers");
+        let exec_inits: Vec<u64> = p_exec.seeds.iter().filter(|(_, s)| s.source == "init_array").map(|(&a, _)| a).collect();
+        assert_eq!(exec_inits.len(), 5, "expected all 5 preinit/init/fini/ctor/dtor seeds, got {exec_inits:#x?}");
+    }
+
+    #[test]
+    fn elf_header_is_never_code_but_objects_and_firmware_at_zero_stay() {
+        let specs = Specs::open().unwrap();
+        let opts = LoadOptions { arch: None, base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
+        let load_elf = |bytes: &[u8]| match load(bytes, &specs, &opts).unwrap() {
+            Loaded::Program(p) => *p,
+            _ => panic!("expected ELF program"),
+        };
+
+        // 1. Executable first segment starting with ELF header + program headers: no address in [0, header_end) is code.
+        let orig = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/init-array.aarch64-linux-gnu")).unwrap();
+        let p = load_elf(&orig);
+        let hdr_end = p.header_end(&p.segments[0]);
+        assert_eq!(hdr_end, 64 + 4 * 56);
+        for a in [0u64, 4, 0x10, 0x40, hdr_end - 4] {
+            assert!(!p.is_code(a), "{a:#x} inside ELF header/PHDR must not be code");
+        }
+        let visible = p.exports.iter().find(|e| e.name == "visible").unwrap().addr;
+        assert!(p.is_code(visible), "real function at {visible:#x} must remain code");
+
+        // 2. Symbol, entry point, and RELATIVE pointer targeting inside the PHDR table (0x40) are all rejected.
+        let mut hostile = orig.clone();
+        hostile[24..32].copy_from_slice(&0x40u64.to_le_bytes()); // e_entry = 0x40
+        // Point visible's .dynsym st_value to 0x40.
+        let shoff = u64::from_le_bytes(hostile[40..48].try_into().unwrap()) as usize;
+        let shent = u16::from_le_bytes(hostile[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(hostile[60..62].try_into().unwrap()) as usize;
+        let dynsym = (0..shnum).map(|i| shoff + i * shent).find(|&s| u32::from_le_bytes(hostile[s + 4..s + 8].try_into().unwrap()) == 11).unwrap();
+        let ds_off = u64::from_le_bytes(hostile[dynsym + 24..dynsym + 32].try_into().unwrap()) as usize;
+        let ds_sz = u64::from_le_bytes(hostile[dynsym + 32..dynsym + 40].try_into().unwrap()) as usize;
+        for off in (ds_off..ds_off + ds_sz).step_by(24) {
+            if u64::from_le_bytes(hostile[off + 8..off + 16].try_into().unwrap()) == visible {
+                hostile[off + 8..off + 16].copy_from_slice(&0x40u64.to_le_bytes());
+            }
+        }
+        // Also aim the first R_AARCH64_RELATIVE relocation addend at 0x40 (pointer + init_array).
+        let rela_sh = (0..shnum).map(|i| shoff + i * shent).find(|&s| u32::from_le_bytes(hostile[s + 4..s + 8].try_into().unwrap()) == 4).unwrap();
+        let rela_off = u64::from_le_bytes(hostile[rela_sh + 24..rela_sh + 32].try_into().unwrap()) as usize;
+        hostile[rela_off + 16..rela_off + 24].copy_from_slice(&0x40u64.to_le_bytes());
+        let mut p_hostile = load_elf(&hostile);
+        p_hostile.seed(0x40, None, Some(16), "unwind_table");
+        assert!(!p_hostile.seeds.contains_key(&0x40), "header address 0x40 was seeded");
+        assert!(!p_hostile.is_code(0x40), "header pointer 0x40 must not pass is_code");
+
+        // 3. Non-PIE ELF at 0x400000 with executable header segment rejects [0x400000, 0x400000 + hdr_end) and accepts hdr_end.
+        let mut ehdr = vec![0x90u8; 0x300];
+        ehdr[0..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr[32..40].copy_from_slice(&64u64.to_le_bytes());
+        ehdr[54..56].copy_from_slice(&56u16.to_le_bytes());
+        ehdr[56..58].copy_from_slice(&3u16.to_le_bytes()); // header_end = 64 + 168 = 232 (0xe8)
+        let non_pie = Program {
+            format: "ELF".into(),
+            kind: "executable",
+            bits: 64,
+            segments: vec![Segment { addr: 0x40_0000, size: 0x300, data: ehdr.clone(), write: false, exec: true }],
+            ..Default::default()
+        };
+        assert!(!non_pie.is_code(0x40_0000) && !non_pie.is_code(0x40_0040) && !non_pie.is_code(0x40_00e7));
+        assert!(non_pie.is_code(0x40_00e8));
+        // With the table moved to the end, as tools that edit libraries do, the code in front of it stays code.
+        let mut moved = non_pie;
+        moved.segments[0].data[32..40].copy_from_slice(&0x200u64.to_le_bytes());
+        assert!(!moved.is_code(0x40_003f) && moved.is_code(0x40_0040) && moved.is_code(0x40_01ff));
+
+        // 4. Positive controls: relocatable .o (even if bytes start with \x7fELF), bare-metal ELF at 0, and raw firmware at 0 stay code.
+        let obj = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/object.x86_64-linux-gnu")).unwrap();
+        let p_obj = load_elf(&obj);
+        assert_eq!(p_obj.kind, "relocatable_object");
+        assert!(p_obj.seeds.values().any(|s| s.name.as_deref() == Some("crc32")));
+        let obj_magic = Program {
+            format: "ELF".into(),
+            kind: "relocatable_object",
+            bits: 64,
+            segments: vec![Segment { addr: 0, size: 0x300, data: ehdr, write: false, exec: true }],
+            ..Default::default()
+        };
+        assert!(obj_magic.is_code(0));
+
+        let bare_elf = Program {
+            format: "ELF".into(),
+            kind: "executable",
+            bits: 32,
+            segments: vec![Segment { addr: 0, size: 0x100, data: vec![0x00, 0x20, 0x70, 0x47], write: false, exec: true }],
+            ..Default::default()
+        };
+        assert!(bare_elf.is_code(0));
+
+        let raw_opts = LoadOptions { arch: Some("avr"), base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
+        let Loaded::Program(p_fw) = load(&[0x89, 0x0f, 0x08, 0x95], &specs, &raw_opts).unwrap() else { panic!("expected raw") };
+        assert!(p_fw.is_code(0) && p_fw.seeds.contains_key(&0));
     }
 }

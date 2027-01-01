@@ -1985,3 +1985,56 @@ fn arm_symbol_and_unwind_modes_are_preserved() {
     check_all(&fixture("arm-stub-names.arm-linux-gnueabihf"), &[&calls[..4], &calls[6..]].concat());
     check_all(&fixture("arm-stub-mode.arm-linux-gnueabihf"), &calls);
 }
+
+#[test]
+fn init_arrays_and_elf_header_exclude_non_functions() {
+    // 1. 64-bit and 32-bit shared libraries with and without executable first segment (--no-rosegment vs default):
+    //    0, -1, and external import entries produce no function; the 4 real init/fini/ctors/dtors entries and visible are found cleanly.
+    for (name, want_fns, call_prefix) in [
+        ("init-array.aarch64-linux-gnu", 5usize, "g("),
+        ("init-array-ro.aarch64-linux-gnu", 5, "g("),
+        ("init-array.x86-linux-gnu", 6, "("),
+        ("init-array-ro.x86-linux-gnu", 6, "("),
+    ] {
+        let f = fixture(name);
+        let m = json(&f, &[]);
+        let fns = m["functions"].as_array().unwrap();
+        assert_eq!(fns.len(), want_fns, "{name}: {:?}", names(&m["functions"]));
+        assert!(fns.iter().all(|x| x["address"] != "0x0" && x["recovery"] == "complete"), "{name}: {fns:?}");
+        assert!(names(&m["imports"]).contains(&"ext_init"), "{name}: {:?}", names(&m["imports"]));
+        assert!(!names(&m["functions"]).contains(&"ext_init"), "{name}");
+        let c = text(&f, &["-f", "c"]);
+        assert!(!c.contains("halt_baddata") && !c.contains("fn_0("), "{name}:\n{c}");
+        for val in ["11", "22", "33", "44"] {
+            let want = format!("{call_prefix}{val})");
+            assert!(c.contains(&want), "{name} missing {want}:\n{c}");
+        }
+    }
+
+    // 2. Static non-PIE executable with no relocations or unwind tables: all 5 preinit/init/fini/ctors/dtors entries and _start are recovered.
+    let exec = fixture("init-array-exec.aarch64-linux-gnu");
+    let me = json(&exec, &[]);
+    let efns = me["functions"].as_array().unwrap();
+    assert_eq!(efns.len(), 6, "init-array-exec: {:?}", names(&me["functions"]));
+    assert!(efns.iter().all(|x| x["address"] != "0x0" && x["recovery"] == "complete"), "{efns:?}");
+    let ec = text(&exec, &["-f", "c"]);
+    for val in ["10", "11", "22", "33", "44", "99"] {
+        assert!(ec.contains(val), "init-array-exec missing {val}:\n{ec}");
+    }
+
+    // 3. Entry point set inside the program header table (0x40) creates no function there.
+    let mut bad_entry = std::fs::read(fixture("init-array.aarch64-linux-gnu")).unwrap();
+    bad_entry[24..32].copy_from_slice(&0x40u64.to_le_bytes());
+    let bm = json(&temporary("init_bad_entry.so", &bad_entry), &[]);
+    let bfns = bm["functions"].as_array().unwrap();
+    assert!(bfns.iter().all(|x| x["address"] != "0x0" && x["address"] != "0x40" && x["recovery"] == "complete"), "{bfns:?}");
+
+    // 4. Positive controls: .o file with first function at offset 0 and raw firmware at address 0 stay intact.
+    let obj = json(&fixture("object.x86_64-linux-gnu"), &[]);
+    assert!(names(&obj["functions"]).contains(&"crc32"));
+    // aarch64: mov w0, #5; ret at address 0.
+    let fw = temporary("fw_at_zero.bin", &[0xa0, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6]);
+    let fm = json(&fw, &["--arch", "aarch64", "--base", "0"]);
+    assert_eq!(fm["functions"][0]["address"], "0x0");
+    assert_eq!(fm["functions"][0]["recovery"], "complete");
+}
