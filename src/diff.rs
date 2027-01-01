@@ -322,9 +322,42 @@ fn normalize_line(line: &str) -> String {
     out
 }
 
+/// The body with every global written out, `*(T *)&g` instead of `g`. Whether a global can be short depends
+/// on its declaration, and thus on other functions, which must not make this one count as changed.
+/// `declared`: the types of the globals in the program.
+fn canonical_body(f: &Function, declared: &BTreeMap<&str, &str>) -> String {
+    use crate::ir::Expr;
+    let known = |t: &&str| !t.is_empty() && *t != "unknown";
+    let here: BTreeMap<&str, &str> = f.globals.iter().map(|v| (v.name.as_str(), v.ty.as_str())).filter(|(_, t)| known(t)).collect();
+    let full = |n: &String| {
+        let ty = here.get(n.as_str()).or_else(|| declared.get(n.as_str()).filter(|t| known(t)))?;
+        if crate::lower::is_array(ty) || ty.starts_with("struct ") || ty.starts_with("union ") {
+            return None;
+        }
+        let to = if ty.ends_with('*') { format!("{ty}*") } else { format!("{ty} *") };
+        let address = Expr::AddressOf(Box::new(Expr::Global(n.clone())));
+        Some(Expr::Deref(Box::new(Expr::Cast { to, value: Box::new(address) })))
+    };
+    let mut f = f.clone();
+    let mut visit = |e: &mut Expr, _: bool, _: crate::ir::AddrPlace| match e {
+        // The name of the variable itself, not its value.
+        Expr::AddressOf(v) => matches!(**v, Expr::Global(_)),
+        Expr::Global(n) => match full(n) {
+            Some(new) => {
+                *e = new;
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    };
+    crate::ir::walk_with(&mut f.body, &mut visit, &mut |_| {});
+    c::function_body(&f)
+}
+
 /// Normalised fingerprint of a function body for matching moved functions across stripped builds.
-fn structural_key(f: &Function) -> String {
-    let body = c::function_body(f);
+fn structural_key(f: &Function, declared: &BTreeMap<&str, &str>) -> String {
+    let body = canonical_body(f, declared);
     let mut lines: Vec<String> = body.lines().skip(1).map(normalize_line).collect();
     if lines.is_empty() {
         lines.push(normalize_line(&body));
@@ -588,14 +621,16 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         }
     }
 
+    let g_types_a: BTreeMap<&str, &str> = a.globals.iter().map(|g| (g.name.as_str(), g.ty.as_str())).collect();
+    let g_types_b: BTreeMap<&str, &str> = b.globals.iter().map(|g| (g.name.as_str(), g.ty.as_str())).collect();
     // Structural match for remaining stripped (synthetic) functions when unique on both sides.
     let mut struct_a: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut struct_b: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, f) in a.functions.iter().enumerate().filter(|(i, f)| !used_a[*i] && is_synthetic(&f.name)) {
-        struct_a.entry(structural_key(f)).or_default().push(i);
+        struct_a.entry(structural_key(f, &g_types_a)).or_default().push(i);
     }
     for (j, f) in b.functions.iter().enumerate().filter(|(j, f)| !used_b[*j] && is_synthetic(&f.name)) {
-        struct_b.entry(structural_key(f)).or_default().push(j);
+        struct_b.entry(structural_key(f, &g_types_b)).or_default().push(j);
     }
     for (k, ia) in struct_a {
         if ia.len() == 1 {
@@ -730,9 +765,12 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
                 _ => {}
             }
         }
-        // Ignore signature line when comparing body text of renamed stripped functions.
-        let body_a: Vec<&str> = code_a.lines().skip(1).collect();
-        let body_b: Vec<&str> = code_b.lines().skip(1).collect();
+        // Ignore signature line when comparing body text of renamed stripped functions, and expand
+        // shortened globals so another function changing a global's type does not mark this one changed.
+        let canon_a = canonical_body(fa, &g_types_a);
+        let canon_b = canonical_body(fb, &g_types_b);
+        let body_a: Vec<&str> = canon_a.lines().skip(1).collect();
+        let body_b: Vec<&str> = canon_b.lines().skip(1).collect();
         let body_changed = body_a != body_b;
         let sig_changed = fa.returns != fb.returns || fa.parameters != fb.parameters || declared_change.is_some();
         let rec_changed = fa.recovery != fb.recovery;
@@ -1485,5 +1523,37 @@ mod tests {
         let d = compare(&w1, &w2);
         assert!(d.breaking);
         assert_eq!(d.breaking_changes[0].category, "exported_signature_changed");
+    }
+
+    #[test]
+    fn global_short_vs_full_form_does_not_flag_unchanged_function() {
+        let deref_g = |ty: &str| Expr::Deref(Box::new(Expr::Cast {
+            to: format!("{ty} *"),
+            value: Box::new(Expr::AddressOf(Box::new(Expr::Global("mixed".into())))),
+        }));
+        let mut a = empty_model();
+        a.globals.push(crate::ir::GlobalVariable { name: "mixed".into(), address: 0x4000, ty: "uint32_t".into(), initial: None });
+        let mut fa = make_fn("reader", 0x1000, "uint32_t", vec![Stmt::Return(Some(Expr::Global("mixed".into())))]);
+        fa.globals.push(Variable { name: "mixed".into(), ty: "undefined4".into() });
+        a.functions.push(fa);
+
+        // Another function started accessing `mixed` as a narrower type, so `mixed` is now `undefined1[4]`
+        // and `reader` prints `*(undefined4 *)&mixed` instead of plain `mixed`.
+        let mut b = empty_model();
+        b.globals.push(crate::ir::GlobalVariable { name: "mixed".into(), address: 0x4000, ty: "undefined1[4]".into(), initial: None });
+        let mut fb = make_fn("reader", 0x1000, "uint32_t", vec![Stmt::Return(Some(deref_g("undefined4")))]);
+        fb.globals.push(Variable { name: "mixed".into(), ty: "undefined4".into() });
+        b.functions.push(fb);
+
+        let d = compare(&a, &b);
+        assert!(d.functions.changed.is_empty(), "unchanged function flagged: {:?}", d.functions.changed.iter().map(|c| &c.pseudocode_diff).collect::<Vec<_>>());
+        assert_eq!(d.functions.unchanged, 1);
+
+        // A real change in `reader` itself (e.g., signedness change) must still be reported.
+        let mut c = b.clone();
+        c.functions[0].body = vec![Stmt::Return(Some(deref_g("int32_t")))];
+        c.functions[0].globals = vec![Variable { name: "mixed".into(), ty: "int32_t".into() }];
+        let d2 = compare(&a, &c);
+        assert_eq!(d2.functions.changed.len(), 1);
     }
 }

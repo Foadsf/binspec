@@ -2193,3 +2193,188 @@ fn names_in_gnu_debugdata() {
         assert!(found.contains(&"visible") && found.iter().filter(|n| n.starts_with("fn_")).count() == 3, "{found:?}");
     }
 }
+
+#[test]
+fn globals_separate_addresses_contents_and_widths() {
+    let fn_c = |c: &str, name: &str| -> String {
+        let sig = format!("{name}(");
+        let at = c.find(&sig).unwrap_or_else(|| panic!("no function {name} in:\n{c}"));
+        let start = c[..at].rfind('\n').map_or(0, |i| i + 1);
+        let end = c[at..].find("\n}\n").map_or(c.len(), |i| at + i + 3);
+        c[start..end].to_string()
+    };
+    let check_clean_c = |label: &str, c: &str| {
+        // No `name+0x` without `&`, no `&name +`, and no duplicate `extern` name.
+        let mut externs = std::collections::BTreeSet::new();
+        for line in c.lines() {
+            if let Some(rest) = line.strip_prefix("extern ") {
+                let decl = rest.split(';').next().unwrap_or("");
+                let name = decl.split('[').next().unwrap_or("").split_whitespace().last().unwrap_or("").trim_start_matches('*');
+                assert!(externs.insert(name.to_string()), "{label}: duplicate extern {name} in:\n{c}");
+            }
+            assert!(!line.contains("+0x"), "{label}: bare +0x in line `{line}`:\n{c}");
+            let b = line.as_bytes();
+            for i in 0..b.len() {
+                if b[i] == b'&' && i + 1 < b.len() && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_') {
+                    let mut j = i + 1;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    let tail = line[j..].trim_start();
+                    let before = line[..i].trim_end();
+                    if tail.starts_with('+') && !before.ends_with(')') {
+                        panic!("{label}: `&name +` without `(char *)` in `{line}`:\n{c}");
+                    }
+                }
+            }
+        }
+    };
+
+    for (name, num_glob, ptr_bits) in [
+        ("globals.aarch64-linux-gnu", "0x31198", 64u32),
+        ("globals.x86_64-linux-gnu", "0x4320", 64),
+        ("globals.arm-linux-gnueabihf", "0x30d88", 32),
+        ("globals.x86-linux-gnu", "0x40b8", 32),
+    ] {
+        let f = fixture(name);
+        let c = text(&f, &["-f", "c"]);
+        check_clean_c(name, &c);
+        // Simple scalar `counter`: declared at top, plain name in read/write/value-arg, `&counter` for addresses.
+        assert!(c.lines().any(|l| l.starts_with("extern ") && l.contains(" counter; // 0x")), "{name}:\n{c}");
+        assert!(fn_c(&c, "read_counter").contains("return counter;"), "{name} read_counter:\n{}", fn_c(&c, "read_counter"));
+        assert!(fn_c(&c, "bump_counter").contains("counter = counter + 1;"), "{name} bump_counter:\n{}", fn_c(&c, "bump_counter"));
+        assert!(fn_c(&c, "addr_counter").contains("&counter"), "{name} addr_counter:\n{}", fn_c(&c, "addr_counter"));
+        let pb = fn_c(&c, "pass_both");
+        assert!(pb.contains("(&counter)") && pb.contains("(counter)"), "{name} pass_both:\n{pb}");
+
+        // Issue 16's three functions without debug info.
+        assert!(c.lines().any(|l| l.starts_with("extern undefined1 ctx[") && l.contains("]; // 0x")), "{name}:\n{c}");
+        assert!(fn_c(&c, "keep").contains("return &ctx;"), "{name} keep:\n{}", fn_c(&c, "keep"));
+        let set_b = fn_c(&c, "set");
+        let (off_s, off_c) = if ptr_bits == 64 { ("16", "18") } else { ("12", "14") };
+        assert!(set_b.contains("(char *)&ctx + 4") && set_b.contains("(char *)&ctx + 8") && set_b.contains(&format!("(char *)&ctx + {off_s}")), "{name} set:\n{set_b}");
+        assert!(set_b.contains("undefined2 *)((char *)&ctx + ") || set_b.contains("int16_t *)((char *)&ctx + ") || set_b.contains("uint16_t *)((char *)&ctx + "), "{name} set width 2:\n{set_b}");
+        let take_b = fn_c(&c, "take");
+        assert!(take_b.contains("(char *)&ctx + 8") && take_b.contains(&format!("(char *)&ctx + {off_c}")), "{name} take:\n{take_b}");
+
+        // Float `ratio` bit-copied into int must NOT read plain `ratio`.
+        assert!(c.lines().any(|l| l.starts_with("extern float ratio; // 0x")), "{name} ratio extern:\n{c}");
+        assert!(fn_c(&c, "use_ratio").contains("ratio"), "{name} use_ratio:\n{}", fn_c(&c, "use_ratio"));
+        let rb = fn_c(&c, "ratio_bits");
+        assert!(!rb.contains("return ratio;") && rb.contains("&ratio"), "{name} ratio_bits:\n{rb}");
+
+        // Mixed widths on one global: 2-byte write and 1-byte read at +3 must use full form.
+        let wm = fn_c(&c, "write_mixed_u16");
+        assert!(wm.contains("&mixed") && (wm.contains("undefined2 *") || wm.contains("uint16_t *") || wm.contains("int16_t *")), "{name} write_mixed_u16:\n{wm}");
+        let rm3 = fn_c(&c, "read_mixed_b3");
+        assert!(rm3.contains("(char *)&mixed + 3"), "{name} read_mixed_b3:\n{rm3}");
+
+        // Arrays `tbl` and `wide`: never plain array name as scalar value or lvalue.
+        let rt = fn_c(&c, "read_tbl");
+        assert!(rt.contains("&tbl") && rt.contains("(char *)&tbl + 12"), "{name} read_tbl:\n{rt}");
+        assert!(!fn_c(&c, "sum_tbl").contains("&wide"), "{name} sum_tbl one-past-end named neighbour:\n{}", fn_c(&c, "sum_tbl"));
+        let sw = fn_c(&c, "swap_wide");
+        assert!(sw.contains("&wide") && sw.contains("(char *)&wide + 8"), "{name} swap_wide:\n{sw}");
+
+        // Wider 8-byte read over 4-byte `small_a`: must show 8-byte width, never plain `small_a` or `_small_a`.
+        let rws = fn_c(&c, "read_wide_small");
+        assert!(!rws.contains("_small_a") && rws.contains("&small_a") && (rws.contains("8 *)") || rws.contains("64_t *)")), "{name} read_wide_small:\n{rws}");
+
+        // Big struct offset 0x1200 stays + 0x1200 and is not re-resolved.
+        let bf = fn_c(&c, "read_big_far");
+        assert!(bf.contains("(char *)&big + 0x1200"), "{name} read_big_far:\n{bf}");
+
+        // Duplicate `static int dup_counter` in two translation units gets two distinct names.
+        let dup_externs: Vec<&str> = c.lines().filter(|l| l.starts_with("extern ") && l.contains("dup_counter_")).collect();
+        assert_eq!(dup_externs.len(), 2, "{name} duplicate static globals:\n{c}");
+
+        // Parameter colliding with global `param_1` is disambiguated so both are distinct in `add_param_global`.
+        let apg = fn_c(&c, "add_param_global");
+        assert!(apg.contains("param_1") && apg.contains("param_1_1") && !apg.contains("param_1 + param_1;"), "{name} add_param_global:\n{apg}");
+
+        // Plain numbers equal to `&counter` stay numbers.
+        for fn_name in ["num_plain", "num_or", "num_and"] {
+            let b = fn_c(&c, fn_name);
+            assert!(b.contains(num_glob) && !b.contains("&counter") && !b.contains("counter"), "{name} {fn_name}:\n{b}");
+        }
+
+        // Model.globals has one entry per object (no `+0x` or `_small_a` at 0x0) and every body global has an extern.
+        let m = json(&f, &[]);
+        for g in m["globals"].as_array().unwrap() {
+            let gn = g["name"].as_str().unwrap();
+            assert!(!gn.contains("+0x") && gn != "_small_a", "{name} bad Model.globals entry: {g}");
+        }
+        let ext_text: String = c.lines().filter(|l| l.starts_with("extern ")).collect::<Vec<_>>().join("\n");
+        for func in m["functions"].as_array().unwrap() {
+            for gv in func["globals"].as_array().into_iter().flatten() {
+                let gn = gv["name"].as_str().unwrap();
+                assert!(ext_text.contains(gn), "{name} global '{gn}' missing extern line:\n{ext_text}");
+            }
+        }
+    }
+
+    // Stripped binary: unnamed `data_...` globals get `extern`, `&data_...`, and no `+0x`.
+    let stripped = fixture("globals-stripped.aarch64-linux-gnu");
+    let sc = text(&stripped, &["-f", "c"]);
+    check_clean_c("globals-stripped", &sc);
+    assert!(sc.lines().any(|l| l.starts_with("extern ") && l.contains("data_")), "stripped:\n{sc}");
+    assert!(fn_c(&sc, "keep").contains("&data_"), "stripped keep:\n{}", fn_c(&sc, "keep"));
+    assert!(fn_c(&sc, "take").contains("&data_"), "stripped take:\n{}", fn_c(&sc, "take"));
+
+    // DWARF binary: `&ctx.c`, `struct Ctx ctx`, `big.far`, `tbl`, `wide`, `mixed`, and wider `read_wide_small`.
+    let dwarf = fixture("globals-dwarf.x86_64-linux-gnu");
+    let dc = text(&dwarf, &["-f", "c"]);
+    check_clean_c("globals-dwarf", &dc);
+    assert!(dc.lines().any(|l| l.starts_with("extern struct Ctx ctx; // 0x")), "dwarf:\n{dc}");
+    assert!(dc.lines().any(|l| l.starts_with("extern int counter; // 0x") || l.starts_with("extern int32_t counter; // 0x")), "dwarf:\n{dc}");
+    assert!(fn_c(&dc, "take").contains("&ctx.c"), "dwarf take:\n{}", fn_c(&dc, "take"));
+    assert!(fn_c(&dc, "read_big_far").contains("big.far"), "dwarf read_big_far:\n{}", fn_c(&dc, "read_big_far"));
+    let dwm = fn_c(&dc, "write_mixed_u16");
+    assert!(!dwm.contains("    mixed = v;") && dwm.contains("*(undefined2 *)&mixed = v;"), "dwarf write_mixed_u16:\n{dwm}");
+    let drb = fn_c(&dc, "read_mixed_b3");
+    assert!(drb.contains("&mixed") && drb.contains("+ 3"), "dwarf read_mixed_b3:\n{drb}");
+    let drw = fn_c(&dc, "read_wide_small");
+    assert!(!drw.contains("_small_a") && drw.contains("&small_a") && (drw.contains("uint64_t *") || drw.contains("undefined8 *")), "dwarf read_wide_small:\n{drw}");
+
+    // Partial output (`--function`) prints only the globals used by that function, with a fitting declaration.
+    let only = text(&fixture("globals.x86_64-linux-gnu"), &["--function", "read_mixed", "-f", "c"]);
+    let only_externs: Vec<&str> = only.lines().filter(|l| l.starts_with("extern ")).collect();
+    assert_eq!(only_externs.len(), 1, "only read_mixed externs:\n{only}");
+    assert!(only_externs[0].contains(" mixed; // 0x"), "only read_mixed extern:\n{only}");
+
+    // Determinism across worker counts: `-j 1` and `-j 7` produce byte-for-byte identical output.
+    let a64 = fixture("globals.aarch64-linux-gnu");
+    assert_eq!(text(&a64, &["-f", "c", "-j", "1"]), text(&a64, &["-f", "c", "-j", "7"]));
+    assert_eq!(text(&a64, &["-f", "json", "-j", "1"]), text(&a64, &["-f", "json", "-j", "7"]));
+}
+
+/// gcc keeps addresses as plain numbers in a program for a fixed address, and adds offsets to them before
+/// the index. See `tests/programs/globals_gcc.c`.
+#[test]
+fn addresses_of_globals_are_found_where_the_code_has_only_numbers() {
+    let body = |c: &str, name: &str| -> String {
+        let at = c.find(&format!("{name}(")).unwrap_or_else(|| panic!("no function {name} in:\n{c}"));
+        c[at..at + c[at..].find("\n}\n").unwrap()].to_string()
+    };
+    let fixed = text(&fixture("globals-fixed.x86_64-linux-gnu"), &["-f", "c"]);
+    let shared = text(&fixture("globals-gcc.x86_64-linux-gnu"), &["-f", "c"]);
+    let debug = text(&fixture("globals-fixed-dwarf.x86_64-linux-gnu"), &["-f", "c"]);
+    for c in [&fixed, &shared, &debug] {
+        // The variable next to another one is not the end of that one.
+        assert!(body(c, "neighbours").contains("scan(&first, &second)"), "{c}");
+        assert!(body(c, "choose").contains("&after"), "{c}");
+        // The width is the one of the access, not of the variable and not a guess.
+        let wide = body(c, "wide_flag");
+        assert!(wide.contains("*(int64_t *)&flag + 1") || wide.contains("*(undefined8 *)&flag + 1"), "{wide}");
+        assert!(body(c, "number").contains(" * 3 + 0x1234"), "{c}");
+    }
+    for c in [&fixed, &shared] {
+        // In a loop, the address of the next variable is the end of the array.
+        let sum = body(c, "sum");
+        assert!(sum.contains("(int32_t *)&list;") && sum.contains("!= (int32_t *)((char *)&list + 24)"), "{sum}");
+        assert!(body(c, "name_char").contains("param_1 + ((char *)&item + 8)"), "{c}");
+        assert!(c.contains("extern undefined1 item[32]; // 0x"), "{c}");
+    }
+    assert!(body(&shared, "previous").contains("param_1 * 4 + ((char *)&list - 4)"), "{shared}");
+    assert!(debug.contains("extern struct Item item; // 0x") && body(&debug, "name_char").contains("item.name[i] = c;"), "{debug}");
+}

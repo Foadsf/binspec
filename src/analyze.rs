@@ -281,6 +281,22 @@ fn program(
         }
         p.notes.push(format!("loaded {count} MMIO peripheral registers from CMSIS-SVD"));
     }
+    // Two files may each have a `static` variable of the same name, and a variable may be called like a function.
+    let taken: BTreeSet<&str> = p.seeds.values().filter_map(|s| s.name.as_deref())
+        .chain(p.imports.iter().map(|i| i.name.as_str()))
+        .chain(info.functions.values().map(|f| f.declared.name.as_str()))
+        .collect();
+    let named: BTreeMap<u64, &str> =
+        p.objects.iter().map(|(&a, (n, _))| (a, n.as_str())).chain(info.globals.iter().map(|(&a, g)| (a, g.name.as_str()))).collect();
+    let unique = image::unique_names(named.into_iter().map(|(a, n)| (a, if taken.contains(n) { format!("{n}_{a:x}") } else { n.to_string() })));
+    for (a, n) in unique {
+        if let Some(o) = p.objects.get_mut(&a) {
+            o.0.clone_from(&n);
+        }
+        if let Some(g) = info.globals.get_mut(&a) {
+            g.name = n;
+        }
+    }
     m.kind = p.kind.into();
     m.format = p.format.clone();
     m.os = p.os.clone();
@@ -1358,10 +1374,173 @@ fn looks_like_table(p: &Program, a: u64, byte_len: usize) -> bool {
 
 struct Resolver<'a> {
     p: &'a Program,
+    info: &'a DebugInfo,
     functions: &'a BTreeMap<u64, String>,
     imports: BTreeMap<u64, String>,
     thunks: &'a BTreeMap<u64, u64>,
     slots: BTreeMap<u64, &'a str>,
+    named_addrs: BTreeMap<&'a str, u64>,
+    records: BTreeMap<&'a str, &'a TypeDef>,
+}
+
+fn ptr_of(ty: &str) -> String {
+    if ty.ends_with('*') { format!("{ty}*") } else { format!("{ty} *") }
+}
+
+/// `pointer + off`, counted in bytes.
+fn byte_offset(pointer: Expr, off: u64) -> Expr {
+    let left = Box::new(Expr::Cast { to: "char *".into(), value: Box::new(pointer) });
+    Expr::Binary { op: "+", left, right: Box::new(Expr::Int(off.to_string())) }
+}
+
+/// `&name`, or `(char *)&name + off`. `bytes`: something gets added to the result.
+fn addr_expr(name: String, off: u64, bytes: bool) -> Expr {
+    let base = Expr::AddressOf(Box::new(Expr::Global(name)));
+    if off > 0 {
+        byte_offset(base, off)
+    } else if bytes {
+        Expr::Cast { to: "char *".into(), value: Box::new(base) }
+    } else {
+        base
+    }
+}
+
+fn deref_as(ty: &str, pointer: Expr) -> Expr {
+    Expr::Deref(Box::new(Expr::Cast { to: ptr_of(ty), value: Box::new(pointer) }))
+}
+
+fn typed_deref(ty: &str, name: String, off: u64) -> Expr {
+    deref_as(ty, addr_expr(name, off, false))
+}
+
+/// The global and the offset in bytes that a pointer made by [`addr_expr`] leads to.
+fn global_ptr_off(p: &Expr) -> Option<(String, u64)> {
+    match p {
+        Expr::AddressOf(g) => match &**g {
+            Expr::Global(n) => Some((n.clone(), 0)),
+            _ => None,
+        },
+        Expr::Binary { op: "+", left, right } => match (&**left, &**right) {
+            (Expr::Cast { to, value }, Expr::Int(o)) if to == "char *" => Some((global_ptr_off(value)?.0, o.parse().ok()?)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An access to part of a global, or to more than it holds, as a dereference of that width.
+/// `seen` gets the name of the global, the offset and the type.
+fn widen_part(e: &mut Expr, seen: &mut Vec<(String, u64, String)>) {
+    let Expr::Part { base, offset, size } = e else { return };
+    let (ty, offset) = (format!("undefined{size}"), u64::from(*offset));
+    let whole = match &**base {
+        Expr::Global(n) => Some((n.clone(), 0)),
+        Expr::Deref(d) => match &**d {
+            Expr::Cast { value, .. } => global_ptr_off(value),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((name, at)) = whole {
+        let off = at.saturating_add(offset);
+        seen.push((name.clone(), off, ty.clone()));
+        *e = typed_deref(&ty, name, off);
+        return;
+    }
+    let mut root = &**base;
+    while let Expr::Field { base: b, arrow: false, .. } | Expr::Index { base: b, .. } = root {
+        root = b;
+    }
+    if matches!(root, Expr::Global(_)) {
+        let field = Expr::AddressOf(base.clone());
+        *e = deref_as(&ty, if offset == 0 { field } else { byte_offset(field, offset) });
+    }
+}
+
+/// One name for all spellings of an integer type, with the words in any order as compilers write them.
+fn norm_c_type(ty: &str, long_is_64: bool) -> &str {
+    let ty = ty.trim().trim_start_matches("const ").trim_start_matches("volatile ").trim();
+    let (mut unsigned, mut signed, mut longs, mut short, mut char, mut int) = (false, false, 0, false, false, false);
+    for word in ty.split_whitespace() {
+        match word {
+            "unsigned" => unsigned = true,
+            "signed" => signed = true,
+            "long" => longs += 1,
+            "short" => short = true,
+            "char" => char = true,
+            "int" => int = true,
+            _ => return ty,
+        }
+    }
+    let bits = match longs {
+        _ if char && (signed || unsigned) => 8,
+        _ if char => return ty,
+        0 if short => 16,
+        0 if int || signed || unsigned => 32,
+        0 => return ty,
+        1 if !long_is_64 => 32,
+        _ => 64,
+    };
+    match (bits, unsigned) {
+        (8, false) => "int8_t",
+        (8, true) => "uint8_t",
+        (16, false) => "int16_t",
+        (16, true) => "uint16_t",
+        (32, false) => "int32_t",
+        (32, true) => "uint32_t",
+        (_, false) => "int64_t",
+        (_, true) => "uint64_t",
+    }
+}
+
+/// The type to declare where accesses disagree: a floating-point type before a pointer, an integer, a
+/// character and an unknown type; then the one seen most often; then the first by name.
+fn choose_scalar_type(counts: &BTreeMap<String, usize>, types: &crate::lower::Types) -> String {
+    use crate::lower::Kind;
+    let rank = |t: &str| match types.kind(t) {
+        Kind::Real => 4,
+        Kind::Pointer => 3,
+        _ if t.starts_with("undefined") || t.starts_with("xunknown") => 0,
+        _ if matches!(t, "bool" | "char") => 1,
+        _ => 2,
+    };
+    counts
+        .iter()
+        .filter(|(t, _)| !t.is_empty() && *t != "unknown")
+        .max_by_key(|(t, n)| (rank(t), **n, std::cmp::Reverse(t.as_str())))
+        .map_or_else(|| "unknown".into(), |(t, _)| t.clone())
+}
+
+/// Turns `*(T *)&g` into `g` where that means the same: all of the variable, with the declared type.
+/// An unknown type of the same width counts as the same, except for a floating-point variable.
+/// `declared`: type and size by name.
+fn shorten_globals(f: &mut Function, declared: &BTreeMap<String, (String, u64)>, types: &crate::lower::Types, long_is_64: bool) {
+    let known = |n: &str| declared.get(n).filter(|(t, _)| !t.is_empty() && t != "unknown");
+    for g in f.globals.iter_mut().filter(|g| g.ty == "unknown") {
+        if let Some((ty, _)) = known(&g.name) {
+            g.ty.clone_from(ty);
+        }
+    }
+    let short = |e: &Expr| {
+        let Expr::Deref(pointer) = e else { return None };
+        let Expr::Cast { to, value } = &**pointer else { return None };
+        let (name, 0) = global_ptr_off(value)? else { return None };
+        let (ty, object_size) = known(&name)?;
+        if crate::lower::is_array(ty) || ty.starts_with("struct ") || ty.starts_with("union ") {
+            return None;
+        }
+        let access = crate::lower::pointee(to)?;
+        let (access, ty) = (norm_c_type(&access, long_is_64), norm_c_type(ty, long_is_64));
+        let size = types.size(access)?;
+        let same = access == ty || access.starts_with("undefined") && !access.ends_with('*') && !matches!(types.kind(ty), crate::lower::Kind::Real);
+        (same && types.size(ty) == Some(size) && (*object_size == 0 || *object_size == size)).then_some(name)
+    };
+    let mut shorten = |e: &mut Expr| {
+        if let Some(name) = short(e) {
+            *e = Expr::Global(name);
+        }
+    };
+    crate::ir::walk(&mut f.body, &mut shorten, &mut |_| {});
 }
 
 enum Callee {
@@ -1412,19 +1591,106 @@ impl Resolver<'_> {
             && !looks_like_table(self.p, a, t.len())
     }
 
-    fn global(&self, a: u64) -> Expr {
-        if let Some((s, (n, size))) = self.p.objects.range(..=a).next_back() {
-            if *s == a {
-                return Expr::Global(n.clone());
-            }
-            if a - s < *size {
-                return Expr::Global(format!("{n}+{:#x}", a - s));
-            }
-        }
-        Expr::Global(format!("data_{a:x}"))
+    /// The variable at this address: name, start, offset in it and size. One without a size covers only its start.
+    fn lookup_global(&self, a: u64) -> Option<(&str, u64, u64, u64)> {
+        let (&s, (n, size)) = self.p.objects.range(..=a).next_back()?;
+        (s == a || a - s < *size).then_some((n.as_str(), s, a - s, *size))
     }
 
-    fn fix(&self, e: &mut Expr, vars: &BTreeSet<&str>, addresses: &mut BTreeMap<String, u64>, computed_addrs: &[u64], computed_nums: &[u64], allow_short: bool) {
+    /// Like [`Self::lookup_global`], with a name made from the address where there is none.
+    fn name_global(&self, a: u64, addresses: &mut BTreeMap<String, u64>) -> (String, u64) {
+        let (name, start, off) = self.lookup_global(a).map_or_else(|| (format!("data_{a:x}"), a, 0), |(n, s, o, _)| (n.to_string(), s, o));
+        addresses.entry(name.clone()).or_insert(start);
+        (name, off)
+    }
+
+    /// `&name.field` for a structure from debug information, if a field starts at this offset.
+    fn field_addr(&self, name: &str, start: u64, off: u64) -> Option<Expr> {
+        let (mut ty, mut at, mut rest) = (self.info.globals.get(&start)?.ty.as_str(), Expr::Global(name.into()), off);
+        for _ in 0..8 {
+            let record = ty.trim().trim_start_matches("const ").trim_start_matches("struct ").trim();
+            let fields = &self.records.get(record).filter(|t| t.kind == "struct")?.fields;
+            let f = fields.iter().filter(|f| f.offset <= rest).max_by_key(|f| f.offset)?;
+            at = Expr::Field { base: Box::new(at), field: f.name.clone(), arrow: false };
+            rest -= f.offset;
+            if rest == 0 {
+                return Some(Expr::AddressOf(Box::new(at)));
+            }
+            ty = f.ty.as_str();
+        }
+        None
+    }
+
+    fn global_addr(&self, a: u64, bytes: bool, addresses: &mut BTreeMap<String, u64>) -> Expr {
+        let (name, off) = self.name_global(a, addresses);
+        match self.field_addr(&name, a - off, off).filter(|_| off > 0) {
+            Some(f) if bytes => Expr::Cast { to: "char *".into(), value: Box::new(f) },
+            Some(f) => f,
+            None => addr_expr(name, off, bytes),
+        }
+    }
+
+    /// Reading or writing the variable at `a` as a `ty`, always with the width. [`shorten_globals`] makes it short again.
+    fn global_access(&self, a: u64, ty: &str, addresses: &mut BTreeMap<String, u64>, accesses: &mut Vec<(String, u64, String)>) -> Expr {
+        let (name, off) = self.name_global(a, addresses);
+        // Values of 16 bytes come as `undefined1[16]`.
+        if let Some(n) = ty.strip_prefix("undefined1[").and_then(|s| s.strip_suffix(']')).filter(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+            let wide = format!("undefined{n}");
+            accesses.push((name.clone(), off, wide.clone()));
+            return typed_deref(&wide, name, off);
+        }
+        accesses.push((name.clone(), off, ty.to_string()));
+        if crate::lower::is_array(ty) {
+            let element = crate::lower::pointee(ty).unwrap_or_else(|| "undefined1".into());
+            Expr::Cast { to: ptr_of(&element), value: Box::new(addr_expr(name, off, false)) }
+        } else if ty.is_empty() || ty == "unknown" {
+            Expr::Global(name)
+        } else {
+            typed_deref(ty, name, off)
+        }
+    }
+    /// The number `a` as the address of a variable, if it is one. `is_addr`, `is_num`: what the code computes
+    /// it as. `used`: the addresses of variables this function uses.
+    fn data_address(
+        &self, a: u64, is_addr: bool, is_num: bool, place: AddrPlace, used: &BTreeSet<u64>, addresses: &mut BTreeMap<String, u64>,
+    ) -> Option<Expr> {
+        let uses = |from: u64, to: u64| used.range(from..to).next().is_some();
+        let known = self.lookup_global(a).filter(|g| g.3 > 0);
+        // The end of an array is often the start of the next variable. Loops compare with the end.
+        let ends_here = self.p.objects.range(..a).next_back().filter(|(s, (_, size))| *size > 0 && s.checked_add(*size) == Some(a));
+        let end = ends_here.filter(|(s, _)| (place.compared || known.is_none()) && uses(**s, a));
+        let sign = if is_addr && !is_num {
+            true
+        } else if self.p.pic {
+            // `table.field[i]` adds the offset of the field to the address, and the code never has the sum without `i`.
+            place.bytes && (!is_num || place.pointer) && known.is_some_and(|(_, s, _, size)| uses(s, s.saturating_add(size)))
+        } else {
+            // A program for a fixed address has its addresses as plain numbers.
+            a >= 0x1000 && match known {
+                Some((_, _, off, _)) => off == 0 || place.pointer,
+                None => end.is_some() || place.pointer && !place.bytes,
+            }
+        };
+        if sign {
+            if let Some((s, (name, size))) = end {
+                addresses.entry(name.clone()).or_insert(*s);
+                return Some(addr_expr(name.clone(), *size, true));
+            }
+            return Some(self.global_addr(a, place.bytes, addresses));
+        }
+        // `array[i - 1]` likewise, which starts in front of the array.
+        if !self.p.pic || is_num || !place.bytes || !place.pointer {
+            return None;
+        }
+        let (s, _) = used.range(a..a.saturating_add(0x100)).find_map(|s| self.p.objects.get_key_value(s))?;
+        let left = Box::new(self.global_addr(*s, true, addresses));
+        Some(Expr::Binary { op: "-", left, right: Box::new(Expr::Int((s - a).to_string())) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fix(&self, e: &mut Expr, vars: &BTreeSet<&str>, ram_types: &BTreeMap<String, String>, addresses: &mut BTreeMap<String, u64>,
+        accesses: &mut Vec<(String, u64, String)>, tables: &mut BTreeSet<u64>, used_addrs: &BTreeSet<u64>,
+        computed_addrs: &[u64], computed_nums: &[u64], allow_short: bool, place: AddrPlace) -> bool {
         let is_addr_fn = |a: u64| {
             computed_addrs.binary_search(&a).is_ok()
                 || (self.p.arch == "arm" && computed_addrs.binary_search(&(a | 1)).is_ok())
@@ -1434,33 +1700,31 @@ impl Resolver<'_> {
                 || (self.p.arch == "arm" && computed_nums.binary_search(&(a | 1)).is_ok())
         };
         let new = match e {
-            Expr::Var(n) if vars.contains(n.as_str()) => return,
+            Expr::Var(n) if vars.contains(n.as_str()) => return false,
             Expr::Var(n) => {
                 if let Some(a) = function_address(n) {
                     if self.p.pic && is_num_fn(a) && !is_addr_fn(a) {
                         Expr::Int(a.to_string())
                     } else {
                         match self.callee(a) {
-                            Callee::Function(f) => Expr::Function(f),
-                            Callee::Import(f) => Expr::Function(f),
+                            Callee::Function(f) | Callee::Import(f) => Expr::Function(f),
                         }
                     }
                 } else if let Some(a) = n.strip_prefix("slot_").and_then(|h| u64::from_str_radix(h, 16).ok()) {
                     let i = self.p.imports.iter().find(|i| i.slots.contains(&a));
                     Expr::Function(i.map_or(n.clone(), |i| i.name.clone()))
                 } else if let Some(a) = ram_address(n) {
-                    // The loader's pointer to an import holds the address of the import.
                     match self.slots.get(&a) {
                         Some(i) => Expr::Function(i.to_string()),
                         None => {
-                            let g = self.global(a);
-                            if let Expr::Global(name) = &g {
-                                addresses.entry(name.clone()).or_insert(a);
-                            }
-                            g
+                            let ty = ram_types.get(n).map_or("unknown", String::as_str);
+                            self.global_access(a, ty, addresses, accesses)
                         }
                     }
                 } else {
+                    if let Some(&ba) = self.named_addrs.get(n.as_str()) {
+                        addresses.entry(n.clone()).or_insert(ba);
+                    }
                     Expr::Global(n.clone())
                 }
             }
@@ -1470,22 +1734,28 @@ impl Resolver<'_> {
                         if self.p.pic && is_num_fn(a) && !is_addr_fn(a) {
                             Expr::Int(a.to_string())
                         } else {
-                            return;
+                            return false;
                         }
-                    } else if let Some(t) = ram_address(n).and_then(|a| {
-                        let t = self.text(a, 4).or_else(|| self.text(a, 1))?;
-                        let below = a < 0x1000 || t.chars().count() < 4;
-                        (!below || self.short_text_ok(a, &t, allow_short)).then_some(t)
-                    }) {
-                        Expr::Text(t)
+                    } else if let Some(a) = ram_address(n) {
+                        if let Some(t) = self.text(a, 4).or_else(|| self.text(a, 1)).filter(|t| {
+                            let below = a < 0x1000 || t.chars().count() < 4;
+                            !below || self.short_text_ok(a, t, allow_short)
+                        }) {
+                            Expr::Text(t)
+                        } else if self.slots.contains_key(&a) {
+                            return false;
+                        } else {
+                            self.global_addr(a, place.bytes, addresses)
+                        }
                     } else {
-                        return;
+                        return false;
                     }
                 }
-                _ => return,
+                _ => return false,
             },
             Expr::Int(n) if self.p.kind != "raw_code" => {
-                let Ok(raw) = n.parse::<u64>() else { return };
+                let Ok(raw) = n.parse::<u64>() else { return false };
+                tables.extend(self.p.table_near(raw));
                 let mut a = raw;
                 if a >= 0x1000 && self.p.arch == "arm" && a & 1 == 1 && self.functions.contains_key(&(a - 1)) {
                     a -= 1; // the low bit selects the Thumb instruction set
@@ -1501,25 +1771,27 @@ impl Resolver<'_> {
                     } else {
                         true
                     };
-                    if is_text {
-                        Expr::Text(t)
-                    } else {
-                        return;
-                    }
+                    if is_text { Expr::Text(t) } else { return false }
                 } else if a >= 0x1000 && (self.functions.contains_key(&a) || self.imports.contains_key(&a)) {
                     if self.p.pic && is_num && !is_addr {
-                        return;
+                        return false;
                     }
                     match self.callee(a) {
                         Callee::Function(f) | Callee::Import(f) => Expr::Function(f),
                     }
+                } else if place.possible && self.p.can_hold_global(a) && !self.slots.contains_key(&a) {
+                    match self.data_address(a, is_addr, is_num, place, used_addrs, addresses) {
+                        Some(new) => new,
+                        None => return false,
+                    }
                 } else {
-                    return;
+                    return false;
                 }
             }
-            _ => return,
+            _ => return false,
         };
         *e = new;
+        true
     }
 }
 
@@ -2111,20 +2383,25 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     }));
     let r = Resolver {
         p,
+        info,
         functions: &functions,
         imports: p.imports.iter().map(|i| (i.addr, i.name.clone())).collect(),
         thunks: &d.thunks,
         slots: p.imports.iter().flat_map(|i| i.slots.iter().map(|s| (*s, i.name.as_str()))).collect(),
+        named_addrs: p.objects.iter().map(|(&a, (n, _))| (n.as_str(), a)).chain(info.globals.iter().map(|(&a, g)| (g.name.as_str(), a))).collect(),
+        records: info.types.iter().map(|t| (t.name.as_str(), t)).collect(),
     };
 
     let exported: BTreeSet<u64> = p.exports.iter().map(|e| if p.arch == "arm" { e.addr & !1 } else { e.addr }).collect();
     let mut arity: BTreeMap<String, usize> = BTreeMap::new();
-    let mut globals: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut global_obs: BTreeMap<String, (bool, BTreeMap<String, usize>)> = BTreeMap::new();
     let mut tables: BTreeSet<u64> = BTreeSet::new();
     let extra_types: BTreeSet<String> =
         info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
     let type_sizes: BTreeMap<String, u64> = info.types.iter().map(|t| (t.name.clone(), t.size)).collect();
     let field_map = crate::lower::build_field_map(&info.types);
+    let ptr_bytes = (p.bits as u64 / 8).max(1);
+    let long_is_64 = p.bits == 64 && p.format != "PE" && p.format != "COFF";
     let mut returned: BTreeMap<String, String> = BTreeMap::new();
     for i in &p.imports {
         if let Some((ret, _)) = signature(p, &i.name) {
@@ -2148,7 +2425,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     struct AssembledFn {
         func: Function,
         arity: BTreeMap<String, usize>,
-        globals: BTreeMap<String, BTreeMap<String, usize>>,
+        obs: BTreeMap<String, (bool, BTreeMap<String, usize>)>,
         tables: BTreeSet<u64>,
         addresses: BTreeMap<String, u64>,
         places: Vec<(String, u64)>,
@@ -2194,26 +2471,31 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             CodeMap { function: a, ranges, statements, fused }
         });
         let vars: BTreeSet<&str> = parameters.iter().chain(&locals).map(|v: &Variable| v.name.as_str()).collect();
+        let mut ram_types: BTreeMap<String, String> = BTreeMap::new();
+        for v in clift::globals_with_types(&out.globals, &extra_types) {
+            ram_types.entry(v.name).or_insert(v.ty);
+        }
+        let accessed = ram_types.keys().filter_map(|n| ram_address(n).or_else(|| r.named_addrs.get(n.as_str()).copied()));
+        let used_addrs: BTreeSet<u64> =
+            out.addrs.iter().copied().chain(out.nums.iter().copied().filter(|_| !p.pic)).chain(accessed).collect();
         let (mut calls, mut uses, mut strings) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let mut touched = BTreeSet::new();
         let mut local_arity: BTreeMap<String, usize> = BTreeMap::new();
         let mut local_tables: BTreeSet<u64> = BTreeSet::new();
         let mut local_addresses: BTreeMap<String, u64> = BTreeMap::new();
+        let mut local_accesses: Vec<(String, u64, String)> = Vec::new();
         let computed_addrs = &out.addrs;
         let computed_nums = &out.nums;
         crate::ir::walk_with(
             &mut body,
-            &mut |e, allow_short| {
-                r.fix(e, &vars, &mut local_addresses, computed_addrs, computed_nums, allow_short);
+            &mut |e, allow_short, place| {
+                let skip = r.fix(
+                    e, &vars, &ram_types, &mut local_addresses, &mut local_accesses, &mut local_tables, &used_addrs, computed_addrs, computed_nums,
+                    allow_short, place,
+                );
                 if let Expr::Text(t) = e {
                     strings.insert(t.clone());
                 }
-                if let Expr::Global(n) = e {
-                    touched.insert(n.clone());
-                }
-                if let Expr::Int(n) = e {
-                    local_tables.extend(n.parse::<u64>().ok().and_then(|a| p.table_near(a)));
-                }
+                skip
             },
             &mut |c| {
                 let Target::Function(n) = &c.target else { return };
@@ -2238,26 +2520,59 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                 };
             },
         );
-        let mut types: BTreeMap<String, String> = BTreeMap::new();
-        for v in clift::globals_with_types(&out.globals, &extra_types) {
-            let address = ram_address(&v.name);
-            let mut e = Expr::Var(v.name);
-            r.fix(&mut e, &vars, &mut local_addresses, &[], &[], false);
-            if let Expr::Global(n) = e {
-                local_addresses.extend(address.map(|a| (n.clone(), a)));
-                types.entry(n).or_insert(v.ty);
+        crate::ir::walk(&mut body, &mut |e| widen_part(e, &mut local_accesses), &mut |_| {});
+        let ctx_types = crate::lower::Types { vars: BTreeMap::new(), pointer: ptr_bytes, sizes: &type_sizes, returns: &returned, fields: Some(&field_map) };
+        let mut touched_set = BTreeSet::new();
+        walk_ref(
+            &body,
+            &mut |e| {
+                if let Expr::Global(n) = e {
+                    touched_set.insert(n.clone());
+                }
+            },
+            &mut |_| {},
+        );
+        // A parameter or local that is called like a global used here gets another name.
+        let mut used_names: BTreeSet<String> = parameters.iter().chain(&locals).map(|v| v.name.clone()).chain(touched_set.iter().cloned()).collect();
+        let mut renames: BTreeMap<String, String> = BTreeMap::new();
+        for v in parameters.iter_mut().chain(locals.iter_mut()).filter(|v| touched_set.contains(&v.name)) {
+            let new = (1usize..).map(|k| format!("{}_{k}", v.name)).find(|c| used_names.insert(c.clone())).unwrap();
+            renames.insert(std::mem::replace(&mut v.name, new.clone()), new);
+        }
+        if !renames.is_empty() {
+            crate::ir::walk(
+                &mut body,
+                &mut |e| {
+                    if let Expr::Var(n) = e {
+                        if let Some(new) = renames.get(n) {
+                            n.clone_from(new);
+                        }
+                    }
+                },
+                &mut |_| {},
+            );
+        }
+        // By name: whether it is used in parts, and how often with which type.
+        let mut local_obs: BTreeMap<String, (bool, BTreeMap<String, usize>)> = touched_set.iter().map(|n| (n.clone(), Default::default())).collect();
+        for (n, off, ty) in local_accesses {
+            let (parts, types) = local_obs.entry(n).or_default();
+            *parts |= off > 0 || crate::lower::is_array(&ty);
+            if !ty.is_empty() && ty != "unknown" {
+                *types.entry(ty).or_default() += 1;
             }
         }
-        let touched: Vec<Variable> =
-            touched.into_iter().map(|n| Variable { ty: types.remove(&n).unwrap_or_else(|| "unknown".into()), name: n }).collect();
-        let mut local_globals: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-        for v in &touched {
-            *local_globals.entry(v.name.clone()).or_default().entry(v.ty.clone()).or_default() += 1;
+        let mut touched: Vec<Variable> = Vec::new();
+        for name in touched_set {
+            let (_, types) = local_obs.entry(name.clone()).or_default();
+            if let Some(ty) = ram_types.get(&name).filter(|t| types.is_empty() && !t.is_empty() && *t != "unknown") {
+                types.insert(ty.clone(), 1);
+            }
+            touched.push(Variable { ty: choose_scalar_type(types, &ctx_types), name });
         }
         let known = parameters.iter().chain(&locals).chain(&touched).map(|v| (v.name.clone(), v.ty.clone())).collect();
         crate::lower::settle_unsigned(
             &mut body,
-            &crate::lower::Types { vars: known, pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &returned, fields: Some(&field_map) },
+            &crate::lower::Types { vars: known, pointer: ptr_bytes, sizes: &type_sizes, returns: &returned, fields: Some(&field_map) },
         );
         let mut warnings = out.warnings;
         tidy(&mut warnings);
@@ -2314,7 +2629,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             body: if o.interface_only { Vec::new() } else { body },
         };
         func.recognized = classify_static_pattern(&func).map(String::from);
-        AssembledFn { func, arity: local_arity, globals: local_globals, tables: local_tables, addresses: local_addresses, places: out.places.clone(), map }
+        AssembledFn { func, arity: local_arity, obs: local_obs, tables: local_tables, addresses: local_addresses, places: out.places.clone(), map }
     };
 
     let items: Vec<(u64, Found)> = addrs.into_iter().map(|a| (a, d.done.remove(&a).unwrap())).collect();
@@ -2347,10 +2662,11 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             let e = arity.entry(k).or_default();
             *e = (*e).max(v);
         }
-        for (gname, counts) in part.globals {
-            let ge = globals.entry(gname).or_default();
+        for (gname, (agg, counts)) in part.obs {
+            let ge = global_obs.entry(gname).or_default();
+            ge.0 |= agg;
             for (ty, n) in counts {
-                *ge.entry(ty).or_default() += n;
+                *ge.1.entry(ty).or_default() += n;
             }
         }
         tables.extend(part.tables);
@@ -2373,29 +2689,32 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         let quoted = m.functions.iter().flat_map(|f| f.strings.iter().map(|s| s.as_str())).collect();
         m.strings = strings(p, &quoted);
     }
-    // Functions may see one variable differently; describe it the way most of them do.
-    m.globals = globals
-        .into_iter()
-        .map(|(name, seen)| {
-            let mut ty = seen.into_iter().max_by_key(|(t, n)| (t != "unknown", *n)).map(|s| s.0).unwrap_or_default();
-            let known_addr = addresses.get(&name).copied();
-            let address = known_addr.or_else(|| places.get(name.trim_start_matches('_')).copied()).unwrap_or(0);
-            let dbg_global = known_addr.and_then(|a| info.globals.get(&a));
-            if let Some(dg) = dbg_global {
-                if !dg.ty.is_empty() && dg.ty != "?" && (ty == "unknown" || ty.starts_with("undefined") || ty.starts_with("xunknown")) {
-                    ty = dg.ty.clone();
-                }
-            }
-            let size = dbg_global
-                .and_then(|dg| (dg.size > 0).then_some(dg.size))
-                .or_else(|| {
-                    crate::lower::Types { vars: BTreeMap::new(), pointer: (p.bits as u64 / 8).max(1), sizes: &type_sizes, returns: &BTreeMap::new(), fields: Some(&field_map) }.size(&ty)
-                });
-            let bytes = known_addr.and_then(|a| p.bytes(a, size.unwrap_or(1).clamp(1, 256) as usize)).filter(|b| b.iter().any(|x| *x != 0));
-            GlobalVariable { name, address, ty, initial: bytes.map(hex) }
-        })
-        .collect();
-
+    let base_types =
+        crate::lower::Types { vars: BTreeMap::new(), pointer: ptr_bytes, sizes: &type_sizes, returns: &BTreeMap::new(), fields: Some(&field_map) };
+    let width = |ty: &str| base_types.size(norm_c_type(ty, long_is_64));
+    let mut declared: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    m.globals.clear();
+    for (name, (parts, seen)) in global_obs {
+        let known_addr = addresses.get(&name).copied();
+        let address = known_addr.or_else(|| places.get(name.trim_start_matches('_')).copied()).unwrap_or(0);
+        let object_size = known_addr.and_then(|a| p.objects.get(&a).map(|o| o.1)).unwrap_or(0);
+        let debug = known_addr.and_then(|a| info.globals.get(&a));
+        let widths: BTreeSet<Option<u64>> = seen.keys().map(|t| width(t)).collect();
+        let whole = !parts && widths.len() == 1 && widths.iter().flatten().any(|w| object_size == 0 || *w == object_size);
+        let ty = match debug.filter(|d| !d.ty.is_empty() && d.ty != "?" && d.ty != "function") {
+            Some(d) => d.ty.clone(),
+            None if whole => choose_scalar_type(&seen, &base_types),
+            None if object_size > 0 => format!("undefined1[{object_size}]"),
+            None => "unknown".into(),
+        };
+        let size = Some(object_size).filter(|s| *s > 0).or_else(|| debug.map(|d| d.size).filter(|s| *s > 0)).or_else(|| width(&ty));
+        let bytes = known_addr.and_then(|a| p.bytes(a, size.unwrap_or(1).clamp(1, 256) as usize)).filter(|b| b.iter().any(|x| *x != 0));
+        declared.insert(name.clone(), (ty.clone(), object_size));
+        m.globals.push(GlobalVariable { name, address, ty, initial: bytes.map(hex) });
+    }
+    for f in &mut m.functions {
+        shorten_globals(f, &declared, &base_types, long_is_64);
+    }
     const KNOWN_DATA_IMPORTS: &[&str] = &["stdin", "stdout", "stderr", "__stdinp", "__stdoutp", "__stderrp", "environ", "optarg", "optind", "opterr", "optopt", "__progname"];
     let called_imports: BTreeSet<&str> = m.functions.iter().flat_map(|f| f.uses.iter().map(String::as_str)).collect();
     let signature = |n: &str| signature(p, n);

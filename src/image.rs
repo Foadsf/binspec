@@ -210,6 +210,16 @@ impl Program {
         true
     }
 
+    /// Can this address hold a global object (not headers, code, linker tables, relocations, or unwind data)?
+    pub fn can_hold_global(&self, a: u64) -> bool {
+        if a == 0 || self.is_code(a) || self.segment_at(a).is_none() { return false; }
+        if matches!(self.format.as_str(), "ELF" | "PE" | "Mach-O") && self.sections.iter().any(|s| s.mapped) {
+            return self.sections_at(a).any(|s| matches!(s.kind, "data" | "uninitialized_data" | "read_only_data" | "strings")
+                && !matches!(s.name.as_str(), ".eh_frame" | ".eh_frame_hdr" | ".got" | ".got.plt" | ".interp" | ".dynamic" | ".plt" | ".plt.got" | ".plt.sec" | ".init_array" | ".fini_array" | ".preinit_array" | ".ctors" | ".dtors" | ".relro_padding" | "__eh_frame" | "__unwind_info" | "__got" | "__auth_got"));
+        }
+        self.segment_at(a).is_none_or(|s| a - s.addr >= self.header_end(s))
+    }
+
     /// Is this the address of read-only data in a section of its own?
     pub fn is_table(&self, a: u64) -> bool {
         a >= 0x1000
@@ -797,6 +807,8 @@ fn describe(
             }
             SymbolKind::Data | SymbolKind::Unknown | SymbolKind::Label if a != 0 => {
                 if matches!(s.section(), SymbolSection::Section(_)) && !p.is_code(a) && (!more || p.segment_at(a).is_some()) {
+                    // `stdout@GLIBC_2.2.5`: the linker notes the version of a variable it copies from a library.
+                    let name = if f.format() == BinaryFormat::Elf { name.split('@').next().unwrap_or(name) } else { name };
                     p.objects.entry(a).or_insert((clean(f, name), s.size()));
                 }
             }

@@ -343,7 +343,7 @@ fn call_tool(state: &mut ServerState, name: &str, args: &Value) -> Result<String
                 .find(|f| f.name == query || addr_q == Some(f.address))
                 .ok_or_else(|| anyhow!("no function matching '{query}'"))?;
             match fmt {
-                "c" => Ok(emit::c::function_body(func)),
+                "c" => Ok(emit::c::render_function(&m, func)),
                 "json" => Ok(serde_json::to_string_pretty(func)?),
                 "mermaid" => {
                     let mut single = analyze::empty_model();

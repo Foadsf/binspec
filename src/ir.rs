@@ -931,84 +931,129 @@ pub fn is_wide_pointer(ty: &str) -> bool {
     )
 }
 
-/// Visit every statement and expression, outermost first.
-pub fn walk(stmts: &mut [Stmt], on_expr: &mut dyn FnMut(&mut Expr), on_call: &mut dyn FnMut(&mut Call)) {
-    walk_with(stmts, &mut |e, _| on_expr(e), on_call);
+/// What a number means at a certain place in an expression, for telling addresses from plain numbers.
+#[derive(Clone, Copy, Default)]
+pub struct AddrPlace {
+    /// It can be an address. Not so in bit operations, products, indices and narrow casts.
+    pub possible: bool,
+    /// It can be nothing else: it is dereferenced, called or cast to a pointer.
+    pub pointer: bool,
+    /// It is an operand of `+` or `-`, so an address must count in bytes: `(char *)&g`.
+    pub bytes: bool,
+    /// It is compared with something, like the end of an array in a loop.
+    pub compared: bool,
 }
 
-/// Like [`walk`], also reporting whether each expression sits in a plain-value position (not inside
-/// arithmetic, bitwise, ordered comparison, dereference, indexing, or a wide-pointer cast).
-pub fn walk_with(stmts: &mut [Stmt], on_expr: &mut dyn FnMut(&mut Expr, bool), on_call: &mut dyn FnMut(&mut Call)) {
+impl AddrPlace {
+    const NUMBER: AddrPlace = AddrPlace { possible: false, pointer: false, bytes: false, compared: false };
+    const VALUE: AddrPlace = AddrPlace { possible: true, ..AddrPlace::NUMBER };
+    const POINTER: AddrPlace = AddrPlace { pointer: true, ..AddrPlace::VALUE };
+}
+/// Visit every statement and expression, outermost first.
+pub fn walk(stmts: &mut [Stmt], on_expr: &mut dyn FnMut(&mut Expr), on_call: &mut dyn FnMut(&mut Call)) {
+    walk_with(stmts, &mut |e, _, _| {
+        on_expr(e);
+        false
+    }, on_call);
+}
+
+/// Gets an expression, whether it is a plain value (not inside arithmetic, bitwise, ordered comparison,
+/// dereference, indexing, or a wide-pointer cast) and what a number means there. `true`: do not look inside.
+pub type VisitExpr<'a> = dyn FnMut(&mut Expr, bool, AddrPlace) -> bool + 'a;
+
+/// Like [`walk`], also telling where each expression stands.
+pub fn walk_with(stmts: &mut [Stmt], on_expr: &mut VisitExpr, on_call: &mut dyn FnMut(&mut Call)) {
     for s in stmts {
         match s {
             Stmt::Assign { target, value } => {
-                walk_expr_with(target, false, on_expr, on_call);
-                walk_expr_with(value, true, on_expr, on_call);
+                walk_expr_with(target, false, AddrPlace::NUMBER, on_expr, on_call);
+                walk_expr_with(value, true, AddrPlace::VALUE, on_expr, on_call);
             }
             Stmt::Call(c) => walk_call_with(c, on_expr, on_call),
             Stmt::If { condition, then, otherwise } => {
-                walk_expr_with(condition, true, on_expr, on_call);
+                walk_expr_with(condition, true, AddrPlace::VALUE, on_expr, on_call);
                 walk_with(then, on_expr, on_call);
                 walk_with(otherwise, on_expr, on_call);
             }
             Stmt::While { condition, body } | Stmt::DoWhile { body, condition } => {
-                walk_expr_with(condition, true, on_expr, on_call);
+                walk_expr_with(condition, true, AddrPlace::VALUE, on_expr, on_call);
                 walk_with(body, on_expr, on_call);
             }
             Stmt::Switch { value, cases } => {
-                walk_expr_with(value, true, on_expr, on_call);
+                walk_expr_with(value, true, AddrPlace::NUMBER, on_expr, on_call);
                 for c in cases {
                     walk_with(&mut c.body, on_expr, on_call);
                 }
             }
-            Stmt::Return(Some(e)) => walk_expr_with(e, true, on_expr, on_call),
+            Stmt::Return(Some(e)) => walk_expr_with(e, true, AddrPlace::VALUE, on_expr, on_call),
             _ => {}
         }
     }
 }
 
-fn walk_call_with(c: &mut Call, on_expr: &mut dyn FnMut(&mut Expr, bool), on_call: &mut dyn FnMut(&mut Call)) {
+fn walk_call_with(c: &mut Call, on_expr: &mut VisitExpr, on_call: &mut dyn FnMut(&mut Call)) {
     on_call(c);
     if let Target::Pointer(p) = &mut c.target {
-        walk_expr_with(p, false, on_expr, on_call);
+        walk_expr_with(p, false, AddrPlace::POINTER, on_expr, on_call);
     }
     for a in &mut c.arguments {
-        walk_expr_with(a, true, on_expr, on_call);
+        walk_expr_with(a, true, AddrPlace::VALUE, on_expr, on_call);
     }
 }
 
 pub fn walk_expr(e: &mut Expr, on_expr: &mut dyn FnMut(&mut Expr), on_call: &mut dyn FnMut(&mut Call)) {
-    walk_expr_with(e, true, &mut |e, _| on_expr(e), on_call);
+    walk_expr_with(e, true, AddrPlace::VALUE, &mut |e, _, _| {
+        on_expr(e);
+        false
+    }, on_call);
 }
 
-fn walk_expr_with(e: &mut Expr, plain: bool, on_expr: &mut dyn FnMut(&mut Expr, bool), on_call: &mut dyn FnMut(&mut Call)) {
-    on_expr(e, plain);
+fn walk_expr_with(e: &mut Expr, plain: bool, at: AddrPlace, on_expr: &mut VisitExpr, on_call: &mut dyn FnMut(&mut Call)) {
+    if on_expr(e, plain, at) {
+        return;
+    }
     match e {
-        Expr::Unary { value, .. } | Expr::Deref(value) => walk_expr_with(value, false, on_expr, on_call),
-        Expr::AddressOf(v) => walk_expr_with(v, plain, on_expr, on_call),
-        Expr::Cast { to, value } => walk_expr_with(value, plain && !is_wide_pointer(to), on_expr, on_call),
-        Expr::Field { base, .. } | Expr::Part { base, .. } => walk_expr_with(base, false, on_expr, on_call),
-        Expr::Binary { op, left, right } => {
-            let p = match *op {
-                "==" | "!=" => plain,
-                "&&" | "||" => true,
-                _ => false,
+        Expr::Unary { value, .. } => walk_expr_with(value, false, AddrPlace::NUMBER, on_expr, on_call),
+        Expr::Deref(value) => walk_expr_with(value, false, AddrPlace::POINTER, on_expr, on_call),
+        Expr::AddressOf(v) => walk_expr_with(v, plain, at, on_expr, on_call),
+        Expr::Cast { to, value } => {
+            let narrow = matches!(to.as_str(), "float" | "double" | "bool" | "char" | "int8_t" | "uint8_t" | "int16_t" | "uint16_t");
+            let inner = if to.ends_with('*') || to.contains("(*") {
+                AddrPlace { compared: at.compared, ..AddrPlace::POINTER }
+            } else if !at.possible || narrow {
+                AddrPlace::NUMBER
+            } else {
+                AddrPlace { bytes: false, ..at }
             };
-            walk_expr_with(left, p, on_expr, on_call);
-            walk_expr_with(right, p, on_expr, on_call);
+            walk_expr_with(value, plain && !is_wide_pointer(to), inner, on_expr, on_call);
+        }
+        Expr::Field { base, .. } | Expr::Part { base, .. } => walk_expr_with(base, false, AddrPlace::NUMBER, on_expr, on_call),
+        Expr::Binary { op, left, right } => {
+            let sum = AddrPlace { possible: true, bytes: true, compared: false, ..at };
+            let side = AddrPlace { compared: true, ..AddrPlace::VALUE };
+            let (p, l, r) = match *op {
+                "+" => (false, sum, sum),
+                "-" => (false, sum, AddrPlace::NUMBER),
+                "==" | "!=" => (plain, side, side),
+                "<" | "<=" | ">" | ">=" => (false, side, side),
+                "&&" | "||" => (true, AddrPlace::NUMBER, AddrPlace::NUMBER),
+                _ => (false, AddrPlace::NUMBER, AddrPlace::NUMBER),
+            };
+            walk_expr_with(left, p, l, on_expr, on_call);
+            walk_expr_with(right, p, r, on_expr, on_call);
         }
         Expr::Index { base, index } => {
-            walk_expr_with(base, false, on_expr, on_call);
-            walk_expr_with(index, false, on_expr, on_call);
+            walk_expr_with(base, false, AddrPlace::POINTER, on_expr, on_call);
+            walk_expr_with(index, false, AddrPlace::NUMBER, on_expr, on_call);
         }
         Expr::Choose { condition, then, otherwise } => {
-            walk_expr_with(condition, true, on_expr, on_call);
-            walk_expr_with(then, plain, on_expr, on_call);
-            walk_expr_with(otherwise, plain, on_expr, on_call);
+            walk_expr_with(condition, true, AddrPlace::NUMBER, on_expr, on_call);
+            walk_expr_with(then, plain, at, on_expr, on_call);
+            walk_expr_with(otherwise, plain, at, on_expr, on_call);
         }
         Expr::After { first, value } => {
             walk_with(first, on_expr, on_call);
-            walk_expr_with(value, plain, on_expr, on_call);
+            walk_expr_with(value, plain, at, on_expr, on_call);
         }
         Expr::Call(c) => walk_call_with(c, on_expr, on_call),
         _ => {}

@@ -190,6 +190,42 @@ pub fn function_body(f: &Function) -> String {
     o
 }
 
+/// Declares the global variables that these functions use, by address.
+fn declare_globals(m: &Model, functions: &[Function]) -> String {
+    let mut o = String::new();
+    if matches!(m.format.as_str(), "JVM Class" | "JVM JAR" | ".NET PE/CLR" | "WebAssembly") {
+        return o;
+    }
+    let mut used = std::collections::BTreeSet::new();
+    for f in functions {
+        walk_ref(
+            &f.body,
+            &mut |e| {
+                if let Expr::Global(n) = e {
+                    used.insert(n.clone());
+                }
+            },
+            &mut |_| {},
+        );
+    }
+    // Ghidra calls a register without a variable `register0x00000010`.
+    let declared = |g: &&GlobalVariable| used.contains(&g.name) && !g.name.starts_with("register0x");
+    let mut globals: Vec<&GlobalVariable> = m.globals.iter().filter(declared).collect();
+    globals.sort_by_key(|g| (g.address, &g.name));
+    for g in globals {
+        let ty = if g.ty.is_empty() || g.ty == "unknown" { "undefined1[]" } else { g.ty.as_str() };
+        let _ = writeln!(o, "extern {}; // {:#x}", declare(&Variable { name: g.name.clone(), ty: ty.into() }), g.address);
+    }
+    o
+}
+
+/// One function, with the globals it uses.
+pub fn render_function(m: &Model, f: &Function) -> String {
+    let globals = declare_globals(m, std::slice::from_ref(f));
+    let gap = if globals.is_empty() { "" } else { "\n" };
+    format!("{globals}{gap}{}", function_body(f))
+}
+
 pub fn render(m: &Model) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "// {}\n// SHA-256 {}\n// Pseudocode recovered by {}; it is not meant to be compiled.", m.title(), m.sha256, m.generator);
@@ -209,6 +245,10 @@ pub fn render(m: &Model) -> String {
             }
         }
         let _ = writeln!(o, "}};");
+    }
+    let globals = declare_globals(m, &m.functions);
+    if !globals.is_empty() {
+        let _ = write!(o, "\n{globals}");
     }
     for f in &m.functions {
         let _ = writeln!(o, "\n// {:#x}, {} bytes, recovery: {}", f.address, f.size, f.recovery);

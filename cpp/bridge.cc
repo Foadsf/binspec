@@ -1464,6 +1464,30 @@ struct PrinterEmitter : public PrintLanguage {
   static Emit *&of(PrintLanguage *p) { return p->*(&PrinterEmitter::emit); }
 };
 
+/// The C printer, but an access that is larger than its variable says how large it is: `_0_8_` behind the
+/// name, as for parts of variables. Ghidra only puts an underscore in front, which loses the width.
+struct WidthPrinter : public PrintC {
+  WidthPrinter(Architecture *a, const string &nm) : PrintC(a, nm) {}
+
+protected:
+  void pushMismatchSymbol(const Symbol *sym, int4 off, int4 sz, const Varnode *vn, const PcodeOp *op) override
+  {
+    if (off != 0) return PrintC::pushMismatchSymbol(sym, off, sz, vn, op);
+    pushAtom(Atom(sym->getDisplayName() + "._0_" + std::to_string(sz) + "_", vartoken, EmitMarkup::var_color, op, vn));
+  }
+};
+
+class WidthPrinterCapability : public PrintLanguageCapability {
+public:
+  WidthPrinterCapability(void)
+  {
+    name = "c-with-widths";
+    isdefault = false;
+  }
+  PrintLanguage *buildLanguage(Architecture *a) override { return new WidthPrinter(a, name); }
+};
+WidthPrinterCapability widthPrinterCapability;
+
 struct Session {
   ostringstream log;
   DocumentStorage store;
@@ -2014,6 +2038,7 @@ int bs_init(Session *s)
     auto &rels = s->arch->image->relocs;
     std::sort(rels.begin(), rels.end());
     s->arch->init(s->store);
+    s->arch->setPrintLanguage("c-with-widths");
     s->arch->addrShift = pickShift(s->arch->image, s->arch->getDefaultCodeSpace());
     // Whoever reads the result takes an int to have 32 bits. On processors with a smaller one, the
     // decompiler would rely on arithmetic that wraps around sooner, and not say so with a cast.
@@ -2700,8 +2725,6 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       while (i < text.size() && (isalnum((unsigned char)text[i]) || text[i] == '_')) ++i;
       if (i > from && !isdigit((unsigned char)text[from])) {
         names.insert(text.substr(from, i - from));
-        // An underscore in front marks an access that is larger than the variable.
-        if (text[from] == '_') names.insert(text.substr(from + 1, i - from - 1));
       }
       if (i == from) ++i;
     }
