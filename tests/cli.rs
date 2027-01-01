@@ -2378,3 +2378,117 @@ fn addresses_of_globals_are_found_where_the_code_has_only_numbers() {
     assert!(body(&shared, "previous").contains("param_1 * 4 + ((char *)&list - 4)"), "{shared}");
     assert!(debug.contains("extern struct Item item; // 0x") && body(&debug, "name_char").contains("item.name[i] = c;"), "{debug}");
 }
+
+#[test]
+fn itanium_vtables_multiple_virtual_pure_and_diamond() {
+    let cases = [
+        ("vtables-rtti.aarch64-linux-gnu", true, -16i64, -8i64, -16i64, -16i64, -32i64),
+        ("vtables-nortti.aarch64-linux-gnu", false, -16, -8, -16, -16, -32),
+        ("vtables-rtti.x86_64-linux-gnu", true, -16, -8, -16, -16, -32),
+        ("vtables-nortti.x86_64-linux-gnu", false, -16, -8, -16, -16, -32),
+        ("vtables-rtti.arm-linux-gnueabihf", true, -8, -4, -8, -8, -20),
+        ("vtables-nortti.arm-linux-gnueabihf", false, -8, -4, -8, -8, -20),
+    ];
+    for (file, rtti, m_off, v_off, subnv_off, d_right_off, d_top_off) in cases {
+        let f = fixture(file);
+        let m = json(&f, &[]);
+        let vts = m["vtables"].as_array().unwrap_or_else(|| panic!("{file}: no vtables"));
+        let find_vt = |cls: &str| {
+            let hits: Vec<&Value> = vts.iter().filter(|v| v["class"] == cls).collect();
+            assert_eq!(hits.len(), 1, "{file}: expected 1 vtable for {cls}, got {hits:?}");
+            hits[0]
+        };
+
+        // A and I: single part, existing methods key stays the first part.
+        let a = find_vt("A");
+        assert_eq!(a["methods"].as_array().unwrap().len(), 4, "{file} A: {a}");
+        assert_eq!(a["parts"].as_array().unwrap().len(), 1, "{file} A: {a}");
+        assert_eq!(a["parts"][0]["offset_to_top"], 0);
+        assert_eq!(a["parts"][0]["slots"].as_array().unwrap().len(), 4);
+
+        let i = find_vt("I");
+        assert_eq!(i["methods"].as_array().unwrap().len(), 3, "{file} I: {i}");
+        assert_eq!(i["parts"].as_array().unwrap().len(), 1, "{file} I: {i}");
+
+        // M : A, I -> 2 parts; methods stays first part (5); second part at m_off has 3 slots.
+        let mv = find_vt("M");
+        assert_eq!(mv["methods"].as_array().unwrap().len(), 5, "{file} M: {mv}");
+        let mp = mv["parts"].as_array().unwrap();
+        assert_eq!(mp.len(), 2, "{file} M: {mv}");
+        assert_eq!(mp[0]["offset_to_top"], 0);
+        assert_eq!(mp[0]["slots"].as_array().unwrap().len(), 5);
+        assert_eq!(mp[1]["offset_to_top"], m_off);
+        assert_eq!(mp[1]["slots"].as_array().unwrap().len(), 3);
+        assert_eq!(mp[1]["slots"][0]["slot"], 0);
+        assert!(mp[1]["slots"][0]["function"].as_str().unwrap().contains("1M1qEi"), "{file} M[1]: {}", mp[1]);
+        assert_eq!(mp[1].get("base").and_then(Value::as_str), if rtti { Some("I") } else { None }, "{file} M[1]: {}", mp[1]);
+
+        // V : virtual A -> 2 parts; part 0 has 3 slots, part 1 at v_off has 4 slots and base A.
+        let vv = find_vt("V");
+        assert_eq!(vv["methods"].as_array().unwrap().len(), 3, "{file} V: {vv}");
+        let vp = vv["parts"].as_array().unwrap();
+        assert_eq!(vp.len(), 2, "{file} V: {vv}");
+        assert_eq!(vp[0]["offset_to_top"], 0);
+        assert_eq!(vp[0]["slots"].as_array().unwrap().len(), 3);
+        assert_eq!(vp[1]["offset_to_top"], v_off);
+        assert_eq!(vp[1]["base"], "A");
+        assert_eq!(vp[1]["slots"].as_array().unwrap().len(), 4);
+        assert_eq!(vp[1]["slots"][1]["slot"], 1);
+        assert_eq!(vp[1]["slots"][1]["function"], "_ZN1A1bEv");
+
+        // Pure: __cxa_pure_virtual import at slot 0, Pure::g at slot 1.
+        let pv = find_vt("Pure");
+        let ps = pv["parts"][0]["slots"].as_array().unwrap();
+        assert_eq!(ps.len(), 4, "{file} Pure: {pv}");
+        assert_eq!(ps[0]["slot"], 0);
+        assert_eq!(ps[0]["function"], "__cxa_pure_virtual");
+        assert_eq!(ps[1]["slot"], 1);
+        assert_eq!(ps[1]["function"], "_ZN4Pure1gEv");
+
+        // SubNV : virtual BaseNV -> primary part has 0 slots (proven with RTTI), virtual base part has BaseNV::h at slot 0.
+        let sv = find_vt("SubNV");
+        let sp = sv["parts"].as_array().unwrap();
+        let subnv_base = if rtti {
+            assert_eq!(sp.len(), 2, "{file} SubNV: {sv}");
+            assert_eq!(sp[0]["offset_to_top"], 0);
+            assert!(sp[0].get("slots").and_then(Value::as_array).is_none_or(Vec::is_empty), "{file} SubNV[0]: {}", sp[0]);
+            &sp[1]
+        } else {
+            assert_eq!(sp.len(), 1, "{file} SubNV: {sv}");
+            &sp[0]
+        };
+        assert_eq!(subnv_base["offset_to_top"], subnv_off);
+        assert_eq!(subnv_base["base"], "BaseNV");
+        assert_eq!(subnv_base["slots"][0]["slot"], 0);
+        assert_eq!(subnv_base["slots"][0]["function"], "_ZN6BaseNV1hEv");
+
+        // Diamond : Left, Right -> 3 parts; _ZTC does not create duplicate tables.
+        let dv = find_vt("Diamond");
+        let dp = dv["parts"].as_array().unwrap();
+        assert_eq!(dp.len(), 3, "{file} Diamond: {dv}");
+        assert_eq!(dp[0]["offset_to_top"], 0);
+        assert_eq!(dp[0]["slots"].as_array().unwrap().len(), 5);
+        assert_eq!(dp[1]["offset_to_top"], d_right_off);
+        assert_eq!(dp[1]["base"], "Right");
+        assert_eq!(dp[1]["slots"].as_array().unwrap().len(), 3);
+        assert_eq!(dp[2]["offset_to_top"], d_top_off);
+        assert_eq!(dp[2]["slots"].as_array().unwrap().len(), 3);
+        assert_eq!(dp[2].get("base").and_then(Value::as_str), if rtti { Some("Top") } else { None }, "{file} Diamond[2]: {}", dp[2]);
+
+        // Near: with an offset of 0 in front, slot 0 still is the first function.
+        let np = find_vt("Near")["parts"].as_array().unwrap();
+        let names: Vec<&str> = np[0]["slots"].as_array().unwrap().iter().map(|s| s["function"].as_str().unwrap()).collect();
+        assert_eq!((np.len(), np[0]["slots"][0]["slot"].as_u64()), (1, Some(0)), "{file} Near: {np:?}");
+        assert_eq!(names, ["_ZN4Near1qEi", "_ZN4NearD1Ev", "_ZN4NearD0Ev", "_ZN4Near1zEv"], "{file}");
+
+        // C output includes the virtual table summary with class, offset, slot, function.
+        let c = text(&f, &["-f", "c"]);
+        assert!(c.contains("// Virtual tables"), "{file}: missing C vtable table");
+        assert!(c.contains("__cxa_pure_virtual"), "{file}: missing pure virtual in C table");
+        assert!(c.contains("V (A)"), "{file}: missing V (A) in C table");
+        assert!(c.contains("Diamond (Right)"), "{file}: missing Diamond (Right) in C table");
+        // One function comes with the tables it is in, and no others.
+        let one = text(&f, &["-f", "c", "--function", "_ZN4Near1zEv"]);
+        assert!(one.contains("// Near ") && !one.contains("Diamond"), "{file}:\n{one}");
+    }
+}

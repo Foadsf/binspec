@@ -219,6 +219,29 @@ fn declare_globals(m: &Model, functions: &[Function]) -> String {
     o
 }
 
+/// Which function every slot of the virtual tables holds. Only tables with a function of this output, so
+/// that one function does not come with the tables of the whole program.
+fn virtual_tables(m: &Model) -> String {
+    let shown: std::collections::BTreeSet<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+    let mut rows = vec![["class".to_string(), "offset".into(), "slot".into(), "function".into()]];
+    for t in m.vtables.iter().filter(|t| t.parts.iter().flat_map(|p| &p.slots).any(|s| shown.contains(s.function.as_str()))) {
+        for p in &t.parts {
+            let class = p.base.as_ref().map_or_else(|| t.class.clone(), |b| format!("{} ({b})", t.class));
+            rows.extend(p.slots.iter().map(|s| [class.clone(), p.offset_to_top.to_string(), s.slot.to_string(), s.function.clone()]));
+        }
+    }
+    let mut o = String::new();
+    if rows.len() > 1 {
+        let width = |i: usize| rows.iter().map(|r| r[i].len()).max().unwrap_or(0);
+        let (a, b, c) = (width(0), width(1), width(2));
+        o += "\n// Virtual tables\n";
+        for [class, offset, slot, function] in &rows {
+            let _ = writeln!(o, "// {class:<a$}  {offset:<b$}  {slot:<c$}  {function}");
+        }
+    }
+    o
+}
+
 /// One function, with the globals it uses.
 pub fn render_function(m: &Model, f: &Function) -> String {
     let globals = declare_globals(m, std::slice::from_ref(f));
@@ -250,6 +273,7 @@ pub fn render(m: &Model) -> String {
     if !globals.is_empty() {
         let _ = write!(o, "\n{globals}");
     }
+    o += &virtual_tables(m);
     for f in &m.functions {
         let _ = writeln!(o, "\n// {:#x}, {} bytes, recovery: {}", f.address, f.size, f.recovery);
         if let Some(d) = &f.demangled {

@@ -36,6 +36,7 @@ pub mod surfaces;
 pub mod system;
 pub mod ui;
 pub mod unpack;
+pub mod vtables;
 pub mod wasm;
 pub mod whereis;
 pub mod win16;

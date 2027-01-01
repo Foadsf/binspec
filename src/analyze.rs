@@ -341,7 +341,7 @@ fn program(
     }
 
     // Seed C++ virtual method table slots so methods invoked only through vtables are discovered.
-    let vtable_slots = scan_vtables(&mut p);
+    let vtables = crate::vtables::scan(&mut p);
 
     let mut d = Discovery {
         done: BTreeMap::new(),
@@ -376,7 +376,7 @@ fn program(
     }
     let _ = specs;
     let t = stats::phase("assemble model");
-    assemble(&p, &info, o, d, m, &vtable_slots);
+    assemble(&p, &info, o, d, m, &vtables);
     if o.skip_runtime {
         filter_runtime_functions(m);
     }
@@ -2053,115 +2053,6 @@ const NOISE: &[&str] = &["Globals starting with '_'", "Subroutine does not retur
 
 const PARTIAL: &[&str] = &["Bad instruction", "jumptable", "Unimplemented", "Truncating", "too many", "Unable to", "Heritage"];
 
-fn rtti_bases(p: &Program, rtti_addr: u64, ptr: usize, rtti_names: &BTreeMap<u64, String>) -> Vec<String> {
-    let mut bases = Vec::new();
-    let ptr_u = ptr as u64;
-    // Itanium __si_class_type_info: { vptr, __type_name, __base_type } -> base RTTI at +2*ptr.
-    if let Some(base_ptr) = p.read(rtti_addr.saturating_add(2 * ptr_u), ptr) {
-        if base_ptr != 0 && base_ptr != rtti_addr {
-            if let Some(bname) = rtti_names.get(&base_ptr) {
-                bases.push(bname.clone());
-                return bases;
-            }
-        }
-    }
-    // Itanium __vmi_class_type_info: { vptr, __type_name, uint32 flags, uint32 base_count, __base_class_type_info[] }
-    // where each __base_class_type_info is { const __class_type_info *__base_type, long __offset_flags } (2*ptr).
-    if let Some(count) = p.read(rtti_addr.saturating_add(2 * ptr_u + 4), 4) {
-        if (1..=16).contains(&count) {
-            let array_base = rtti_addr.saturating_add(2 * ptr_u + 8);
-            let mut found = Vec::with_capacity(count as usize);
-            let mut all_valid = true;
-            for k in 0..count {
-                let entry_addr = array_base.saturating_add(k * 2 * ptr_u);
-                if let Some(bp) = p.read(entry_addr, ptr) {
-                    if bp != 0 && bp != rtti_addr {
-                        if let Some(bname) = rtti_names.get(&bp) {
-                            found.push(bname.clone());
-                            continue;
-                        }
-                    }
-                }
-                all_valid = false;
-                break;
-            }
-            if all_valid && !found.is_empty() {
-                return found;
-            }
-        }
-    }
-    bases
-}
-
-fn scan_vtables(p: &mut Program) -> Vec<(String, u64, Vec<u64>, Vec<String>)> {
-    let ptr = (p.bits / 8).max(4) as usize;
-    let mut rtti_names: BTreeMap<u64, String> = BTreeMap::new();
-    let mut rtti_by_suffix: BTreeMap<String, u64> = BTreeMap::new();
-    for (&addr, (name, _)) in &p.objects {
-        if let Some(suffix) = name.strip_prefix("_ZTI").or_else(|| name.strip_prefix("__ZTI")) {
-            let clean = demangle(name)
-                .map(|d| d.strip_prefix("typeinfo for ").unwrap_or(&d).to_string())
-                .unwrap_or_else(|| name.clone());
-            rtti_names.insert(addr, clean);
-            rtti_by_suffix.insert(suffix.to_string(), addr);
-        }
-    }
-    let mut found = Vec::new();
-    let candidates: Vec<(u64, String, u64)> = p
-        .objects
-        .iter()
-        .filter_map(|(&addr, (name, size))| {
-            let is_itanium = name.starts_with("_ZTV") || name.starts_with("__ZTV");
-            let is_msvc = name.starts_with("??_7");
-            (is_itanium || is_msvc).then(|| (addr, name.clone(), *size))
-        })
-        .collect();
-    for (addr, raw, size) in candidates {
-        let is_itanium = raw.starts_with("_ZTV") || raw.starts_with("__ZTV");
-        let class = demangle(&raw)
-            .map(|d| {
-                let s = d
-                    .strip_prefix("vtable for ")
-                    .or_else(|| d.strip_suffix("::`vftable'"))
-                    .or_else(|| d.strip_suffix("::'vftable'"))
-                    .unwrap_or(&d);
-                s.strip_prefix("const ").unwrap_or(s).to_string()
-            })
-            .unwrap_or_else(|| raw.clone());
-        let bases = if is_itanium {
-            let rtti_ptr = p
-                .read(addr.saturating_add(ptr as u64), ptr)
-                .filter(|&a| a != 0 && rtti_names.contains_key(&a))
-                .or_else(|| {
-                    raw.strip_prefix("_ZTV")
-                        .or_else(|| raw.strip_prefix("__ZTV"))
-                        .and_then(|suf| rtti_by_suffix.get(suf).copied())
-                });
-            rtti_ptr.map(|a| rtti_bases(p, a, ptr, &rtti_names)).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let start = if is_itanium { addr.saturating_add((2 * ptr) as u64) } else { addr };
-        let limit = if size > 0 { addr.saturating_add(size) } else { start.saturating_add((64 * ptr) as u64) };
-        let mut methods = Vec::new();
-        let mut cur = start;
-        while cur.saturating_add(ptr as u64) <= limit && methods.len() < 128 {
-            let Some(target) = p.read(cur, ptr) else { break };
-            let code_target = if p.arch == "arm" { target & !1 } else { target };
-            if target == 0 || !p.is_code(code_target) {
-                break;
-            }
-            p.seed(target, None, None, "vtable");
-            methods.push(code_target);
-            cur = cur.saturating_add(ptr as u64);
-        }
-        if !methods.is_empty() {
-            found.push((class, addr, methods, bases));
-        }
-    }
-    found
-}
-
 fn is_runtime_boilerplate(name: &str) -> bool {
     const EXACT: &[&str] = &[
         "_start",
@@ -2331,7 +2222,7 @@ fn filter_runtime_functions(m: &mut Model) {
     }
 }
 
-fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model, vtable_slots: &[(String, u64, Vec<u64>, Vec<String>)]) {
+fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model, vtables: &[crate::vtables::Table]) {
     // `main` as handed to the C runtime.
     let mut main = None;
     let ext: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
@@ -2748,16 +2639,31 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             }
         })
         .collect();
-    m.vtables = vtable_slots
+    let slot_name = |s: &crate::vtables::Slot| match s {
+        crate::vtables::Slot::Import(n) => n.clone(),
+        crate::vtables::Slot::Code(a) => {
+            let to = resolve_thunk(&d.thunks, *a);
+            let import = ext.get(&to).map(|n| n.to_string());
+            import.or_else(|| functions.get(&to).cloned()).unwrap_or_else(|| format!("fn_{a:x}"))
+        }
+    };
+    m.vtables = vtables
         .iter()
-        .map(|(class, addr, slots, bases)| Vtable {
-            class: class.clone(),
-            address: *addr,
-            bases: bases.clone(),
-            methods: slots
-                .iter()
-                .map(|a| functions.get(a).cloned().unwrap_or_else(|| format!("fn_{a:x}")))
-                .collect(),
+        .map(|t| {
+            // A slot without a function keeps its place, so that the numbers of the others stay right.
+            let mut methods = Vec::new();
+            for (at, slot) in t.parts.iter().filter(|p| p.offset_to_top == 0).flat_map(|p| &p.slots) {
+                methods.resize(*at, "0".to_string());
+                methods.push(slot_name(slot));
+            }
+            let part = |p: &crate::vtables::Part| VtablePart {
+                address: p.address,
+                offset_to_top: p.offset_to_top,
+                base: p.base.clone(),
+                slots: p.slots.iter().map(|(at, s)| VtableSlot { slot: *at, function: slot_name(s) }).collect(),
+            };
+            let parts = if t.msvc { Vec::new() } else { t.parts.iter().map(part).collect() };
+            Vtable { class: t.class.clone(), address: t.address, bases: t.bases.clone(), methods, parts }
         })
         .collect();
 }
@@ -2852,51 +2758,6 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].address, 0x2000);
         assert_eq!(found[0].value, "line1\n\tline2");
-    }
-
-    #[test]
-    fn itanium_rtti_single_and_multiple_inheritance_recovery() {
-        // Synthetic 64-bit program with:
-        // code at 0x1000 (method at 0x1000)
-        // rodata at 0x2000:
-        //   0x2000: _ZTI4Base (24 bytes)
-        //   0x2020: _ZTI5Mixin (24 bytes)
-        //   0x2040: _ZTI6Single (__si_class_type_info: base at +16 = 0x2000)
-        //   0x2080: _ZTI5Multi  (__vmi_class_type_info: count=2 at +20, bases at +24=0x2000, +40=0x2020)
-        //   0x2100: _ZTV6Single (rtti at +8 = 0x2040, slot0 at +16 = 0x1000)
-        //   0x2140: _ZTV5Multi  (rtti at +8 = 0x2080, slot0 at +16 = 0x1000)
-        let mut ro = vec![0u8; 0x200];
-        ro[0x40 + 16..0x40 + 24].copy_from_slice(&0x2000u64.to_le_bytes());
-        ro[0x80 + 20..0x80 + 24].copy_from_slice(&2u32.to_le_bytes());
-        ro[0x80 + 24..0x80 + 32].copy_from_slice(&0x2000u64.to_le_bytes());
-        ro[0x80 + 40..0x80 + 48].copy_from_slice(&0x2020u64.to_le_bytes());
-        ro[0x100 + 8..0x100 + 16].copy_from_slice(&0x2040u64.to_le_bytes());
-        ro[0x100 + 16..0x100 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
-        ro[0x140 + 8..0x140 + 16].copy_from_slice(&0x2080u64.to_le_bytes());
-        ro[0x140 + 16..0x140 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
-
-        let mut p = Program {
-            format: "ELF".into(),
-            arch: "x86_64".into(),
-            bits: 64,
-            segments: vec![
-                image::Segment { addr: 0x1000, size: 16, data: vec![0xc3; 16], write: false, exec: true },
-                image::Segment { addr: 0x2000, size: ro.len() as u64, data: ro, write: false, exec: false },
-            ],
-            ..Default::default()
-        };
-        p.objects.insert(0x2000, ("_ZTI4Base".into(), 24));
-        p.objects.insert(0x2020, ("_ZTI5Mixin".into(), 24));
-        p.objects.insert(0x2040, ("_ZTI6Single".into(), 24));
-        p.objects.insert(0x2080, ("_ZTI5Multi".into(), 56));
-        p.objects.insert(0x2100, ("_ZTV6Single".into(), 24));
-        p.objects.insert(0x2140, ("_ZTV5Multi".into(), 24));
-
-        let vts = scan_vtables(&mut p);
-        let single = vts.iter().find(|v| v.0 == "Single").expect("Single vtable");
-        assert_eq!(single.3, vec!["Base".to_string()]);
-        let multi = vts.iter().find(|v| v.0 == "Multi").expect("Multi vtable");
-        assert_eq!(multi.3, vec!["Base".to_string(), "Mixin".to_string()]);
     }
 
     #[test]

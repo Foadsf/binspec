@@ -645,7 +645,8 @@ fn header(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) -> Resu
             _ => "unknown",
         },
         arch: arch.into(),
-        bits: if f.is_64() { 64 } else { 32 },
+        // An object file for Windows has no header that tells it, only the processor.
+        bits: if f.is_64() || format == BinaryFormat::Coff && matches!(arch, "x86_64" | "aarch64") { 64 } else { 32 },
         big,
         pic: match f {
             object::File::Elf32(_) | object::File::Elf64(_) => f.kind() == ObjectKind::Dynamic,
@@ -809,7 +810,11 @@ fn describe(
                 if matches!(s.section(), SymbolSection::Section(_)) && !p.is_code(a) && (!more || p.segment_at(a).is_some()) {
                     // `stdout@GLIBC_2.2.5`: the linker notes the version of a variable it copies from a library.
                     let name = if f.format() == BinaryFormat::Elf { name.split('@').next().unwrap_or(name) } else { name };
-                    p.objects.entry(a).or_insert((clean(f, name), s.size()));
+                    let object = p.objects.entry(a).or_insert((clean(f, name), s.size()));
+                    // A label of the linker, such as `__fini_array_end`, says less than a variable there.
+                    if object.1 == 0 && s.size() > 0 {
+                        *object = (clean(f, name), s.size());
+                    }
                 }
             }
             _ => {}
@@ -1887,7 +1892,10 @@ fn elf_relocations(f: &object::File, p: &mut Program) {
                     p.imports[k].is_data = true;
                 }
             } else {
-                let v = s.address().wrapping_add(addend as u64);
+                // `&table[2]`: 32-bit ARM and x86 keep the distance to the symbol in the place itself.
+                let stored = implicit && matches!((p.arch.as_str(), r_type), ("arm", 2) | ("x86", 1));
+                let addend = if stored { p.read(at, n).unwrap_or(0) } else { addend as u64 };
+                let v = s.address().wrapping_add(addend) & if n == 4 { u64::from(u32::MAX) } else { u64::MAX };
                 p.write(at, v, n);
                 p.pointers.insert(v);
                 if p.segment_at(at).is_some() {

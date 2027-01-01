@@ -460,7 +460,13 @@ impl<'a> Finder<'a> {
                 walk_ref(&g.body, &mut |e| used |= matches!(e, Expr::Function(n) if *n == f.name), &mut |_| {});
                 used
             }),
-            method_of: self.m.vtables.iter().filter(|v| v.methods.contains(&f.name)).map(|v| v.class.clone()).collect(),
+            method_of: self
+                .m
+                .vtables
+                .iter()
+                .filter(|v| v.methods.contains(&f.name) || v.parts.iter().any(|p| p.slots.iter().any(|s| s.function == f.name)))
+                .map(|v| v.class.clone())
+                .collect(),
             entry_point: f.entry_point,
             exported: f.exported,
         }

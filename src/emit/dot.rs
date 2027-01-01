@@ -182,7 +182,7 @@ mod tests {
             strings: Vec::new(),
             body: Vec::new(),
         });
-        m.vtables.push(Vtable { class: "Shape".into(), address: 0x4000, bases: Vec::new(), methods: vec!["main".into()] });
+        m.vtables.push(Vtable { class: "Shape".into(), address: 0x4000, bases: Vec::new(), methods: vec!["main".into()], parts: Vec::new() });
         let out = render(&m);
         assert!(out.starts_with("// ELF executable (x86_64)"));
         assert!(out.contains("digraph binspec {"));

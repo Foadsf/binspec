@@ -295,6 +295,23 @@ pub struct Member {
     pub size: u64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct VtableSlot {
+    pub slot: usize,
+    pub function: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct VtablePart {
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
+    pub address: u64,
+    pub offset_to_top: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<VtableSlot>,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Vtable {
     pub class: String,
@@ -303,6 +320,8 @@ pub struct Vtable {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bases: Vec<String>,
     pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<VtablePart>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

@@ -128,6 +128,7 @@ pub fn lift_if_jvm(data: &[u8], m: &mut Model, max_functions: usize, interface_o
                 bases,
                 address: synth_addr,
                 methods: vmethods,
+                parts: Vec::new(),
             });
         }
 
