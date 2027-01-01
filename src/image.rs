@@ -87,6 +87,10 @@ pub struct Program {
     pub guessed: BTreeSet<u64>,
     /// Symbols say where ARM code, Thumb code and data start.
     pub mapped: bool,
+    /// ARM mapping symbols ($a/$t) collected before sections are sorted.
+    pub(crate) arm_mapping: BTreeMap<u64, bool>,
+    /// Authoritative ARM/Thumb states from function symbols, executable entry point, and init arrays.
+    pub(crate) arm_symbols: BTreeMap<u64, bool>,
     /// Registers with a known value on entry to every function.
     pub registers: Vec<(&'static str, u64)>,
     /// Register that holds the function's own address on entry.
@@ -315,17 +319,30 @@ impl Program {
     }
 
     pub fn seed(&mut self, addr: u64, name: Option<String>, size: Option<u64>, source: &'static str) {
-        let addr = if self.arch == "arm" {
-            if addr & 1 == 1 {
-                self.thumb.insert(addr & !1, true);
-            }
-            addr & !1
-        } else {
-            addr
-        };
+        let thumb_bit = addr & 1 == 1;
+        let addr = if self.arch == "arm" { addr & !1 } else { addr };
         let header = self.format == "Mach-O" && name.as_deref().is_some_and(|n| n.contains("_mh_") && n.ends_with("_header"));
         if !self.is_code(addr) || header {
             return;
+        }
+        if self.arch == "arm" {
+            if self.format == "ELF" {
+                match source {
+                    "symbol" | "init_array" => {
+                        self.arm_symbols.entry(addr).or_insert(thumb_bit);
+                    }
+                    "entry_point" if self.kind != "shared_library" => {
+                        self.arm_symbols.entry(addr).or_insert(thumb_bit);
+                    }
+                    // An exported label without a type has no Thumb bit, so only a set bit says something.
+                    "export" | "entry_point" | "user_entry" | "prologue" if thumb_bit => {
+                        self.arm_symbols.entry(addr).or_insert(true);
+                    }
+                    _ => {}
+                }
+            } else if thumb_bit {
+                self.thumb.insert(addr, true);
+            }
         }
         let size = size.filter(|&s| s > 0);
         let e = self.seeds.entry(addr).or_insert(Seed { name: None, size: None, source });
@@ -728,11 +745,10 @@ fn describe(f: &object::File, p: &mut Program, bases: &BTreeMap<usize, u64>, cho
     let mut toc = None;
     for s in f.symbols().chain(f.dynamic_symbols()) {
         let Ok(name) = s.name() else { continue };
-        if arch == "arm" && s.is_definition() {
+        if arch == "arm" && matches!(s.section(), SymbolSection::Section(_)) {
             let kind = name.split('.').next().unwrap_or("");
             if kind == "$t" || kind == "$a" {
-                p.thumb.insert(sym_addr(&s) & !1, kind == "$t");
-                p.mapped = true;
+                p.arm_mapping.insert(sym_addr(&s) & !1, kind == "$t");
                 continue;
             }
         }
@@ -1055,23 +1071,57 @@ fn finish(mut p: Program, o: &LoadOptions) -> Result<Program> {
         p.write(s, a, n);
     }
     if p.arch == "arm" {
-        for a in p.pointers.iter().filter(|a| *a & 1 == 1).map(|a| a & !1).collect::<Vec<_>>() {
-            if p.is_code(a) {
-                p.thumb.entry(a).or_insert(true);
-            }
-        }
-        p.pointers = p.pointers.iter().map(|a| a & !1).collect();
-        // The state counts from its address on, so each function needs its own.
         if p.format == "ELF" {
-            for a in p.seeds.keys().copied().collect::<Vec<_>>() {
-                if !p.thumb.contains_key(&a) {
-                    let on = p.mapped && p.thumb.range(..a).next_back().is_some_and(|t| *t.1);
-                    p.thumb.insert(a, on);
-                    if !p.mapped {
-                        p.guessed.insert(a);
-                    }
+            // Mapping symbols ($a, $t) say it for every address of a section that starts with one. A linker
+            // that dropped those of its input files leaves only its own, for the stubs in between.
+            let mapping: BTreeMap<u64, bool> = p.arm_mapping.iter().filter(|(&a, _)| p.is_code(a)).map(|(&a, &t)| (a, t)).collect();
+            let (mapped, other): (Vec<&Section>, Vec<&Section>) = p.sections.iter().filter(|s| s.mapped && s.exec && s.size > 0).partition(|s| mapping.contains_key(&s.addr));
+            let within = |s: &Section| (s.addr, s.addr.saturating_add(s.size));
+            let mapped_ranges: Vec<(u64, u64)> = mapped.into_iter().map(within).collect();
+            p.mapped = !mapped_ranges.is_empty() && other.into_iter().map(within).all(|(lo, hi)| p.seeds.range(lo..hi).next().is_none());
+            let in_mapped = |a: u64| mapped_ranges.iter().any(|&(lo, hi)| a >= lo && a < hi);
+
+            // Priority 1: function symbols (and executable entry point / init arrays).
+            let mut known = mapping.clone();
+            for (&a, &t) in &p.arm_symbols {
+                known.entry(a).or_insert(t);
+            }
+            // Priority 2: relocated pointers (bit 0 set -> Thumb; bit 0 clear -> ARM only at a known function start).
+            for raw in p.pointers.iter().copied().filter(|a| a & 1 == 1) {
+                let a = raw & !1;
+                if p.is_code(a) && !in_mapped(a) {
+                    known.entry(a).or_insert(true);
                 }
             }
+            for raw in p.pointers.iter().copied().filter(|a| a & 1 == 0) {
+                if p.seeds.contains_key(&raw) && p.is_code(raw) && !in_mapped(raw) {
+                    known.entry(raw).or_insert(false);
+                }
+            }
+            p.pointers = p.pointers.iter().map(|a| a & !1).collect();
+            p.thumb.extend(&known);
+            // Priority 3: unwind table and other seeds without an explicit state take the closest
+            // known entry before them, or the closest known entry behind if there is none before.
+            for a in p.seeds.keys().copied().collect::<Vec<_>>() {
+                if p.thumb.contains_key(&a) {
+                    continue;
+                }
+                if in_mapped(a) {
+                    let on = mapping.range(..=a).next_back().is_some_and(|(_, &t)| t);
+                    p.thumb.insert(a, on);
+                } else {
+                    let on = known.range(..a).next_back().or_else(|| known.range(a..).next()).is_some_and(|(_, &t)| t);
+                    p.thumb.insert(a, on);
+                    p.guessed.insert(a);
+                }
+            }
+        } else {
+            for a in p.pointers.iter().filter(|a| *a & 1 == 1).map(|a| a & !1).collect::<Vec<_>>() {
+                if p.is_code(a) {
+                    p.thumb.entry(a).or_insert(true);
+                }
+            }
+            p.pointers = p.pointers.iter().map(|a| a & !1).collect();
         }
     }
     // Coalesce only contiguous pointer-aligned relocated slots so each range stays a clean array of pointers.
@@ -1840,24 +1890,12 @@ fn arm_exidx(f: &object::File, p: &mut Program) {
         return;
     }
     let Some(s) = f.section_by_name(".ARM.exidx") else { return };
-    let thumb_entry = f.entry() & 1 == 1;
     for i in 0..s.size() / 8 {
         let at = s.address() + 8 * i;
         let Some(w) = p.read(at, 4) else { break };
         let off = ((w as u32) << 1) as i32 >> 1;
         let a = at.wrapping_add(off as i64 as u64) & 0xffff_ffff;
-        // Unwind entries do not record the instruction set; trust symbols, else the entry point.
-        // A program without symbols may still have a few functions of the other kind; libraries have no
-        // entry point, so there the closest function that is known decides.
-        let known = match p.thumb.get(&a) {
-            Some(t) => Some(*t),
-            None if p.mapped || f.entry() == 0 => p.thumb.range(..a).next_back().map(|t| *t.1),
-            None => None,
-        };
-        if !p.mapped && !p.thumb.contains_key(&a) {
-            p.guessed.insert(a);
-        }
-        p.seed(a | known.unwrap_or(thumb_entry) as u64, None, None, "unwind_table");
+        p.seed(a, None, None, "unwind_table");
     }
 }
 
@@ -3167,5 +3205,47 @@ mod tests {
         let p = load_pe(&bomb);
         assert!(p.imports.len() <= 131_072, "import cap exceeded: {}", p.imports.len());
         assert!(p.notes.iter().any(|n| n.contains("safety limit")), "{:?}", p.notes);
+    }
+
+    #[test]
+    fn arm_symbol_pointer_and_exidx_mode_precedence() {
+        let specs = Specs::open().unwrap();
+        let opts = LoadOptions { arch: None, base: 0, entries: &[], slice: None, member: None, scan_prologues: false };
+        let load_arm = |bytes: &[u8]| match load(bytes, &specs, &opts).unwrap() {
+            Loaded::Program(p) => *p,
+            _ => panic!("expected ELF program"),
+        };
+        let fix = |n: &str| std::fs::read(format!("{}/tests/bin/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+
+        // 1. Issue 28: ARM symbol (bit 0 clear) behind Thumb symbol stays ARM and is not guessed.
+        let p = load_arm(&fix("arm-sym-mode.arm-linux-gnueabihf"));
+        let thumb_a = p.seeds.iter().find(|(_, s)| s.name.as_deref() == Some("in_thumb")).map(|(&a, _)| a).unwrap();
+        let arm_a = p.seeds.iter().find(|(_, s)| s.name.as_deref() == Some("in_arm")).map(|(&a, _)| a).unwrap();
+        assert_eq!((p.thumb.get(&thumb_a), p.guessed.contains(&thumb_a)), (Some(&true), false));
+        assert_eq!((p.thumb.get(&arm_a), p.guessed.contains(&arm_a)), (Some(&false), false));
+
+        // 2. Issue 29: unwind-only functions before and after a Thumb symbol take Thumb, even if e_entry == .text.
+        let ex_bytes = fix("arm-exidx-mode.arm-linux-gnueabihf");
+        let mut ex_entry = ex_bytes.clone();
+        ex_entry[24..28].copy_from_slice(&0x1024cu32.to_le_bytes());
+        for (tag, raw) in [("e0", &ex_bytes), ("etext", &ex_entry)] {
+            let p = load_arm(raw);
+            for a in [0x1024c_u64, 0x10264, 0x10270] {
+                assert_eq!(p.thumb.get(&a), Some(&true), "{tag} at {a:#x}: thumb={:?}", p.thumb);
+            }
+            assert!(!p.guessed.contains(&0x10264), "{tag} visible must not be guessed");
+        }
+
+        // 3. Relocated pointers settle Thumb (bit 0 set) and ARM (bit 0 clear, start of known function);
+        //    an even pointer into the middle of a Thumb function does not force ARM there.
+        let p = load_arm(&fix("arm-hidden-mode.arm-linux-gnueabihf"));
+        assert_eq!((p.thumb.get(&0x10260), p.guessed.contains(&0x10260)), (Some(&true), true)); // lead_thumb
+        assert_eq!((p.thumb.get(&0x10278), p.guessed.contains(&0x10278)), (Some(&true), false)); // ptr_thumb
+        assert_eq!((p.thumb.get(&0x10284), p.guessed.contains(&0x10284)), (Some(&false), false)); // ptr_arm
+        assert!(!p.thumb.contains_key(&0x1027c));
+
+        // 4. Mapping symbols ($a/$t) stay above everything.
+        let mapped = load_arm(&fix("stubs-plt.arm-linux-gnueabihf"));
+        assert!(mapped.mapped, "stubs-plt has $t/$a mapping symbols");
     }
 }

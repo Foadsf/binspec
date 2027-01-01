@@ -85,6 +85,11 @@ fn output_does_not_depend_on_scheduling() {
         "modes.arm-linux-gnueabihf",
         "stubs-pic.arm-linux-gnueabihf",
         "arm-mixed.arm-linux-gnueabihf",
+        "arm-sym-mode.arm-linux-gnueabihf",
+        "arm-exidx-mode.arm-linux-gnueabihf",
+        "arm-hidden-mode.arm-linux-gnueabihf",
+        "arm-stub-names.arm-linux-gnueabihf",
+        "arm-stub-mode.arm-linux-gnueabihf",
         "sample.mips-linux-gnueabi",
         "sample.aarch64-macos",
         "sample.riscv64-linux-gnu",
@@ -108,7 +113,16 @@ fn nothing_survives_in_a_worker() {
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(!said.contains("not the same"), "{name}, with places: {said}");
     }
-    for name in ["modes.arm-linux-gnueabihf", "stubs-pic.arm-linux-gnueabihf", "arm-mixed.arm-linux-gnueabihf"] {
+    for name in [
+        "modes.arm-linux-gnueabihf",
+        "stubs-pic.arm-linux-gnueabihf",
+        "arm-mixed.arm-linux-gnueabihf",
+        "arm-sym-mode.arm-linux-gnueabihf",
+        "arm-exidx-mode.arm-linux-gnueabihf",
+        "arm-hidden-mode.arm-linux-gnueabihf",
+        "arm-stub-names.arm-linux-gnueabihf",
+        "arm-stub-mode.arm-linux-gnueabihf",
+    ] {
         let o = Command::new(env!("CARGO_BIN_EXE_binspec")).arg(fixture(name)).args(["-q", "-f", "json", "-j", "2"]).env("BINSPEC_CHECK", "1").output().unwrap();
         let said = String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success() && !said.contains("not the same"), "{name}: {said}");
@@ -1934,4 +1948,40 @@ fn arm_thumb_to_arm_stubs_and_mixed_functions() {
     assert!(fn_c(helper).contains("param_1 + 19"), "{}", fn_c(helper));
     assert!(fn_c("call_via_pic_thumb").contains(&format!("{helper}(")), "{}", fn_c("call_via_pic_thumb"));
     assert!(fn_c("call_via_v7_thumb").contains(&format!("{helper}(")), "{}", fn_c("call_via_v7_thumb"));
+}
+
+#[test]
+fn arm_symbol_and_unwind_modes_are_preserved() {
+    let check_all = |path: &Path, expect: &[&str]| {
+        let m = json(path, &["-j", "1"]);
+        let fns = m["functions"].as_array().unwrap();
+        for f in fns {
+            assert_eq!(f["recovery"], "complete", "{} {}: {}", path.display(), f["name"], f["warnings"]);
+            assert!(f["warnings"].as_array().is_none_or(|w| w.is_empty()), "{} {}: {}", path.display(), f["name"], f["warnings"]);
+        }
+        let c = text(path, &["-f", "c", "-j", "1"]);
+        for pat in expect {
+            assert!(c.contains(pat), "{} missing `{pat}`:\n{c}", path.display());
+        }
+    };
+    // Issue 28: ARM symbol behind Thumb symbol stays ARM.
+    check_all(&fixture("arm-sym-mode.arm-linux-gnueabihf"), &["in_thumb(", "+ 1;", "in_arm(", "* 5", "+ 2)"]);
+
+    // Issue 29: unwind-only functions before/after Thumb symbol, with e_entry=0 and e_entry=.text.
+    let ex_path = fixture("arm-exidx-mode.arm-linux-gnueabihf");
+    check_all(&ex_path, &["* 3", "visible(", "+ 1;", "* 5", "+ 2)"]);
+    let mut patched = std::fs::read(&ex_path).unwrap();
+    patched[24..28].copy_from_slice(&0x1024cu32.to_le_bytes());
+    let ex_entry = temporary("arm-exidx-entry.so", &patched);
+    check_all(&ex_entry, &["* 3", "visible(", "+ 1;", "* 5", "+ 2)"]);
+
+    // Hidden stripped library: pointers (Thumb + ARM), leading Thumb before first known,
+    // trailing Thumb after ARM pointer, and unreferenced ARM behind Thumb.
+    check_all(&fixture("arm-hidden-mode.arm-linux-gnueabihf"), &["* 3", "+ 7;", "* 5", "* 9", "* 11"]);
+
+    // Only the linker's own mapping symbols, or none at all: a label without a type in Thumb code, jumps
+    // through stubs in both directions, and a function that does not return.
+    let calls = ["label(", "+ 7;", "* 3", "* 5", " thumb_two(param_2, param_1 + 9)", " arm_two(param_2, param_1 + 11)", "while (true)", "+ 13)", "+ 19;", "+ 23;"];
+    check_all(&fixture("arm-stub-names.arm-linux-gnueabihf"), &[&calls[..4], &calls[6..]].concat());
+    check_all(&fixture("arm-stub-mode.arm-linux-gnueabihf"), &calls);
 }

@@ -151,24 +151,109 @@ struct Discovery {
     known: BTreeSet<u64>,
     /// On ARM: functions whose instruction set was only assumed.
     guessed: BTreeSet<u64>,
+    /// On ARM: current Thumb state assigned to each known function.
+    mode: BTreeMap<u64, bool>,
+    /// The guessed functions were tried in the other instruction set too; what they say now holds.
+    settled: bool,
 }
 
 impl Discovery {
     /// Functions that this one calls with another instruction set than was assumed for them. The call
     /// knows it, unless the code was not understood. Each is corrected only once.
-    fn corrected(&mut self, out: &Output, p: &Program) -> Vec<(u64, bool)> {
+    fn corrected(&mut self, out: &Output) -> Vec<(u64, bool)> {
         if self.guessed.is_empty() || out.error.is_some() || out.warnings.iter().any(|w| w.contains("Bad instruction")) {
             return Vec::new();
         }
-        let wrong = |c: &&(u64, Option<bool>)| c.1.is_some() && p.thumb.get(&c.0).is_some_and(|t| Some(*t) != c.1);
+        let wrong = |c: &&(u64, Option<bool>)| c.1.is_some() && self.mode.get(&c.0).is_some_and(|t| Some(*t) != c.1);
         let wrong: Vec<(u64, bool)> = out.calls.iter().filter(wrong).map(|c| (c.0, c.1 == Some(true))).collect();
-        wrong.into_iter().filter(|c| self.guessed.remove(&c.0)).collect()
+        let flipped: Vec<(u64, bool)> = wrong.into_iter().filter(|c| self.guessed.remove(&c.0)).collect();
+        for &(a, on) in &flipped {
+            self.mode.insert(a, on);
+        }
+        flipped
     }
 }
 
-/// The instruction set of an ARM function that is only known by its address: that of the code before it.
+/// The instruction set of an ARM function that is only known by its address: closest known before, else behind.
 fn thumb_at(p: &Program, a: u64) -> Option<bool> {
-    p.thumb.range(..=a).next_back().map(|t| *t.1)
+    p.thumb.range(..=a).next_back().or_else(|| p.thumb.range(a..).next()).map(|t| *t.1)
+}
+
+/// Whether a reading ended in bytes that are no code in the instruction set it assumed.
+fn misread(out: &Output) -> bool {
+    out.error.is_some() || out.instructions == 0 || out.warnings.iter().any(|w| w.contains("Bad instruction"))
+}
+
+/// Reads guessed ARM and Thumb functions that make no sense in the other instruction set, and keeps
+/// that reading if it does. What the guessed functions say holds from then on. Returns the functions to
+/// read again, those that are new, and those that turned out not to return, by address.
+fn retry_guessed_arm(pool: &mut Pool, p: &Program, d: &mut Discovery, extra_types: &BTreeSet<String>) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    d.settled = true;
+    if d.guessed.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    // A misread function seems to call places inside others, so only calls from the rest mark a start.
+    let mut starts: BTreeSet<u64> = p.seeds.keys().chain(&d.guessed).copied().collect();
+    starts.extend(d.done.iter().filter(|f| !d.guessed.contains(f.0)).flat_map(|f| f.1.out.calls.iter().map(|c| c.0)));
+    let limit_of = |a: u64| -> u64 {
+        let sym_end = p.seeds.get(&a).and_then(|s| s.size).map(|n| a.saturating_add(n));
+        let next = starts.range(a.saturating_add(1)..).next().copied();
+        let section = p.sections.iter().find(|s| s.mapped && s.exec && a >= s.addr && a - s.addr < s.size).map(|s| s.addr.saturating_add(s.size));
+        [sym_end, next, section].into_iter().flatten().min().unwrap_or(u64::MAX)
+    };
+    // Hardly any other bytes are valid ARM code. ARM code read as Thumb is often valid by chance, but
+    // then it soon jumps somewhere else.
+    let leaves = |out: &Output, a: u64, l: u64| out.end > l || out.jumps.iter().any(|&j| j < a || j >= l);
+    let stops_early = |out: &Output, l: u64| !out.tails.is_empty() && l.saturating_sub(out.end) >= 16;
+    let mut suspects: Vec<(u64, bool, u64)> = Vec::new();
+    for &a in &d.guessed {
+        let (Some(f), Some(&old)) = (d.done.get(&a), d.mode.get(&a)) else { continue };
+        let l = limit_of(a);
+        let suspect = misread(&f.out) || (old && (leaves(&f.out, a, l) || stops_early(&f.out, l)));
+        // ARM code is aligned.
+        if suspect && !(old && a & 3 != 0) {
+            suspects.push((a, old, l));
+        }
+    }
+    let (mut tell, mut flipped): (Vec<Known>, Vec<u64>) = (Vec::new(), Vec::new());
+    let known = |addr: u64, thumb: Option<bool>| Known { addr, noreturn: false, thumb, like: None, declare: None };
+    if !suspects.is_empty() {
+        pool.tell(suspects.iter().map(|s| known(s.0, Some(!s.1))));
+        let addrs: Vec<u64> = suspects.iter().map(|s| s.0).collect();
+        let mut other: BTreeMap<u64, Output> = pool.run(&addrs, false, &|_| ()).into_iter().map(|o| (o.addr, o)).collect();
+        for (a, old, l) in suspects {
+            let fits = |o: &Output| !misread(o) && if old { misread(&d.done[&a].out) || !leaves(o, a, l) } else { !stops_early(o, l) };
+            let Some(mut out) = other.remove(&a).filter(fits) else {
+                tell.push(known(a, Some(old)));
+                continue;
+            };
+            d.mode.insert(a, !old);
+            d.guessed.remove(&a);
+            d.thunks.remove(&a);
+            let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, extra_types).ok());
+            d.done.insert(a, Found { out, lifted });
+            flipped.push(a);
+        }
+    }
+    let (mut fresh, mut ends): (BTreeMap<u64, Option<bool>>, BTreeSet<u64>) = Default::default();
+    for (&a, f) in d.guessed.iter().filter_map(|a| d.done.get_key_value(a)) {
+        if f.out.noreturn && f.out.error.is_none() && d.noreturn.insert(a) {
+            ends.insert(a);
+        }
+        for &(t, thumb) in f.out.calls.iter().filter(|_| misread(&f.out)) {
+            let t = p.aliases.get(&t).copied().unwrap_or(t);
+            if !d.known.contains(&t) && p.is_code(t) {
+                fresh.entry(t).or_insert(thumb.or(thumb_at(p, t)));
+            }
+        }
+    }
+    ends.extend(p.aliases.iter().filter(|x| ends.contains(x.1)).map(|x| *x.0).collect::<Vec<_>>());
+    d.known.extend(fresh.keys());
+    d.mode.extend(fresh.iter().filter_map(|(a, t)| t.map(|t| (*a, t))));
+    tell.extend(fresh.iter().map(|(a, t)| known(*a, *t)));
+    tell.extend(ends.iter().map(|a| Known { noreturn: true, ..known(*a, None) }));
+    pool.tell(tell);
+    (flipped, fresh.into_keys().collect(), ends.into_iter().collect())
 }
 
 fn program(
@@ -242,7 +327,15 @@ fn program(
     // Seed C++ virtual method table slots so methods invoked only through vtables are discovered.
     let vtable_slots = scan_vtables(&mut p);
 
-    let mut d = Discovery { done: BTreeMap::new(), thunks: BTreeMap::new(), noreturn: BTreeSet::new(), known: BTreeSet::new(), guessed: p.guessed.clone() };
+    let mut d = Discovery {
+        done: BTreeMap::new(),
+        thunks: BTreeMap::new(),
+        noreturn: BTreeSet::new(),
+        known: BTreeSet::new(),
+        guessed: p.guessed.clone(),
+        mode: p.thumb.clone(),
+        settled: false,
+    };
     if p.format == "WebAssembly" {
         crate::wasm::lift_module(data, &p, o, m)?;
         if o.skip_runtime {
@@ -259,7 +352,7 @@ fn program(
         m.processor_specification = Some(format!("{l}:{}", p.compiler));
         if o.max_functions == 0 {
             m.diagnostics.push("functions were not looked for (--detail structure)".into());
-        } else if !p.seeds.is_empty() {
+        } else if !p.seeds.is_empty() || p.pointers.iter().any(|a| p.is_code(*a)) {
             discover(&p, &info, o, &mut d, m)?;
         }
     } else {
@@ -621,18 +714,22 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                 let mut now_noreturn = BTreeSet::new();
                 if out.thunk && out.calls.len() == 1 && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none())) {
                     d.thunks.insert(out.addr, out.calls[0].0);
+                } else if modes.told.contains_key(&out.addr) {
+                    d.thunks.remove(&out.addr);
                 }
-                for &(t, thumb) in &out.calls {
+                // What the workers were told they keep, so a reading in an instruction set that may be wrong has to wait.
+                let doubtful = (!d.settled && d.guessed.contains(&out.addr)) || modes.outdated(out.addr, out.knew);
+                for &(t, thumb) in out.calls.iter().filter(|_| !(doubtful && misread(&out))) {
                     let t = p.aliases.get(&t).copied().unwrap_or(t);
                     if !d.known.contains(&t) && p.is_code(t) {
                         fresh.entry(t).or_insert(thumb);
                     }
                 }
-                if out.noreturn && out.error.is_none() && d.noreturn.insert(out.addr) {
+                if out.noreturn && out.error.is_none() && !doubtful && d.noreturn.insert(out.addr) {
                     now_noreturn.insert(out.addr);
                     now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
                 }
-                let corrected = d.corrected(&out, p);
+                let corrected = d.corrected(&out);
                 let addr = out.addr;
                 let mut out = out;
                 let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
@@ -646,7 +743,13 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                 }
                 let mut new_known: Vec<Known> = fresh
                     .iter()
-                    .map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(thumb_at(p, a)), like: None, declare: None })
+                    .map(|(&a, &t)| {
+                        let mode = t.or(thumb_at(p, a));
+                        if let Some(on) = mode {
+                            d.mode.insert(a, on);
+                        }
+                        Known { addr: a, noreturn: false, thumb: mode, like: None, declare: None }
+                    })
                     .collect();
                 new_known.extend(now_noreturn.iter().map(|&a| Known { addr: a, noreturn: true, thumb: None, like: None, declare: None }));
                 d.known.extend(fresh.keys());
@@ -696,8 +799,39 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             let context = crate::sha256(&serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), &job, &p.language, &p.compiler, info))?);
             pool.use_cache(dir.clone(), context);
         }
+        let retry_stream = |pool: &mut Pool,
+                            d: &mut Discovery,
+                            check_entries: bool,
+                            completed_count: &mut usize,
+                            ends: &mut Dependence,
+                            starts: &mut Dependence| {
+            let (mut more, new_fns, new_nr) = retry_guessed_arm(pool, p, d, &extra_types);
+            // A reading made from here on knows them, so they count as the last fact before it.
+            let now = pool.facts().saturating_sub(1);
+            for a in &new_fns {
+                starts.told.entry(*a).or_insert(now);
+            }
+            for a in &new_nr {
+                ends.told.entry(*a).or_insert(now);
+            }
+            more.extend(&new_fns);
+            more.extend(
+                new_fns
+                    .iter()
+                    .filter_map(|a| starts.readers.get(a))
+                    .chain(new_nr.iter().filter_map(|a| ends.readers.get(a)))
+                    .flatten()
+                    .copied(),
+            );
+            more.sort_unstable();
+            more.dedup();
+            if !more.is_empty() {
+                run_stream(pool, d, more, check_entries, completed_count, ends, starts);
+            }
+        };
         if !initial_all.is_empty() {
             run_stream(&mut pool, d, initial_all, true, &mut completed_count, &mut ends, &mut starts);
+            retry_stream(&mut pool, d, true, &mut completed_count, &mut ends, &mut starts);
         }
         // One pass for weak code pointers (callbacks, vtables) after direct reachability finishes.
         let mut covered: Vec<(u64, u64)> = Vec::new();
@@ -718,16 +852,42 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
                 thumb.insert(a, known);
             }
         }
-        let thumb = |a: u64| thumb.get(&a).copied().flatten().or(thumb_at(p, a));
+        let thumb = |a: u64| {
+            if let Some(t) = thumb.get(&a).copied().flatten() {
+                return Some(t);
+            }
+            if let Some(&t) = p.thumb.get(&a) {
+                return Some(t);
+            }
+            if p.arch == "arm" && p.format == "ELF" && !p.mapped && p.pointers.contains(&a) {
+                return Some(false);
+            }
+            thumb_at(p, a)
+        };
         let weak_fresh: Vec<u64> = weak.into_iter().filter(|a| !d.known.contains(a) && !inside(*a)).collect();
         if !weak_fresh.is_empty() {
             starts.told.extend(weak_fresh.iter().enumerate().map(|(i, a)| (*a, pool.facts() + i)));
-            pool.tell(weak_fresh.iter().map(|&a| Known { addr: a, noreturn: false, thumb: thumb(a), like: None, declare: None }));
+            let weak_known: Vec<Known> = weak_fresh
+                .iter()
+                .map(|&a| {
+                    let mode = thumb(a);
+                    if let Some(on) = mode {
+                        d.mode.insert(a, on);
+                    }
+                    if p.arch == "arm" && p.format == "ELF" && !p.mapped && !p.thumb.contains_key(&a) {
+                        d.guessed.insert(a);
+                    }
+                    Known { addr: a, noreturn: false, thumb: mode, like: None, declare: None }
+                })
+                .collect();
+            pool.tell(weak_known);
             d.known.extend(&weak_fresh);
+            d.settled = false;
             let mut init_more: BTreeSet<u64> = weak_fresh.iter().filter_map(|a| starts.readers.get(a)).flatten().copied().collect();
             init_more.extend(weak_fresh);
             let init_more: Vec<u64> = init_more.into_iter().collect();
             run_stream(&mut pool, d, init_more, false, &mut completed_count, &mut ends, &mut starts);
+            retry_stream(&mut pool, d, false, &mut completed_count, &mut ends, &mut starts);
         }
         pool.store(d.done.values().map(|f| &f.out));
     } else {
@@ -747,17 +907,18 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
         let mut now_noreturn = BTreeSet::new();
         let mut now_mode: BTreeMap<u64, bool> = BTreeMap::new();
         for out in outs {
-            now_mode.extend(d.corrected(&out, p));
+            now_mode.extend(d.corrected(&out));
+            let doubtful = d.guessed.contains(&out.addr) && misread(&out);
             if out.thunk && out.calls.len() == 1 && (externals.contains_key(&out.calls[0].0) || p.seeds.get(&out.addr).is_none_or(|s| s.name.is_none())) {
                 d.thunks.insert(out.addr, out.calls[0].0);
             }
-            for &(t, thumb) in &out.calls {
+            for &(t, thumb) in out.calls.iter().filter(|_| !doubtful) {
                 let t = p.aliases.get(&t).copied().unwrap_or(t);
                 if !d.known.contains(&t) && p.is_code(t) {
                     fresh.entry(t).or_insert(thumb);
                 }
             }
-            if out.noreturn && out.error.is_none() && d.noreturn.insert(out.addr) {
+            if out.noreturn && out.error.is_none() && !doubtful && d.noreturn.insert(out.addr) {
                 now_noreturn.insert(out.addr);
                 now_noreturn.extend(p.aliases.iter().filter(|a| *a.1 == out.addr).map(|a| *a.0));
             }
@@ -794,11 +955,31 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             }
             for (a, thumb) in weak {
                 if !d.known.contains(&a) && !inside(a) {
+                    let thumb = thumb.or_else(|| {
+                        if p.arch == "arm" && p.format == "ELF" && !p.mapped && !p.thumb.contains_key(&a) && p.pointers.contains(&a) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    });
+                    if p.arch == "arm" && p.format == "ELF" && !p.mapped && !p.thumb.contains_key(&a) {
+                        d.guessed.insert(a);
+                    }
                     fresh.insert(a, thumb);
                 }
             }
         }
-        pool.tell(fresh.iter().map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: t.or(thumb_at(p, a)), like: None, declare: None }));
+        let fresh_known: Vec<Known> = fresh
+            .iter()
+            .map(|(&a, &t)| {
+                let mode = t.or(thumb_at(p, a));
+                if let Some(on) = mode {
+                    d.mode.insert(a, on);
+                }
+                Known { addr: a, noreturn: false, thumb: mode, like: None, declare: None }
+            })
+            .collect();
+        pool.tell(fresh_known);
         pool.tell(now_mode.iter().map(|(&a, &t)| Known { addr: a, noreturn: false, thumb: Some(t), like: None, declare: None }));
         pending.extend(now_mode.keys().filter(|a| d.done.contains_key(a)));
         pool.tell(now_noreturn.iter().map(|&a| Known { addr: a, noreturn: true, thumb: None, like: None, declare: None }));
@@ -821,6 +1002,12 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
             pending.extend(calls.filter(|t| p.is_code(*t) && !d.done.contains_key(t) && !d.thunks.contains_key(t)));
         }
         if pending.is_empty() {
+            // The selected functions may call others now.
+            pending.extend(retry_guessed_arm(&mut pool, p, d, &extra_types).0);
+            if !pending.is_empty() {
+                callees_done = false;
+                continue;
+            }
             if weak_done || limited || wanted.is_some() {
                 break;
             }

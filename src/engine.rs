@@ -44,6 +44,7 @@ extern "C" {
     fn bs_add_import_slot(s: *mut c_void, slot: u64, target: u64) -> c_int;
     fn bs_set_ending(s: *mut c_void, addr: u64, is_far: c_int, removes: c_int) -> c_int;
     fn bs_set_context(s: *mut c_void, var: *const c_char, addr: u64, value: u32) -> c_int;
+    fn bs_keep_mode(s: *mut c_void);
     fn bs_get_context(s: *mut c_void, var: *const c_char, addr: u64, value: *mut u32) -> c_int;
     fn bs_set_entry_register(s: *mut c_void, addr: u64, reg: *const c_char, value: u64) -> c_int;
     fn bs_add_format_fn(s: *mut c_void, addr: u64, sig: *const c_char, fmt_index: usize, is_scanf: c_int, is_windows: c_int, bits: c_int) -> c_int;
@@ -262,6 +263,9 @@ impl Engine {
         // Old ARM processors have no Thumb instructions, and their specification no such state.
         let mut v = 0;
         e.arm = e.arm && unsafe { bs_get_context(s, c"TMode".as_ptr(), 0, &mut v) } == 0;
+        if e.arm && p.format == "ELF" && !p.mapped {
+            unsafe { bs_keep_mode(s) };
+        }
 
         // Helper functions the compiler specification can describe by effect (stack probes, PIC thunks).
         let cspec = String::from_utf8_lossy(&l.cspec);
@@ -564,6 +568,7 @@ struct SnapshotHeader {
     imports: Vec<crate::image::Import>,
     seeds: BTreeMap<u64, crate::image::Seed>,
     thumb: BTreeMap<u64, bool>,
+    mapped: bool,
     registers: Vec<(String, u64)>,
     self_register: Option<String>,
     debug: DebugInfo,
@@ -602,6 +607,7 @@ fn write_snapshot(p: &Program, debug: &DebugInfo) -> Result<PathBuf> {
             .collect(),
         seeds: p.seeds.clone(),
         thumb: p.thumb.clone(),
+        mapped: p.mapped,
         registers: p.registers.iter().map(|&(r, v)| (r.to_string(), v)).collect(),
         self_register: p.self_register.map(String::from),
         debug: debug.clone(),
@@ -664,6 +670,7 @@ fn read_snapshot(path: &str) -> Result<(Program, DebugInfo)> {
         imports: hdr.imports,
         seeds: hdr.seeds,
         thumb: hdr.thumb,
+        mapped: hdr.mapped,
         registers: hdr.registers.iter().map(|(r, v)| (intern_reg(r), *v)).collect(),
         self_register: hdr.self_register.as_deref().map(intern_reg),
         ..Default::default()

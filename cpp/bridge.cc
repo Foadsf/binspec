@@ -448,7 +448,11 @@ public:
   int4 tmodeWord = -1;
   uintm tmodeMask = 0;
   std::set<uintb> localArm;
-  mutable std::vector<uintm> localBuf;
+  // Thumb or not from these addresses on, whatever was set at others: where the function starts, and
+  // where its code runs on into another known function.
+  mutable std::map<uintb, bool> kept;
+  const std::map<uintb, uint4> *known = nullptr;
+  mutable std::vector<uintm> localBuf, rangeBuf;
 
   void registerVariable(const string &nm, int4 sbit, int4 ebit) override
   {
@@ -459,14 +463,23 @@ public:
       tmodeMask = r.getMask() << r.getShift();
     }
   }
-  const uintm *patch(const Address &real, const uintm *res) const
+  bool keptAt(uintb at) const
   {
-    if (localArm.count(real.getOffset()) == 0 || tmodeWord < 0) return res;
+    auto start = known->find(at);
+    if (start != known->end()) kept.insert({at, start->second != 0});
+    auto i = kept.upper_bound(at);
+    return (i == kept.begin() ? i : std::prev(i))->second;
+  }
+  const uintm *patch(const Address &real, const uintm *res, std::vector<uintm> &buf) const
+  {
+    bool arm = localArm.count(real.getOffset()) != 0;
+    if ((!arm && kept.empty()) || tmodeWord < 0) return res;
     int4 sz = getContextSize();
-    if ((int4)localBuf.size() < sz) localBuf.resize(sz);
-    std::memcpy(localBuf.data(), res, (size_t)sz * sizeof(uintm));
-    localBuf[tmodeWord] &= ~tmodeMask;
-    return localBuf.data();
+    if ((int4)buf.size() < sz) buf.resize(sz);
+    std::memcpy(buf.data(), res, (size_t)sz * sizeof(uintm));
+    buf[tmodeWord] &= ~tmodeMask;
+    if (!arm && keptAt(real.getOffset())) buf[tmodeWord] |= tmodeMask;
+    return buf.data();
   }
   const uintm *getContext(const Address &addr) const override
   {
@@ -474,7 +487,7 @@ public:
       ? Address(codeSpace, codeSpace->wrapOffset(addr.getOffset() - shift))
       : addr;
     const uintm *res = ContextInternal::getContext(real);
-    return (!localArm.empty() && addr.getSpace() == codeSpace) ? patch(real, res) : res;
+    return addr.getSpace() == codeSpace ? patch(real, res, localBuf) : res;
   }
   const uintm *getContext(const Address &addr, uintb &first, uintb &last) const override
   {
@@ -484,9 +497,17 @@ public:
       const uintm *res = ContextInternal::getContext(real, f, l);
       first = 1;
       last = 0;
-      return !localArm.empty() ? patch(real, res) : res;
+      return patch(real, res, localBuf);
     }
-    return ContextInternal::getContext(addr, first, last);
+    const uintm *res = ContextInternal::getContext(addr, first, last);
+    if (addr.getSpace() != codeSpace || kept.empty()) return res;
+    res = patch(addr, res, rangeBuf);
+    auto i = kept.upper_bound(addr.getOffset());
+    if (i != kept.end()) last = std::min(last, i->first - 1);
+    if (i != kept.begin()) first = std::max(first, std::prev(i)->first);
+    auto start = known->upper_bound(addr.getOffset());
+    if (start != known->end()) last = std::min(last, start->first - 1);
+    return res;
   }
 };
 
@@ -1461,6 +1482,7 @@ struct Session {
   Scope *global(void) const { return arch->symboltab->getGlobalScope(); }
 
   std::map<uintb, uint4> modes;             // the instruction set of functions, 1 for Thumb
+  bool keepMode = false;                    // no symbols say where it changes within a function
   std::map<uintb, string> fixups, declared; // by address of the function
 
   /// How a function of a 16-bit program returns. Its callers have to know: a far return takes the
@@ -2083,6 +2105,10 @@ int bs_set_context(Session *s, const char *var, uint64_t addr, uint32_t value)
   });
 }
 
+/// Only calls and returns change between ARM and Thumb, so that a function is read in the state it starts in,
+/// up to where its code runs on into another function.
+void bs_keep_mode(Session *s) { s->keepMode = true; }
+
 int bs_get_context(Session *s, const char *var, uint64_t addr, uint32_t *value)
 {
   return guard(s, [&] { *value = s->arch->context->getVariable(var, s->code(addr)); });
@@ -2287,7 +2313,13 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     } localArmGuard{arch};
     // A SLEIGH context commit in an earlier function can have changed this.
     auto mode = s->modes.find(entry.getOffset());
-    if (mode != s->modes.end() && arch->context->getVariable("TMode", entry) != mode->second) {
+    if (s->keepMode && arch->shiftedContext->tmodeWord >= 0) {
+      auto &kept = arch->shiftedContext->kept;
+      arch->shiftedContext->known = &s->modes;
+      kept.clear();
+      kept[entry.getOffset()] = mode != s->modes.end() ? mode->second != 0 : arch->context->getVariable("TMode", entry) != 0;
+      if (auto *sl = dynamic_cast<const MemorySleigh *>(arch->translate)) sl->invalidate();
+    } else if (mode != s->modes.end() && arch->context->getVariable("TMode", entry) != mode->second) {
       arch->context->setVariable("TMode", entry, mode->second);
       if (auto *sl = dynamic_cast<const MemorySleigh *>(arch->translate)) sl->invalidate();
     }
