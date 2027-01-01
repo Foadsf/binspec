@@ -2071,3 +2071,92 @@ fn qt_unreadable_texts_do_not_become_wrong_labels() {
         assert_eq!(labels(by("mutated_and_branches")[0]), vec![None, None, None], "{name}");
     }
 }
+
+#[test]
+fn guessed_signatures_are_not_breaking_changes() {
+    let g1 = fixture("diff-guess-v1.aarch64-linux-gnu");
+    let g2 = fixture("diff-guess-v2.aarch64-linux-gnu");
+    // Same C declaration, different body -> guessed signatures differ, must exit 0 with --fail-on-breaking.
+    let out = run(&g1, &["--diff", g2.to_str().unwrap(), "--fail-on-breaking", "-q"]);
+    assert!(out.status.success(), "expected exit 0 on guessed signature change:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let md = String::from_utf8(out.stdout).unwrap();
+    assert!(md.contains("Guessed Signature Changes") && md.contains("same") && md.contains("guessed"), "{md}");
+    let dj = json(&g1, &["--diff", g2.to_str().unwrap(), "--fail-on-breaking"]);
+    assert_eq!(dj["breaking"], false);
+    let guessed = dj["guessed_signature_changes"].as_array().expect("guessed_signature_changes array");
+    assert_eq!(guessed.len(), 1, "{dj}");
+    assert_eq!(guessed[0]["target"], "same");
+    assert_eq!(guessed[0]["before_from"], "guessed");
+    assert_eq!(guessed[0]["after_from"], "guessed");
+    let html = text(&g1, &["--diff", g2.to_str().unwrap(), "-f", "html"]);
+    assert!(html.contains("Guessed Signature Changes") && html.contains("same") && html.contains("guessed"), "{html}");
+    let sarif: Value = serde_json::from_str(&text(&g1, &["--diff", g2.to_str().unwrap(), "-f", "sarif"])).unwrap();
+    assert!(sarif["runs"][0]["results"].as_array().unwrap().iter().any(|r| r["ruleId"] == "BSDIFF005" && r["message"]["text"].as_str().unwrap().contains("same")), "{sarif}");
+    // MCP diff_binaries exposes guessed_signature_changes in both markdown and json.
+    let mut mcp_child = Command::new(env!("CARGO_BIN_EXE_binspec"))
+        .arg("--mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = mcp_child.stdin.as_mut().unwrap();
+        for (id, fmt) in [(1, "markdown"), (2, "json")] {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "diff_binaries", "arguments": { "before": g1.to_str().unwrap(), "after": g2.to_str().unwrap(), "format": fmt } }
+            });
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_lines: Vec<Value> = String::from_utf8(mcp_out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(mcp_lines.len(), 2);
+    let mcp_md = mcp_lines[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mcp_md.contains("Guessed Signature Changes (not breaking)") && mcp_md.contains("same"), "{mcp_md}");
+    let mcp_json: Value = serde_json::from_str(mcp_lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp_json["breaking"], false);
+    assert_eq!(mcp_json["guessed_signature_changes"][0]["target"], "same");
+
+    // Stripped Itanium C++: ordinary function (symbol_parameters) and template (symbol).
+    let c1 = fixture("diff-cpp-v1.aarch64-linux-gnu");
+    let c2 = fixture("diff-cpp-v2.aarch64-linux-gnu");
+    let cb = fixture("diff-cpp-break.aarch64-linux-gnu");
+    let m1 = json(&c1, &[]);
+    let find_fn = |m: &Value, name: &str| m["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap().clone();
+    assert_eq!(find_fn(&m1, "_Z7computeii")["signature_from"], "symbol_parameters");
+    assert_eq!(find_fn(&m1, "_Z9clamp_valIiET_S0_")["signature_from"], "symbol");
+    let cpp_ok = run(&c1, &["--diff", c2.to_str().unwrap(), "--fail-on-breaking", "-q"]);
+    assert!(cpp_ok.status.success(), "expected exit 0 for same C++ symbols:\n{}", String::from_utf8_lossy(&cpp_ok.stderr));
+    let cpp_j = json(&c1, &["--diff", c2.to_str().unwrap()]);
+    assert_eq!(cpp_j["breaking"], false);
+    assert!(!cpp_j["guessed_signature_changes"].as_array().unwrap().is_empty(), "{cpp_j}");
+    // Parameter type changed -> mangled name changed -> export_removed -> exit 1!
+    let cpp_fail = run(&c1, &["--diff", cb.to_str().unwrap(), "--fail-on-breaking", "-q"]);
+    assert!(!cpp_fail.status.success(), "expected exit 1 when C++ parameter type changed");
+    let cpp_bj = json(&c1, &["--diff", cb.to_str().unwrap()]);
+    assert_eq!(cpp_bj["breaking"], true);
+    assert!(cpp_bj["breaking_changes"].as_array().unwrap().iter().any(|b| b["category"] == "export_removed" && b["target"] == "_Z7computeii"), "{cpp_bj}");
+
+    // Thin debug information (gcc -g1) names the functions, but it does not say that they have no parameters.
+    let (full, thin) = (fixture("debug-full.x86_64-linux-gnu"), fixture("debug-thin.x86_64-linux-gnu"));
+    let scale = find_fn(&json(&thin, &[]), "scale");
+    assert_eq!((scale["signature_from"].as_str(), scale["parameters"].as_array().unwrap().len()), (Some("guessed"), 2), "{scale}");
+    assert!(scale.get("declared").is_none(), "{scale}");
+    assert_eq!(find_fn(&json(&full, &[]), "scale")["signature_from"], "dwarf");
+    for (x, y) in [(&full, &thin), (&thin, &full)] {
+        let out = run(x, &["--diff", y.to_str().unwrap(), "--fail-on-breaking", "-q"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    // Model signature_from on DWARF, PDB, and Wasm fixtures.
+    let dwarf_m = json(&fixture("unoptimised.x86_64-linux-gnu"), &[]);
+    assert!(dwarf_m["functions"].as_array().unwrap().iter().any(|f| f["name"] == "describe" && f["signature_from"] == "dwarf"));
+    let wasm_m = json(&fixture("sample.wasm32-wasi"), &[]);
+    assert!(wasm_m["functions"].as_array().unwrap().iter().all(|f| f["signature_from"] == "wasm"));
+    let pdb = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdb/pdb_sample.pdb");
+    let pdb_m = json(&fixture("pdb_sample.x86_64-windows-msvc"), &["--pdb", pdb.to_str().unwrap()]);
+    assert!(pdb_m["functions"].as_array().unwrap().iter().any(|f| f["name"] == "compute" && f["signature_from"] == "pdb"));
+}

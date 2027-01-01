@@ -30,6 +30,9 @@ pub struct DebugFn {
     pub source: Option<String>,
     /// Return and parameter types in the decompiler's dialect; `None` when one does not fit.
     simple: Option<(String, Vec<String>)>,
+    /// `dwarf` or `pdb`, or `guessed` where the debug information names the function without its types.
+    #[serde(deserialize_with = "crate::ir::de_static")]
+    pub signature_from: crate::ir::StaticStr,
 }
 
 pub fn is_c_ident(s: &str) -> bool {
@@ -67,6 +70,7 @@ fn resolve_simple_type(t: &str, defined: &BTreeSet<String>) -> Option<String> {
 }
 
 impl DebugFn {
+
     pub fn declaration(&self, addr: u64, _bits: u32, defined: &BTreeSet<String>) -> Option<String> {
         let (ret, params) = self.simple.as_ref()?;
         let ret = resolve_simple_type(ret, defined)?;
@@ -193,6 +197,8 @@ struct DieRef {
 struct Names<'a, 'b> {
     dwarf: &'b gimli::Dwarf<R<'a>>,
     units: &'b [Unit<'a>],
+    /// Which units describe types, see `describes_types`.
+    typed: Vec<bool>,
 }
 
 impl<'a> Names<'a, '_> {
@@ -295,6 +301,22 @@ impl<'a> Names<'a, '_> {
     }
 }
 
+/// Whether a function without types in this unit has none. `gcc -g1` and assemblers leave them out everywhere.
+fn describes_types(unit: &Unit) -> bool {
+    let mut it = unit.entries();
+    while let Ok(Some(e)) = it.next_dfs() {
+        if let Some(AttributeValue::Language(l)) = e.attr_value(gimli::DW_AT_language) {
+            if l == gimli::DW_LANG_Mips_Assembler {
+                return false;
+            }
+        }
+        if matches!(e.tag(), gimli::DW_TAG_subprogram | gimli::DW_TAG_formal_parameter) && (e.attr_value(gimli::DW_AT_type).is_some() || e.attr_value(gimli::DW_AT_prototyped).is_some()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_record(t: DwTag) -> bool {
     matches!(t, gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type | gimli::DW_TAG_enumeration_type)
 }
@@ -307,7 +329,7 @@ fn read_dwarf(dwarf: &gimli::Dwarf<R>, p: &mut Program, info: &mut DebugInfo) {
             all_units.push(unit);
         }
     }
-    let n = Names { dwarf, units: &all_units };
+    let n = Names { dwarf, units: &all_units, typed: all_units.iter().map(describes_types).collect() };
     let mut found: Vec<(u64, Option<u64>, DebugFn)> = Vec::new();
     for (u, unit) in all_units.iter().enumerate() {
         let mut it = unit.entries();
@@ -629,7 +651,8 @@ fn function(n: &Names, r: DieRef) -> Option<(u64, Option<u64>, DebugFn)> {
             _ => {}
         }
     }
-    let simple = simple.zip(rs).map(|(p, r)| (r, p));
+    let typed = n.typed[origin_ref.map_or(r.unit, |o| o.unit)];
+    let simple = simple.zip(rs).filter(|_| typed).map(|(p, r)| (r, p));
     Some((
         low,
         size,
@@ -637,6 +660,7 @@ fn function(n: &Names, r: DieRef) -> Option<(u64, Option<u64>, DebugFn)> {
             declared: Declared { name: name?, returns, parameters, locals, inlined: inlined.into_iter().collect() },
             source,
             simple,
+            signature_from: if typed { "dwarf" } else { "guessed" },
         },
     ))
 }
@@ -937,7 +961,7 @@ fn pdb_signature(
         parameters.push(Variable { name: pname, ty });
     }
     let simple = simple.zip(rs).map(|(p, r)| (r, p));
-    Some(DebugFn { declared: Declared { name, returns, parameters, locals, inlined }, source, simple })
+    Some(DebugFn { declared: Declared { name, returns, parameters, locals, inlined }, source, simple, signature_from: "pdb" })
 }
 
 fn read_pdb(path: &str, f: &object::File, p: &mut Program, debug: &mut DebugInfo) -> Result<()> {

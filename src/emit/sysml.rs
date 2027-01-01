@@ -1909,6 +1909,7 @@ mod tests {
             warnings: Vec::new(),
             returns: l.returns,
             parameters: l.parameters,
+            signature_from: "dwarf",
             declared: None,
             locals: l.locals,
             globals: Vec::new(),

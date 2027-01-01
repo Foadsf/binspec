@@ -600,8 +600,38 @@ pub fn render_diff(d: &Diff) -> String {
     if d.identical {
         let _ = writeln!(o, "<div class=\"card\">No semantic differences detected.</div>");
     } else {
+        if !d.breaking_changes.is_empty() {
+            let _ = writeln!(o, "<div class=\"card\" style=\"margin-bottom:14px;\"><h2>Breaking Changes ({})</h2><ul>", d.breaking_changes.len());
+            for bc in &d.breaking_changes {
+                let _ = writeln!(o, "<li><strong>{}</strong> <code>{}</code>: {}</li>", esc(bc.category), esc(&bc.target), esc(&bc.detail));
+            }
+            let _ = writeln!(o, "</ul></div>");
+        }
+        if !d.guessed_signature_changes.is_empty() {
+            let _ = writeln!(o, "<div class=\"card\" style=\"margin-bottom:14px;\"><h2>Guessed Signature Changes (not breaking) ({})</h2><ul>", d.guessed_signature_changes.len());
+            for gc in &d.guessed_signature_changes {
+                let _ = writeln!(
+                    o,
+                    "<li><code>{}</code>: <code>{}</code> -&gt; <code>{}</code> ({} -&gt; {}; {})</li>",
+                    esc(&gc.target),
+                    esc(&gc.before),
+                    esc(&gc.after),
+                    esc(gc.before_from),
+                    esc(gc.after_from),
+                    esc(&gc.detail)
+                );
+            }
+            let _ = writeln!(o, "</ul></div>");
+        }
         for f in &d.functions.changed {
             let _ = writeln!(o, "<div class=\"card\" style=\"margin-bottom:14px;\"><h3><code>{}</code> ({} -> {})</h3>", esc(&f.name), esc(&f.before_address), esc(&f.after_address));
+            if let (Some(sb), Some(sa)) = (&f.signature_before, &f.signature_after) {
+                let src = match (f.signature_from_before, f.signature_from_after) {
+                    (Some(fb), Some(fa)) => format!(" ({fb} -&gt; {fa})"),
+                    _ => String::new(),
+                };
+                let _ = writeln!(o, "<p>Signature: <code>{}</code> -&gt; <code>{}</code>{src}</p>", esc(sb), esc(sa));
+            }
             if !f.pseudocode_diff.is_empty() {
                 let _ = writeln!(o, "<pre>");
                 for line in &f.pseudocode_diff {

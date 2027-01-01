@@ -172,6 +172,7 @@ mod tests {
             warnings: Vec::new(),
             returns: "int32_t".into(),
             parameters: Vec::new(),
+            signature_from: "guessed",
             declared: None,
             locals: Vec::new(),
             globals: Vec::new(),

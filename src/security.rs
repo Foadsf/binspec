@@ -897,6 +897,7 @@ mod tests {
             warnings: Vec::new(),
             returns: "void".into(),
             parameters: lifted.parameters,
+            signature_from: "guessed",
             declared: None,
             locals: lifted.locals,
             globals: Vec::new(),

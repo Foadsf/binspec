@@ -192,6 +192,7 @@ pub fn lift_if_jvm(data: &[u8], m: &mut Model, max_functions: usize, interface_o
                 },
                 returns: ret_ty,
                 parameters: params,
+                signature_from: "jvm",
                 declared: None,
                 locals: Vec::new(),
                 globals: Vec::new(),

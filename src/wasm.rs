@@ -1524,6 +1524,7 @@ pub fn lift_module(data: &[u8], _p: &Program, o: &Options, m: &mut Model) -> Res
             warnings: lifter.warnings,
             returns: ret_ty.unwrap_or("void").into(),
             parameters,
+            signature_from: "wasm",
             declared: None,
             locals: if o.interface_only { Vec::new() } else { locals },
             globals: if o.interface_only {

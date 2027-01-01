@@ -5,6 +5,10 @@ use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+/// Bump when a new field is added to `ir::Model` under the same `SCHEMA` and `CARGO_PKG_VERSION`
+/// so cached models are not reused with default values for the new field.
+pub const CACHE_VERSION: &str = "2";
+
 pub fn default_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -56,6 +60,7 @@ impl CacheKey<'_> {
         };
         feed(&mut h, "version", env!("CARGO_PKG_VERSION"));
         feed(&mut h, "schema", crate::ir::SCHEMA);
+        feed(&mut h, "cache", CACHE_VERSION);
         feed(&mut h, "bin", self.binary_sha256);
         if let Some(p) = &self.pdb_sha256 {
             feed(&mut h, "pdb", p);
@@ -228,6 +233,45 @@ mod tests {
         assert_eq!(loaded.sha256, "abc123");
         assert_eq!(loaded.entry_points, vec![0x1000]);
         assert_eq!(loaded.libraries, vec!["libc.so.6"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_cache_json_without_signature_from_still_loads() {
+        let dir = std::env::temp_dir().join(format!("binspec_cache_compat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_json = r#"{
+            "schema": "binspec/1",
+            "generator": "binspec 0.10.0",
+            "sha256": "deadbeef",
+            "size": 64,
+            "kind": "shared_library",
+            "format": "ELF",
+            "os": "linux",
+            "architecture": "aarch64",
+            "bits": 64,
+            "endianness": "little",
+            "stripped": true,
+            "entry_points": [],
+            "functions": [{
+                "name": "same",
+                "address": "0x1000",
+                "size": 16,
+                "instructions": 4,
+                "cyclomatic_complexity": 1,
+                "found_by": "symbol",
+                "exported": true,
+                "recovery": "complete",
+                "returns": "void",
+                "parameters": []
+            }]
+        }"#;
+        std::fs::write(dir.join("legacy.json"), old_json).unwrap();
+        let loaded = get(&dir, "legacy").expect("legacy cache entry must still load");
+        assert_eq!(loaded.functions.len(), 1);
+        assert_eq!(loaded.functions[0].name, "same");
+        assert_eq!(loaded.functions[0].signature_from, "guessed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

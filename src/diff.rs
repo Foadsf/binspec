@@ -5,7 +5,7 @@
 //! JSON or Markdown output.
 
 use crate::emit::c;
-use crate::ir::{Function, Model};
+use crate::ir::{Declared, Function, Model, Variable};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -21,6 +21,9 @@ pub struct Diff {
     pub breaking: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breaking_changes: Vec<BreakingChange>,
+    /// Exported function signature changes where at least one side was guessed (not counted as breaking).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guessed_signature_changes: Vec<GuessedSignatureChange>,
     pub before: Summary,
     pub after: Summary,
     pub libraries: ListDiff<String>,
@@ -40,6 +43,16 @@ pub struct Diff {
 pub struct BreakingChange {
     pub category: &'static str,
     pub target: String,
+    pub detail: String,
+}
+
+#[derive(Serialize)]
+pub struct GuessedSignatureChange {
+    pub target: String,
+    pub before: String,
+    pub after: String,
+    pub before_from: &'static str,
+    pub after_from: &'static str,
     pub detail: String,
 }
 
@@ -199,6 +212,10 @@ pub struct FunctionChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature_after: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_from_before: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_from_after: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_before: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_after: Option<&'static str>,
@@ -348,6 +365,57 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     if union == 0.0 { 0.0 } else { inter / union }
 }
 
+/// Whether return type and parameters were read and not guessed. A C++ name fixes them too, but not the types that are shown.
+fn is_known(from: &str) -> bool {
+    matches!(from, "dwarf" | "pdb" | "wasm" | "jvm" | "dotnet")
+}
+
+fn same_types(ret_a: &str, params_a: &[Variable], ret_b: &str, params_b: &[Variable], same: impl Fn(&str, &str) -> bool) -> bool {
+    same(ret_a, ret_b) && params_a.len() == params_b.len() && params_a.iter().zip(params_b).all(|(x, y)| same(&x.ty, &y.ty))
+}
+
+fn declared_signature(d: &Declared) -> String {
+    let ps: Vec<String> = d.parameters.iter().map(c::declare).collect();
+    let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
+    c::declare(&Variable { name: format!("{}({ps})", d.name), ty: d.returns.clone() })
+}
+
+/// The words of a type in one spelling for all compilers: gcc writes `long int` where clang writes `long`.
+/// The flag says that the type is complete in itself, so that another one is a different type; a typedef may be the same one.
+fn type_words(ty: &str, long_is_64: bool) -> (Vec<&str>, bool) {
+    const PLAIN: [&str; 13] = ["void", "bool", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "char8_t", "char16_t", "char32_t"];
+    let marks: Vec<&str> = ty.matches(['*', '&']).collect();
+    let mut words: Vec<&str> = ty.split(|c: char| c.is_whitespace() || matches!(c, '*' | '&')).filter(|w| !w.is_empty() && *w != "const").collect();
+    let tagged = matches!(words.first(), Some(&("struct" | "union" | "enum")));
+    let plain = words.iter().all(|w| *w == "_Bool" || PLAIN.contains(w));
+    if plain {
+        words.iter_mut().filter(|w| **w == "_Bool").for_each(|w| *w = "bool");
+        if !words.contains(&"char") {
+            words.retain(|w| *w != "signed");
+        }
+        if words.len() > 1 {
+            words.retain(|w| *w != "int");
+        }
+        if words.is_empty() {
+            words.push("int");
+        }
+        words.sort_unstable();
+        if long_is_64 {
+            words.dedup();
+        }
+    }
+    words.extend(marks);
+    (words, tagged || plain)
+}
+
+fn how_known(from: &str) -> String {
+    match from {
+        "symbol" => "fixed by the C++ name, the types shown are guessed".into(),
+        "symbol_parameters" => "parameters fixed by the C++ name, the types shown are guessed".into(),
+        "guessed" => "guessed from the code".into(),
+        _ => format!("known from {from}"),
+    }
+}
 pub fn compare(a: &Model, b: &Model) -> Diff {
     let libs_a: BTreeSet<String> = a.libraries.iter().cloned().collect();
     let libs_b: BTreeSet<String> = b.libraries.iter().cloned().collect();
@@ -601,6 +669,8 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
     pairs.sort_by(|&(ia, _), &(ib, _)| (a.functions[ia].name.as_str(), a.functions[ia].address).cmp(&(a.functions[ib].name.as_str(), a.functions[ib].address)));
 
     let mut functions = FunctionDiff::default();
+    let mut signature_breaks: Vec<BreakingChange> = Vec::new();
+    let mut guessed_signature_changes: Vec<GuessedSignatureChange> = Vec::new();
     for (i, j) in pairs {
         let (fa, fb) = (&a.functions[i], &b.functions[j]);
         let sig_a = c::signature(fa);
@@ -617,11 +687,54 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         let str_b: BTreeSet<String> = fb.strings.iter().cloned().collect();
         let (strings_added, strings_removed) = diff_sets(&str_a, &str_b);
 
+        // What debug information declares, where that says more than the recovered types.
+        let mut declared_change: Option<(String, String)> = None;
+        if fa.exported && fa.name == fb.name {
+            let recovered_changed = !same_types(&fa.returns, &fa.parameters, &fb.returns, &fb.parameters, |x, y| x == y);
+            let mut guess = |before: &str, after: &str, detail: String| {
+                let (target, before, after) = (fb.name.clone(), before.to_string(), after.to_string());
+                guessed_signature_changes.push(GuessedSignatureChange { target, before, after, before_from: fa.signature_from, after_from: fb.signature_from, detail });
+            };
+            let mut breaking = |before: &str, after: &str| {
+                signature_breaks.push(BreakingChange { category: "exported_signature_changed", target: fb.name.clone(), detail: format!("{before} -> {after}") });
+            };
+            match (&fa.declared, &fb.declared) {
+                _ if !is_known(fa.signature_from) || !is_known(fb.signature_from) => {
+                    if recovered_changed {
+                        let (x, y) = (how_known(fa.signature_from), how_known(fb.signature_from));
+                        guess(&sig_a, &sig_b, if x == y { x } else { format!("before: {x}; after: {y}") });
+                    }
+                }
+                (Some(da), Some(db)) => {
+                    let long_is_64 = a.bits == 64 && b.bits == 64 && a.format != "PE" && b.format != "PE";
+                    let same = |x: &str, y: &str| type_words(x, long_is_64).0 == type_words(y, long_is_64).0;
+                    if same_types(&da.returns, &da.parameters, &db.returns, &db.parameters, same) {
+                        if recovered_changed {
+                            guess(&sig_a, &sig_b, "the declaration is the same; the types shown are guessed from the code".into());
+                        }
+                    } else if recovered_changed {
+                        breaking(&sig_a, &sig_b);
+                    } else {
+                        let (x, y) = (declared_signature(da), declared_signature(db));
+                        // Two names, at least one of them a typedef, can stand for one type.
+                        let maybe_same = |x: &str, y: &str| same(x, y) || !type_words(x, long_is_64).1 || !type_words(y, long_is_64).1;
+                        if same_types(&da.returns, &da.parameters, &db.returns, &db.parameters, maybe_same) {
+                            guess(&x, &y, "other type names in the declaration; the recovered types are the same".into());
+                        } else {
+                            breaking(&x, &y);
+                        }
+                        declared_change = Some((x, y));
+                    }
+                }
+                _ if recovered_changed => breaking(&sig_a, &sig_b),
+                _ => {}
+            }
+        }
         // Ignore signature line when comparing body text of renamed stripped functions.
         let body_a: Vec<&str> = code_a.lines().skip(1).collect();
         let body_b: Vec<&str> = code_b.lines().skip(1).collect();
         let body_changed = body_a != body_b;
-        let sig_changed = fa.returns != fb.returns || fa.parameters != fb.parameters;
+        let sig_changed = fa.returns != fb.returns || fa.parameters != fb.parameters || declared_change.is_some();
         let rec_changed = fa.recovery != fb.recovery;
         let changed = sig_changed
             || rec_changed
@@ -643,13 +756,19 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         } else {
             Vec::new()
         };
+        let (sb, sa) = match declared_change {
+            Some((x, y)) => (Some(x), Some(y)),
+            None => (sig_changed.then_some(sig_a), sig_changed.then_some(sig_b)),
+        };
         functions.changed.push(FunctionChange {
             name: fb.name.clone(),
             before_name: (fa.name != fb.name).then(|| fa.name.clone()),
             before_address: format!("{:#x}", fa.address),
             after_address: format!("{:#x}", fb.address),
-            signature_before: sig_changed.then_some(sig_a),
-            signature_after: sig_changed.then_some(sig_b),
+            signature_before: sb,
+            signature_after: sa,
+            signature_from_before: sig_changed.then_some(fa.signature_from),
+            signature_from_after: sig_changed.then_some(fb.signature_from),
             recovery_before: rec_changed.then_some(fa.recovery),
             recovery_after: rec_changed.then_some(fb.recovery),
             complexity_before: fa.cyclomatic_complexity,
@@ -778,20 +897,7 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
             detail: format!("kind changed {} -> {}", ex.kind_before, ex.kind_after),
         });
     }
-    let exported_before: BTreeSet<&str> = a.functions.iter().filter(|f| f.exported).map(|f| f.name.as_str()).collect();
-    for fc in &functions.changed {
-        if exported_before.contains(fc.name.as_str()) {
-            if let (Some(sb), Some(sa)) = (&fc.signature_before, &fc.signature_after) {
-                if sb != sa {
-                    breaking_changes.push(BreakingChange {
-                        category: "exported_signature_changed",
-                        target: fc.name.clone(),
-                        detail: format!("{sb} -> {sa}"),
-                    });
-                }
-            }
-        }
-    }
+    breaking_changes.extend(signature_breaks);
     for t in &types.removed {
         breaking_changes.push(BreakingChange { category: "type_removed", target: t.clone(), detail: "type definition removed".into() });
     }
@@ -871,6 +977,7 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         identical,
         breaking,
         breaking_changes,
+        guessed_signature_changes,
         before: summary(a),
         after: summary(b),
         libraries,
@@ -1010,6 +1117,13 @@ pub fn render_markdown(d: &Diff) -> String {
         }
         let _ = writeln!(o);
     }
+    if !d.guessed_signature_changes.is_empty() {
+        let _ = writeln!(o, "## Guessed Signature Changes (not breaking) ({})", d.guessed_signature_changes.len());
+        for gc in &d.guessed_signature_changes {
+            let _ = writeln!(o, "- `{}`: `{}` -> `{}` ({} -> {}; {})", gc.target, gc.before, gc.after, gc.before_from, gc.after_from, gc.detail);
+        }
+        let _ = writeln!(o);
+    }
     if !d.libraries.added.is_empty() || !d.libraries.removed.is_empty() {
         let _ = writeln!(o, "## Libraries");
         for l in &d.libraries.added {
@@ -1113,7 +1227,11 @@ pub fn render_markdown(d: &Diff) -> String {
     for c in &d.functions.changed {
         let _ = writeln!(o, "\n### `{}` ({} -> {})", c.name, c.before_address, c.after_address);
         if let (Some(sb), Some(sa)) = (&c.signature_before, &c.signature_after) {
-            let _ = writeln!(o, "- Signature: `{sb}` -> `{sa}`");
+            let src = match (c.signature_from_before, c.signature_from_after) {
+                (Some(fb), Some(fa)) => format!(" ({fb} -> {fa})"),
+                _ => String::new(),
+            };
+            let _ = writeln!(o, "- Signature: `{sb}` -> `{sa}`{src}");
         }
         if c.complexity_before != c.complexity_after || c.instructions_before != c.instructions_after {
             let _ = writeln!(
@@ -1166,6 +1284,7 @@ mod tests {
             warnings: Vec::new(),
             returns: ret.into(),
             parameters: vec![Variable { name: "x".into(), ty: "int32_t".into() }],
+            signature_from: "guessed",
             declared: None,
             locals: Vec::new(),
             globals: Vec::new(),
@@ -1249,5 +1368,122 @@ mod tests {
         assert_eq!(d.functions.changed.len(), 1);
         assert_eq!(d.functions.changed[0].before_name.as_deref(), Some("fn_401000"));
         assert_eq!(d.functions.changed[0].name, "fn_402000");
+    }
+
+    #[test]
+    fn breaking_signature_requires_both_sides_known() {
+        // 1. Both guessed: NOT breaking, listed in guessed_signature_changes and Markdown.
+        let mut a = empty_model();
+        let mut fa = make_fn("same", 0x1000, "void", Vec::new());
+        fa.parameters.clear();
+        a.functions.push(fa);
+        let mut b = empty_model();
+        let mut fb = make_fn("same", 0x1000, "int32_t", Vec::new());
+        fb.parameters.clear();
+        b.functions.push(fb);
+        let d = compare(&a, &b);
+        assert!(!d.breaking);
+        assert!(d.breaking_changes.is_empty());
+        assert_eq!(d.guessed_signature_changes.len(), 1);
+        assert_eq!(d.guessed_signature_changes[0].before_from, "guessed");
+        assert_eq!(d.guessed_signature_changes[0].after_from, "guessed");
+        let md = render_markdown(&d);
+        assert!(md.contains("Guessed Signature Changes (not breaking)") && md.contains("guessed -> guessed"), "{md}");
+
+        // 2. One side known (dwarf), one side guessed: NOT breaking, explicitly stated.
+        a.functions[0].signature_from = "dwarf";
+        a.functions[0].declared = Some(crate::ir::Declared { name: "same".into(), returns: "void".into(), parameters: Vec::new(), locals: Vec::new(), inlined: Vec::new() });
+        let d = compare(&a, &b);
+        assert!(!d.breaking);
+        assert_eq!(d.guessed_signature_changes.len(), 1);
+        assert_eq!(d.guessed_signature_changes[0].before_from, "dwarf");
+        assert_eq!(d.guessed_signature_changes[0].after_from, "guessed");
+        assert!(d.guessed_signature_changes[0].detail.contains("before: known from dwarf; after: guessed"), "{}", d.guessed_signature_changes[0].detail);
+
+        // 3. Both sides known (dwarf) with different declared signature: BREAKING.
+        b.functions[0].signature_from = "dwarf";
+        b.functions[0].declared = Some(crate::ir::Declared {
+            name: "same".into(),
+            returns: "int".into(),
+            parameters: vec![Variable { name: "extra".into(), ty: "int".into() }],
+            locals: Vec::new(),
+            inlined: Vec::new(),
+        });
+        b.functions[0].parameters.push(Variable { name: "extra".into(), ty: "int32_t".into() });
+        let d = compare(&a, &b);
+        assert!(d.breaking);
+        assert_eq!(d.breaking_changes.len(), 1);
+        assert_eq!(d.breaking_changes[0].category, "exported_signature_changed");
+        assert!(d.guessed_signature_changes.is_empty());
+
+        // 4. Both sides known (dwarf) with IDENTICAL declared signature (e.g. by-value struct where decompiler guessed differently): NOT breaking.
+        let mut s1 = empty_model();
+        let mut fs1 = make_fn("take_pair", 0x1000, "int32_t", Vec::new());
+        fs1.signature_from = "dwarf";
+        fs1.parameters = vec![Variable { name: "param_1".into(), ty: "uint64_t".into() }];
+        fs1.declared = Some(crate::ir::Declared {
+            name: "take_pair".into(),
+            returns: "int".into(),
+            parameters: vec![Variable { name: "p".into(), ty: "struct Pair".into() }],
+            locals: Vec::new(),
+            inlined: Vec::new(),
+        });
+        s1.functions.push(fs1);
+        let mut s2 = s1.clone();
+        s2.functions[0].parameters = vec![
+            Variable { name: "param_1".into(), ty: "int32_t".into() },
+            Variable { name: "param_2".into(), ty: "int32_t".into() },
+        ];
+        let d = compare(&s1, &s2);
+        assert!(!d.breaking);
+        assert_eq!(d.guessed_signature_changes.len(), 1);
+
+        // 5. Same Itanium C++ symbol (symbol_parameters) or MSVC symbol (symbol) with different decompiler guess: NOT breaking.
+        let mut c1 = empty_model();
+        let mut fc1 = make_fn("_Z3fooii", 0x1000, "void", Vec::new());
+        fc1.signature_from = "symbol_parameters";
+        c1.functions.push(fc1);
+        let mut c2 = c1.clone();
+        c2.functions[0].returns = "int32_t".into();
+        let d = compare(&c1, &c2);
+        assert!(!d.breaking);
+        assert_eq!(d.guessed_signature_changes.len(), 1);
+        assert!(d.guessed_signature_changes[0].detail.contains("parameters fixed by the C++ name"));
+
+        // 6. Another name for what may be the same type is listed; other types are breaking, also where the recovered ones are equal.
+        let declare = |ty: &str| {
+            let mut m = empty_model();
+            m.bits = 64;
+            let mut f = make_fn("conv", 0x1000, "int64_t", Vec::new());
+            f.signature_from = "dwarf";
+            f.declared = Some(Declared { name: "conv".into(), returns: ty.into(), parameters: Vec::new(), locals: Vec::new(), inlined: Vec::new() });
+            m.functions.push(f);
+            m
+        };
+        for (before, after, breaks, listed) in [
+            ("long int", "long", false, 0),
+            ("long long unsigned int", "unsigned long", false, 0),
+            ("const char *", "char *", false, 0),
+            ("long", "my_long", false, 1),
+            ("struct S *", "struct T *", true, 0),
+            ("int", "unsigned int", true, 0),
+            ("char", "signed char", true, 0),
+            ("int *", "int * *", true, 0),
+        ] {
+            let d = compare(&declare(before), &declare(after));
+            assert_eq!((d.breaking, d.guessed_signature_changes.len()), (breaks, listed), "{before} -> {after}");
+            assert_eq!(d.identical, !breaks && listed == 0, "{before} -> {after}");
+        }
+
+        // 7. Both Wasm (typed bytecode): changed signature IS breaking.
+        let mut w1 = empty_model();
+        let mut fw1 = make_fn("add", 0x10, "int32_t", Vec::new());
+        fw1.signature_from = "wasm";
+        w1.functions.push(fw1);
+        let mut w2 = w1.clone();
+        w2.functions[0].parameters.push(Variable { name: "y".into(), ty: "int32_t".into() });
+        let d = compare(&w1, &w2);
+        assert!(d.breaking);
+        assert_eq!(d.breaking_changes[0].category, "exported_signature_changed");
     }
 }

@@ -16,7 +16,7 @@ pub fn read_json<'a, T: Deserialize<'a>>(text: &'a [u8]) -> serde_json::Result<T
 }
 
 /// Alias so `#[derive(Deserialize)]` does not infer a `'de: 'static` bound on `deserialize_with`.
-type StaticStr = &'static str;
+pub(crate) type StaticStr = &'static str;
 
 fn hex<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
     s.collect_str(&format_args!("{v:#x}"))
@@ -48,7 +48,7 @@ fn de_hex_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
         .collect()
 }
 
-fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+pub(crate) fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
     let s = String::deserialize(d)?;
     Ok(match s.as_str() {
         "binspec/1" => "binspec/1",
@@ -91,6 +91,10 @@ fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> 
         "dotnet" => "dotnet",
         "vtable" => "vtable",
         "prologue" => "prologue",
+        "dwarf" => "dwarf",
+        "pdb" => "pdb",
+        "symbol_parameters" => "symbol_parameters",
+        "guessed" => "guessed",
         "-" => "-",
         "+" => "+",
         "!" => "!",
@@ -117,6 +121,10 @@ fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> 
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn default_signature_from() -> StaticStr {
+    "guessed"
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -379,6 +387,9 @@ pub struct Function {
     pub returns: String,
     #[serde(default)]
     pub parameters: Vec<Variable>,
+    /// Where the signature comes from: dwarf, pdb, wasm, jvm, dotnet, symbol, symbol_parameters or guessed.
+    #[serde(default = "default_signature_from", deserialize_with = "de_static")]
+    pub signature_from: StaticStr,
     /// Signature according to debug information.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<Declared>,

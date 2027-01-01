@@ -147,7 +147,7 @@ The answer is about the whole file. A static program can be `true` because of it
 | `--mcp` | run as a stdio Model Context Protocol (MCP) JSON-RPC server for AI agents |
 | `--max-functions N`, `--timeout SECONDS`, `-j JOBS` | limits; default 120 seconds per function, one process per processor core, at most 16 |
 | `--stats` | report on standard error where the time went: phases, repeated readings, slowest functions |
-| `--diff OTHER` | semantic diff against a second binary (Markdown, `-f json`, `-f sarif`, or `-f html`); add `--fail-on-breaking` for CI gating |
+| `--diff OTHER` | semantic diff against a second binary (Markdown, `-f json`, `-f sarif`, or `-f html`); add `--fail-on-breaking` for CI gating. A changed signature of an exported function counts as breaking only if both signatures are known, from debug information or from typed bytecode (WebAssembly, JVM, .NET). If one of them is guessed, the change is listed separately |
 
 `binspec --help` lists the rest. Exit code 0 means that a specification was written, 1 that it was not.
 

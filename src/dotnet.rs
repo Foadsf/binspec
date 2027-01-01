@@ -503,6 +503,7 @@ pub fn lift_if_dotnet(data: &[u8], m: &mut Model, max_functions: usize, interfac
             warnings: if il_bytes.is_none() { vec!["no CIL body (abstract/extern/PInvoke)".into()] } else { Vec::new() },
             returns: ret_ty,
             parameters: params,
+            signature_from: "dotnet",
             declared: None,
             locals: Vec::new(),
             globals: Vec::new(),

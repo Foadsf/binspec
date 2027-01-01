@@ -1532,6 +1532,54 @@ fn demangle_at(name: &str, addr: u64) -> Option<String> {
     demangle(name.strip_suffix(&format!("_{addr:x}")).unwrap_or(name))
 }
 
+/// Whether a mangled symbol name itself fixes the function's signature:
+/// `"symbol"` when both return type and parameters are encoded (MSVC functions, Itanium function
+/// templates and conversion operators), `"symbol_parameters"` when only parameters are encoded
+/// (ordinary Itanium C++ functions and C++ constructors/destructors), or `None`.
+pub fn signature_from_symbol(name: &str) -> Option<&'static str> {
+    let bare = name.split('@').next().unwrap_or(name);
+    if rustc_demangle::try_demangle(bare).is_ok() {
+        return None;
+    }
+    if bare.starts_with('?') {
+        if name.len() > 4096 {
+            return None;
+        }
+        // Reject vtables, string literals, RTTI and other non-function special symbols.
+        if bare.starts_with("??_7") || bare.starts_with("??_8") || bare.starts_with("??_C") || bare.starts_with("??_R") {
+            return None;
+        }
+        let parsed = msvc_demangler::parse(name).ok()?;
+        let is_fn = matches!(
+            parsed.symbol_type,
+            msvc_demangler::Type::MemberFunction(..) | msvc_demangler::Type::NonMemberFunction(..)
+        );
+        if !is_fn {
+            return None;
+        }
+        // MSVC encodes return types on all functions except constructors and destructors (`@`).
+        let no_return_type = bare.starts_with("??0") || bare.starts_with("??1") || bare.starts_with("??$?0");
+        return Some(if no_return_type { "symbol_parameters" } else { "symbol" });
+    }
+    let itanium = bare.strip_prefix('_').filter(|b| b.starts_with("_Z")).unwrap_or(bare);
+    if itanium.starts_with("_Z") && !itanium.contains('.') {
+        let sym = cpp_demangle::Symbol::new(itanium).ok()?;
+        let full = sym.demangle().ok()?;
+        let no_params = sym.demangle_with_options(&cpp_demangle::DemangleOptions::new().no_params()).ok()?;
+        if full == no_params {
+            return None;
+        }
+        let no_ret = sym.demangle_with_options(&cpp_demangle::DemangleOptions::new().no_params().no_return_type()).ok()?;
+        let has_return = no_params != no_ret;
+        let unqualified = no_ret.rsplit("::").next().unwrap_or(&no_ret);
+        let is_conv_op = unqualified.strip_prefix("operator ").is_some_and(|rest| {
+            !matches!(rest, "new" | "new[]" | "delete" | "delete[]" | "co_await") && !rest.starts_with("\"\"")
+        });
+        return Some(if has_return || is_conv_op { "symbol" } else { "symbol_parameters" });
+    }
+    None
+}
+
 fn demangle(name: &str) -> Option<String> {
     let bare = name.split('@').next().unwrap_or(name);
     let clean = |s: String| (s != name).then_some(s);
@@ -2230,6 +2278,14 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         warnings.extend(out.error);
         let name = functions[&a].clone();
         let seed = p.seeds.get(&a);
+        let sym_name = name.strip_suffix(&format!("_{a:x}")).unwrap_or(&name);
+        let signature_from = info
+            .functions
+            .get(&a)
+            .map(|f| f.signature_from)
+            .filter(|from| *from != "guessed")
+            .or_else(|| signature_from_symbol(sym_name))
+            .unwrap_or("guessed");
         let mut func = Function {
             demangled: demangle_at(&name, a),
             source: info.functions.get(&a).and_then(|f| f.source.clone()),
@@ -2247,7 +2303,8 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             warnings,
             returns,
             parameters,
-            declared: info.functions.get(&a).map(|f| f.declared.clone()),
+            signature_from,
+            declared: info.functions.get(&a).filter(|f| f.signature_from != "guessed").map(|f| f.declared.clone()),
             locals: if o.interface_only { Vec::new() } else { locals },
             globals: if o.interface_only { Vec::new() } else { touched },
             calls: calls.into_iter().collect(),
@@ -2543,6 +2600,7 @@ mod tests {
             warnings: Vec::new(),
             returns: l_strlen.returns,
             parameters: l_strlen.parameters,
+            signature_from: "guessed",
             declared: None,
             locals: l_strlen.locals,
             globals: Vec::new(),
@@ -2572,6 +2630,7 @@ mod tests {
             warnings: Vec::new(),
             returns: l_memset.returns,
             parameters: l_memset.parameters,
+            signature_from: "guessed",
             declared: None,
             locals: l_memset.locals,
             globals: Vec::new(),
@@ -2582,5 +2641,51 @@ mod tests {
             body: l_memset.body,
         };
         assert_eq!(classify_static_pattern(&f_memset), Some("libc:memset"));
+    }
+
+    #[test]
+    fn symbol_signature_provenance_matches_abi_guarantees() {
+        // Ordinary Itanium C++ functions encode parameters only, never return type.
+        assert_eq!(signature_from_symbol("_Z3addii"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_Z3foov"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_ZN6Widget7computeEi"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_ZN3BoxIiE3getEi"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_Z3fooPFiiE"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_ZN3FooC1Ei"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_ZN3FooD1Ev"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_Znwm"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_ZdlPv"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("__Z3addii"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("_Z3addii@@VERS_1"), Some("symbol_parameters"));
+        // Itanium function templates and conversion operators encode return type too.
+        assert_eq!(signature_from_symbol("_Z2idIiET_S0_"), Some("symbol"));
+        assert_eq!(signature_from_symbol("_ZN3Foo3barIiEET_S1_"), Some("symbol"));
+        assert_eq!(signature_from_symbol("_ZN3FoocviEv"), Some("symbol"));
+        assert_eq!(signature_from_symbol("__Z2idIiET_S0_"), Some("symbol"));
+        // Itanium non-functions and compiler clones do not fix a function ABI signature.
+        assert_eq!(signature_from_symbol("_ZN3Foo3varE"), None);
+        assert_eq!(signature_from_symbol("_ZTV3Foo"), None);
+        assert_eq!(signature_from_symbol("_ZTI3Foo"), None);
+        assert_eq!(signature_from_symbol("_Z3addii.isra.0"), None);
+        assert_eq!(signature_from_symbol("_Z3addii.constprop.0"), None);
+        assert_eq!(signature_from_symbol("_Z3addii.cold"), None);
+        // MSVC C++ functions encode both return type and parameters; ctors/dtors encode parameters.
+        assert_eq!(signature_from_symbol("?add@@YAHHH@Z"), Some("symbol"));
+        assert_eq!(signature_from_symbol("?compute@Widget@@QEAAHH@Z"), Some("symbol"));
+        assert_eq!(signature_from_symbol("??$id@H@@YAHH@Z"), Some("symbol"));
+        assert_eq!(signature_from_symbol("??BFoo@@QEBAHXZ"), Some("symbol"));
+        assert_eq!(signature_from_symbol("??0Widget@@QEAA@H@Z"), Some("symbol_parameters"));
+        assert_eq!(signature_from_symbol("??1Widget@@UEAA@XZ"), Some("symbol_parameters"));
+        // MSVC non-functions (globals, function-pointer variables, vtables) are not function signatures.
+        assert_eq!(signature_from_symbol("?g_count@@3HA"), None);
+        assert_eq!(signature_from_symbol("?g_fn@@3P6AHH@ZA"), None);
+        assert_eq!(signature_from_symbol("??_7Widget@@6B@"), None);
+        // Rust, Go, plain C, and stdcall byte-count decorations do not fix parameter types or return type.
+        assert_eq!(signature_from_symbol("_ZN3foo3bar17h0123456789abcdefE"), None);
+        assert_eq!(signature_from_symbol("_RNvCs1234_3foo3bar"), None);
+        assert_eq!(signature_from_symbol("main.add"), None);
+        assert_eq!(signature_from_symbol("same"), None);
+        assert_eq!(signature_from_symbol("strlen"), None);
+        assert_eq!(signature_from_symbol("_foo@8"), None);
     }
 }

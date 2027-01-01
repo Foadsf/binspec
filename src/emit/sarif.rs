@@ -235,7 +235,11 @@ pub fn render_diff(d: &Diff) -> String {
     for f in &d.functions.changed {
         let mut details = Vec::new();
         if f.signature_before.is_some() {
-            details.push("signature changed".to_string());
+            let note = match (f.signature_from_before, f.signature_from_after) {
+                (Some(fb), Some(fa)) => format!("signature changed ({fb} -> {fa})"),
+                _ => "signature changed".to_string(),
+            };
+            details.push(note);
         }
         if f.body_changed {
             details.push("body changed".to_string());
@@ -298,6 +302,16 @@ pub fn render_diff(d: &Diff) -> String {
             locations: logical(&t.name, format!("type::{}", t.name), "type"),
         });
     }
+    for g in &d.guessed_signature_changes {
+        results.push(SarifResult {
+            rule_id: "BSDIFF005",
+            level: "note",
+            message: SarifText {
+                text: format!("Guessed signature change on export '{}' (not breaking): {} -> {} ({} -> {}; {})", g.target, g.before, g.after, g.before_from, g.after_from, g.detail),
+            },
+            locations: logical(&g.target, format!("export::{}", g.target), "function"),
+        });
+    }
     let log = SarifLog {
         schema: SARIF_SCHEMA,
         version: SARIF_VERSION,
@@ -312,6 +326,7 @@ pub fn render_diff(d: &Diff) -> String {
                         rule("BSDIFF002", "AddedOrRemovedFunction", "Function was added or removed between builds."),
                         rule("BSDIFF003", "ImportSurfaceChange", "Binary added new shared libraries or external imports."),
                         rule("BSDIFF004", "InterfaceOrTypeChange", "Exported interface or debug type layout changed."),
+                        rule("BSDIFF005", "GuessedSignatureChange", "Exported function signature changed where at least one side was guessed (not counted as breaking)."),
                     ],
                 },
             },
@@ -350,6 +365,7 @@ mod tests {
             warnings: vec!["unmodelled".into()],
             returns: "void".into(),
             parameters: Vec::new(),
+            signature_from: "guessed",
             declared: None,
             locals: Vec::new(),
             globals: Vec::new(),
