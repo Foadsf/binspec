@@ -3140,3 +3140,143 @@ fn embedded_archive_traps_and_negative_controls() {
     assert_eq!(gm["surfaces"]["ui_observability"], "observed", "GUI program was downgraded: {gm:#}");
     assert_eq!(names(&gm["members"]), ["assets/data.bin"]);
 }
+
+#[test]
+fn x86_windows_com_and_indirect_call_stack_cleanup() {
+    fn collect_calls<'a>(stmts: &'a [Value], out: &mut Vec<&'a Value>) {
+        fn walk_expr<'a>(e: &'a Value, out: &mut Vec<&'a Value>) {
+            let Some(obj) = e.as_object() else { return };
+            if let Some(c) = obj.get("call") {
+                for a in c["arguments"].as_array().into_iter().flatten() {
+                    walk_expr(a, out);
+                }
+                out.push(c);
+                return;
+            }
+            for v in obj.values() {
+                if v.is_object() {
+                    walk_expr(v, out);
+                } else if let Some(arr) = v.as_array() {
+                    for x in arr {
+                        walk_expr(x, out);
+                    }
+                }
+            }
+        }
+        for s in stmts {
+            let Some(obj) = s.as_object() else { continue };
+            if let Some(c) = obj.get("call") {
+                for a in c["arguments"].as_array().into_iter().flatten() {
+                    walk_expr(a, out);
+                }
+                out.push(c);
+            } else if let Some(a) = obj.get("assign") {
+                walk_expr(&a["target"], out);
+                walk_expr(&a["value"], out);
+            } else if let Some(r) = obj.get("return") {
+                walk_expr(r, out);
+            } else if let Some(i) = obj.get("if") {
+                walk_expr(&i["condition"], out);
+                collect_calls(i["then"].as_array().map_or(&[], Vec::as_slice), out);
+                collect_calls(i["otherwise"].as_array().map_or(&[], Vec::as_slice), out);
+            }
+        }
+    }
+    let fn_c = |c: &str, name: &str| -> String {
+        let sig = format!("{name}(");
+        let at = c.find(&sig).unwrap_or_else(|| panic!("no function {name} in:\n{c}"));
+        let start = c[..at].rfind('\n').map_or(0, |i| i + 1);
+        let end = c[at..].find("\n}\n").map_or(c.len(), |i| at + i + 3);
+        c[start..end].to_string()
+    };
+
+    for file in ["com-calls.x86-windows-gnu", "com-calls-fp.x86-windows-gnu"] {
+        let f = fixture(file);
+        let m = json(&f, &[]);
+        let c = text(&f, &["-f", "c"]);
+        let funcs = m["functions"].as_array().unwrap();
+        let find_fn = |name: &str| {
+            funcs
+                .iter()
+                .find(|x| x["name"].as_str().map(|s| s.trim_start_matches('_')) == Some(name))
+                .unwrap_or_else(|| panic!("{file}: missing function {name}"))
+        };
+
+        // COM work(): complete, Get(4), AddRef(1), Get(4), Release(1), returns v + w.
+        let work = find_fn("work");
+        assert_eq!(work["recovery"], "complete", "{file} work: {work}");
+        let mut wcalls = Vec::new();
+        collect_calls(work["body"].as_array().unwrap(), &mut wcalls);
+        let warcs: Vec<usize> = wcalls.iter().map(|x| x["arguments"].as_array().unwrap().len()).collect();
+        assert_eq!(warcs, [4, 1, 4, 1], "{file} work calls: {wcalls:?}");
+        let wc = fn_c(&c, "work");
+        assert!(wc.contains(", 7);") && wc.contains(", 9);"), "{file} work C:\n{wc}");
+        assert!(!wc.contains("+ (int32_t)param_1"), "{file} work bad return:\n{wc}");
+
+        // Aligned COM call: recovers all 4 call arities and constants.
+        let wa = find_fn("work_aligned");
+        let mut wacalls = Vec::new();
+        collect_calls(wa["body"].as_array().unwrap(), &mut wacalls);
+        let waarcs: Vec<usize> = wacalls.iter().map(|x| x["arguments"].as_array().unwrap().len()).collect();
+        assert_eq!(waarcs, [4, 1, 4, 1], "{file} work_aligned calls: {wacalls:?}");
+        let wac = fn_c(&c, "work_aligned");
+        assert!(wac.contains(", 7);") && wac.contains(", 9);"), "{file} work_aligned C:\n{wac}");
+
+        // C __cdecl function-pointer table: complete, exact arities [2, 3, 1] and constants 11, 13, 17.
+        let cd = find_fn("cdecl_table");
+        assert_eq!(cd["recovery"], "complete", "{file} cdecl_table: {cd}");
+        let mut cdcalls = Vec::new();
+        collect_calls(cd["body"].as_array().unwrap(), &mut cdcalls);
+        let cdarcs: Vec<usize> = cdcalls.iter().map(|x| x["arguments"].as_array().unwrap().len()).collect();
+        assert_eq!(cdarcs, [2, 3, 1], "{file} cdecl_table calls: {cdcalls:?}");
+        let cdc = fn_c(&c, "cdecl_table");
+        assert!(cdc.contains(", 11);") && cdc.contains(", 13);") && cdc.contains("+ 17)"), "{file} cdecl_table C:\n{cdc}");
+
+        // Non-COM vtable at slots 0, 4, 8: stack evidence overrides IUnknown (arities [2, 4, 3], not [3, 1, 1]).
+        let nc = find_fn("non_com_slots");
+        let mut nccalls = Vec::new();
+        collect_calls(nc["body"].as_array().unwrap(), &mut nccalls);
+        let ncarcs: Vec<usize> = nccalls.iter().map(|x| x["arguments"].as_array().unwrap().len()).collect();
+        assert_eq!(ncarcs, [2, 4, 3], "{file} non_com_slots calls: {nccalls:?}");
+        let ncc = fn_c(&c, "non_com_slots");
+        assert!(ncc.contains(", 19)") && ncc.contains("23, 29)"), "{file} non_com_slots C:\n{ncc}");
+
+        // Prologue callee-saved register pushes in front of a 0-arg indirect call are never treated as arguments.
+        let sr = find_fn("saved_regs_zero_args");
+        assert_eq!(sr["recovery"], "complete", "{file} saved_regs_zero_args: {sr}");
+        let mut srcalls = Vec::new();
+        collect_calls(sr["body"].as_array().unwrap(), &mut srcalls);
+        let srarcs: Vec<usize> = srcalls.iter().map(|x| x["arguments"].as_array().unwrap().len()).collect();
+        assert_eq!(srarcs, [0, 2], "{file} saved_regs_zero_args calls: {srcalls:?}");
+        let src = fn_c(&c, "saved_regs_zero_args");
+        assert!(src.contains(")();") && !src.contains("unaff_"), "{file} saved_regs_zero_args C:\n{src}");
+
+        // Ambiguous __stdcall sequence: marked partial with diagnostic, not silently complete.
+        let amb = find_fn("ambiguous_pair");
+        assert_eq!(amb["recovery"], "partial", "{file} ambiguous_pair: {amb}");
+        assert!(
+            amb["warnings"].to_string().contains("Unable to determine stack cleanup uniquely"),
+            "{file} ambiguous_pair warnings: {amb}"
+        );
+
+        // Determinism across worker counts (-j 1 vs -j 7).
+        assert_eq!(text(&f, &["-j", "1", "-f", "c"]), text(&f, &["-j", "7", "-f", "c"]), "{file} -j 1 != -j 7");
+    }
+}
+
+/// Two checks that the compiler adds to 32-bit Windows programs look like calls, but are none of the
+/// program's own: the stack cookie (`__security_check_cookie`) leaves the result of the function alone,
+/// and control flow guard the arguments of the call behind it.
+#[test]
+fn x86_windows_compiler_checks_are_left_out() {
+    let c = text(&fixture("guard.x86-windows-msvc"), &["-f", "c"]);
+    let hash = &c[c.find("fn_401000(undefined4 param_1)\n").expect("no hash function")..];
+    let hash = &hash[..hash.find("\n}\n").unwrap()];
+    assert!(hash.contains(" * 31 + ") && hash.contains("return iVar"), "the result is lost: {hash}");
+    for name in ["guard.x86-windows-msvc", "noguard.x86-windows-msvc"] {
+        let c = text(&fixture(name), &["-f", "c"]);
+        assert!(c.contains("(*(code *)*piVar5)(0, 2, 0);"), "{name}: the call lost its arguments:\n{c}");
+        assert!(!c.contains("extraout_EAX") && !c.contains("injection"), "{name}:\n{c}");
+        assert_eq!(c, text(&fixture(name), &["-j", "1", "-f", "c"]), "{name}: depends on the number of workers");
+    }
+}

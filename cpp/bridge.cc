@@ -4,6 +4,7 @@
 //
 // Copyright the binspec contributors. SPDX-License-Identifier: MIT OR Apache-2.0
 #include "compat.h"
+#include "stack_solve.h"
 #include "flow.hh"
 #include "funcdata.hh"
 #include "grammar.hh"
@@ -520,7 +521,7 @@ public:
   string pspec, cspec;
   std::vector<uint1> sla;
   std::vector<string> truncations;
-  std::map<uintb, bool> extSlots; // import slots
+  std::map<uintb, uintb> extSlots; // import slot -> import target address
   uintb addrShift = 0;
   enum { OTHER, ARM, POWERPC, RISCV } family = OTHER;
 
@@ -1512,11 +1513,15 @@ struct Session {
   /// How a function of a 16-bit program returns. Its callers have to know: a far return takes the
   /// segment from the stack too, and most functions remove their own parameters.
   struct Ending {
-    bool known = false, far = false;
+    bool known = false, far = false, helper = false;
     int4 removes = 0; // all bytes, with the return address
   };
   std::map<uintb, Ending> endings; // of the imports, and of what was looked at
   bool segmented = false;          // there are near and far calls
+  bool unknownExtraPop = false;    // 32-bit x86 with unknown callee stack cleanup (Windows)
+  std::set<uintb> externals;       // what the import slots point to
+  uintb guardSlot = 0;             // pointer to the check of control flow guard
+  int4 checkFixup = -1;            // instead of calls that only check something
 
   /// The first byte that is not a prefix, and the 16 bits behind it.
   bool opcode(uintb pc, uint1 &code, uint1 &next, uint4 &operand) const
@@ -1586,6 +1591,100 @@ struct Session {
     return result;
   }
 
+  /// Whether `target` is an import that never returns, or a jump to one.
+  bool endsProgram(uintb target) const
+  {
+    uint1 b[6];
+    try {
+      arch->image->loadFill(b, 6, Address(arch->getDefaultCodeSpace(), target));
+      if (b[0] == 0xff && b[1] == 0x25) {
+        auto slot = arch->extSlots.find((uintb)b[2] | (uintb)b[3] << 8 | (uintb)b[4] << 16 | (uintb)b[5] << 24);
+        if (slot != arch->extSlots.end()) target = slot->second;
+      }
+    } catch (const LowlevelError &) {
+    }
+    auto f = functions.find(target);
+    return f != functions.end() && f->second && externals.count(target) != 0;
+  }
+
+  /// How many bytes a 32-bit x86 function removes from the stack, if all its `ret` agree, and whether
+  /// it is a helper that moves the stack pointer of its caller (`__EH_prolog`, `_alloca_probe`).
+  ///
+  /// The answer is kept, so it may only depend on the file and its imports: what else is known
+  /// (functions that never return, say) differs from one worker to the next while they run.
+  Ending ending32(uintb entry)
+  {
+    auto had = endings.find(entry);
+    if (had != endings.end()) return had->second;
+    Ending &result = endings[entry];
+    uint1 code = 0, next = 0;
+    uint4 operand = 0;
+    if (!opcode(entry, code, next, operand)) return result;
+    // It starts by taking its return address from the stack.
+    if ((code >= 0x58 && code <= 0x5f) || code == 0x8f) {
+      result.helper = true;
+      return result;
+    }
+    AddrSpace *spc = arch->getDefaultCodeSpace();
+    FlowScan scan;
+    std::set<uintb> seen;
+    std::vector<uintb> work{entry};
+    int4 agreed = 0, fsWrites = 0;
+    bool conflict = false, swaps = false;
+    auto ends = [&](int4 removes) {
+      if (removes < 4 || (agreed != 0 && agreed != removes)) conflict = true;
+      agreed = removes;
+    };
+    while (!work.empty() && !conflict) {
+      uintb pc = work.back();
+      work.pop_back();
+      uint1 before = 0;
+      while (!conflict && seen.insert(pc).second) {
+        uint1 raw = 0;
+        int4 len;
+        if (seen.size() > 20000 || !opcode(pc, code, next, operand)) {
+          conflict = true;
+          break;
+        }
+        scan.reset();
+        try {
+          arch->image->loadFill(&raw, 1, Address(spc, pc));
+          len = arch->translate->oneInstruction(scan, Address(spc, pc));
+        } catch (const UnimplError &e) {
+          len = e.instruction_length;
+        } catch (const LowlevelError &) {
+          break;
+        }
+        // `int3`, `ud2` and `int 0x29` (`__fastfail`)
+        if (len <= 0 || code == 0xcc || (code == 0x0f && next == 0x0b) || (code == 0xcd && next == 0x29)) break;
+        if (raw == 0x64 && (code == 0xa3 || code == 0x89)) ++fsWrites; // `mov fs:[0], reg`
+        if (code == 0x94) swaps = true;                                // `xchg eax, esp`
+        if (scan.ret) {
+          if (code == 0xc3 && ((before >= 0x50 && before <= 0x57) || before == 0xff)) swaps = true; // `push reg; ret`
+          ends(code == 0xc2 ? 4 + (int4)operand : code == 0xc3 ? 4 : 0);
+          break;
+        }
+        work.insert(work.end(), scan.cbranch.begin(), scan.cbranch.end());
+        work.insert(work.end(), scan.branch.begin(), scan.branch.end());
+        for (const VarnodeData &v : scan.indirect) {
+          auto slot = v.space == spc ? arch->extSlots.find(v.offset) : arch->extSlots.end();
+          if (slot == arch->extSlots.end()) continue;
+          const Funcdata *import = global()->queryFunction(Address(spc, slot->second));
+          int4 pops = import != nullptr ? import->getFuncProto().getExtraPop() : ProtoModel::extrapop_unknown;
+          auto known = endings.find(slot->second);
+          ends(pops != ProtoModel::extrapop_unknown ? pops : known != endings.end() && known->second.known ? known->second.removes : 0);
+        }
+        before = code;
+        if (!scan.falls || std::any_of(scan.calls.begin(), scan.calls.end(), [&](uintb t) { return endsProgram(t); })) break;
+        pc += len;
+      }
+    }
+    // Small functions that end with another stack pointer, or leave an exception frame behind.
+    result.helper = (swaps || fsWrites == 1) && seen.size() <= 40;
+    result.known = !result.helper && !conflict && agreed != 0;
+    result.removes = result.known ? agreed : 0;
+    return result;
+  }
   ProtoModel *model(bool far) const { return arch->getModel(far ? "__stdcall16far" : "__stdcall16near"); }
 
   /// The instruction at `pc` calls `target`, or something unknown.
@@ -1608,6 +1707,45 @@ struct Session {
     return proto.release();
   }
 
+  /// How many bytes a function with a declaration removes from the stack. The decompiler leaves that
+  /// open on 32-bit Windows. Its own code says it best, and of an import the parameters do.
+  void applyDeclaredExtraPop(const Address &a, const string &text)
+  {
+    Funcdata *fd = unknownExtraPop ? global()->queryFunction(a) : nullptr;
+    if (fd == nullptr) return;
+    FuncProto &fp = fd->getFuncProto();
+    if (!fp.isInputLocked() || fp.isDotdotdot() || fp.getExtraPop() != ProtoModel::extrapop_unknown) return;
+    Ending e = ending32(a.getOffset());
+    if (e.known) {
+      fp.setExtraPop(e.removes);
+    } else if (!e.helper && text.find(" __stdcall ") != string::npos) {
+      int4 end = 4;
+      for (int4 i = 0; i < fp.numParams(); ++i) {
+        const ProtoParameter *p = fp.getParam(i);
+        if (p->getAddress().getSpace()->getType() != IPTR_SPACEBASE) continue;
+        end = std::max(end, ((int4)p->getAddress().getOffset() + p->getSize() + 3) & ~3);
+      }
+      fp.setExtraPop(end);
+    }
+  }
+  /// `__security_check_cookie`: compares ECX with a variable and returns, or never does. No register changes.
+  bool isCookieCheck32(uintb tgt) const
+  {
+    uint1 b[12] = {0};
+    try {
+      arch->image->loadFill(b, 12, Address(arch->getDefaultCodeSpace(), tgt));
+    } catch (const LowlevelError &) {
+      return false;
+    }
+    if (b[0] != 0x3b || b[1] != 0x0d) return false;
+    if (b[6] == 0xf2 && b[7] == 0x75 && b[8] == 0x02 && b[9] == 0xf2 && b[10] == 0xc3) return true; // with the prefixes of MPX
+    if (b[6] != 0x75) return false;
+    if (b[7] == 0x03 && b[8] == 0xc2 && b[9] == 0x00 && b[10] == 0x00) return true;
+    if (b[7] == 0x02 && b[8] == 0xf3 && b[9] == 0xc3) return true;
+    if (b[7] == 0x01 && b[8] == 0xc3) return true;
+    return false;
+  }
+
   /// Replace what is known about a function by what was said about it.
   void renew(const Address &a)
   {
@@ -1628,6 +1766,7 @@ struct Session {
       std::lock_guard<std::mutex> lock(parseCMutex);
       istringstream in(d->second);
       parse_C(arch.get(), in);
+      applyDeclaredExtraPop(a, d->second);
     }
   }
 };
@@ -2063,6 +2202,12 @@ int bs_init(Session *s)
     p->setHeaderComment(0);
     s->segmented = s->arch->getDefaultCodeSpace()->getAddrSize() == 4 && s->arch->getModel("__stdcall16far") != nullptr;
     if (s->segmented) s->model(true)->setPrintInDecl(false);
+    s->unknownExtraPop = !s->segmented && s->arch->getDefaultCodeSpace()->getAddrSize() == 4 && s->arch->defaultfp != nullptr &&
+      s->arch->defaultfp->getExtraPop() == ProtoModel::extrapop_unknown && s->arch->archid.compare(0, 10, "x86:LE:32:") == 0;
+    if (s->unknownExtraPop) {
+      std::lock_guard<std::mutex> lock(parseCMutex);
+      s->checkFixup = s->arch->pcodeinjectlib->manualCallFixup("compiler_check", "ESP = ESP + 4;");
+    }
   });
 }
 
@@ -2071,12 +2216,22 @@ int bs_init(Session *s)
 int bs_set_ending(Session *s, uint64_t addr, int is_far, int removes)
 {
   return guard(s, [&] {
-    if (!s->segmented) return;
+    if (!s->segmented && !s->unknownExtraPop) return;
     Session::Ending e;
     e.known = removes > 0;
     e.far = is_far != 0;
     e.removes = removes;
     s->endings[s->code(addr).getOffset()] = e;
+  });
+}
+
+/// The pointer through which a 32-bit Windows program calls the check of control flow guard. The check
+/// gets the target of the next call in ECX and changes nothing.
+int bs_set_guard_check(Session *s, uint64_t slot)
+{
+  return guard(s, [&] {
+    if (!s->unknownExtraPop) return;
+    s->guardSlot = s->code(slot).getOffset();
   });
 }
 
@@ -2116,7 +2271,8 @@ int bs_add_import_slot(Session *s, uint64_t slot, uint64_t target)
     ostringstream n;
     n << "slot_" << hex << slot;
     s->global()->addExternalRef(a, s->code(target), n.str());
-    s->arch->extSlots[a.getOffset()] = true;
+    s->arch->extSlots[a.getOffset()] = s->code(target).getOffset();
+    s->externals.insert(s->code(target).getOffset());
   });
 }
 
@@ -2306,6 +2462,9 @@ int bs_declare(Session *s, const char *text)
       if (t.compare(0, 14, "extern /*out*/") == 0) {
         if (Funcdata *fd = s->global()->queryFunction(a)) fd->getFuncProto().setOutputLock(false);
       }
+      // On 32-bit Windows, Ghidra's `__stdcall` model has extrapop="unknown", so `parse_C` leaves
+      // extrapop unknown even when the declaration locks all stack parameters.
+      s->applyDeclaredExtraPop(a, t);
       s->declared[a.getOffset()] = t;
     }
   });
@@ -2589,9 +2748,77 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     }
     for (const auto &t : read) fd->installJumpTable(Address(spc, t.first))->setOverride(t.second, Address(), 0, 0);
 
-    // Near and far functions find their parameters in different places.
+    // Near and far functions find their parameters in different places; 32-bit Windows calls
+    // may remove their own stack arguments (`__stdcall`, COM, `__thiscall`, `__fastcall`).
     std::set<uintb> agreed;
+    int4 stackOverrides = 0;
+    std::set<uintb> leftOut; // called, but not in the result
     auto agree = [&] {
+      if (s->unknownExtraPop && !is_stub) {
+        std::set<uintb> tailSet(tails.begin(), tails.end());
+        auto lookup = [&](uintb, uintb directTarget, bool hasDirect, uintb iatSlot, bool hasSlot) -> StackCallQuery {
+          StackCallQuery q;
+          q.isDirect = hasDirect;
+          uintb tgt = 0;
+          if (hasDirect) {
+            tgt = directTarget;
+          } else if (hasSlot && iatSlot == s->guardSlot) {
+            q.fixup = s->checkFixup;
+            q.isKnown = true;
+            q.knownPop = 4;
+            q.resolvedTarget = iatSlot;
+            return q;
+          } else if (hasSlot) {
+            auto ex = arch->extSlots.find(iatSlot);
+            if (ex != arch->extSlots.end()) {
+              tgt = ex->second;
+            }
+          }
+          q.resolvedTarget = tgt;
+          if (tgt != 0) {
+            auto nf = s->functions.find(tgt);
+            if (nf != s->functions.end() && nf->second) q.isNoReturn = true;
+            Funcdata *cfd = s->global()->queryFunction(Address(spc, tgt));
+            if (cfd != nullptr && cfd->getFuncProto().getInjectId() >= 0) {
+              q.isStackHelper = true;
+              return q;
+            }
+            if (hasDirect && s->isCookieCheck32(tgt)) {
+              q.isKnown = true;
+              q.knownPop = 4;
+              q.fixup = s->checkFixup;
+              leftOut.insert(tgt);
+              return q;
+            }
+            if (cfd != nullptr && (cfd->getFuncProto().isInputLocked() || cfd->getFuncProto().getExtraPop() != ProtoModel::extrapop_unknown)) {
+              q.isLocked = true;
+              if (cfd->getFuncProto().getExtraPop() != ProtoModel::extrapop_unknown) {
+                q.isKnown = true;
+                q.knownPop = cfd->getFuncProto().getExtraPop();
+              }
+              return q;
+            }
+            if (hasDirect) {
+              Session::Ending e = s->ending32(tgt);
+              if (e.helper) {
+                q.isStackHelper = true;
+              } else if (e.known) {
+                q.isKnown = true;
+                q.knownPop = e.removes;
+              }
+            } else {
+              auto oe = s->endings.find(tgt);
+              if (oe != s->endings.end() && oe->second.known) {
+                q.isKnown = true;
+                q.knownPop = oe->second.removes;
+              }
+            }
+          }
+          return q;
+        };
+        stackOverrides = bs_solve_stack32(arch, fd, entry.getOffset(), seen, tailSet, read, lookup);
+        return;
+      }
       if (!s->segmented) return;
       for (const auto &c : sites) {
         if (!agreed.insert(c.first).second) continue;
@@ -2630,17 +2857,25 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
     std::set<uintb> tabled;
     for (const auto &r : read) tabled.insert(r.first);
     size_t direct_tails = tails.size();
+    bool addedTable = false;
     for (int4 i = 0; i < fd->numJumpTables(); ++i) {
       const JumpTable *jt = fd->getJumpTable(i);
       std::set<uintb> targets;
-      for (int4 k = 0; k < jt->numEntries(); ++k) targets.insert(jt->getAddressByIndex(k).getOffset());
+      std::vector<Address> addrs;
+      for (int4 k = 0; k < jt->numEntries(); ++k) {
+        Address a = jt->getAddressByIndex(k);
+        if (targets.insert(a.getOffset()).second) addrs.push_back(a);
+      }
       if (targets.empty() || !tabled.insert(jt->getOpAddress().getOffset()).second) continue;
       bool jtArm = arch->shiftedContext != nullptr && arch->shiftedContext->localArm.count(jt->getOpAddress().getOffset()) != 0;
       for (uintb t : targets) work.push_back({t, jtArm});
+      read[jt->getOpAddress().getOffset()] = std::move(addrs);
+      addedTable = true;
       decisions += targets.size() - 1;
       anyBranch = true;
     }
     follow();
+    int4 prevOverrides = stackOverrides;
     if (tails.size() > direct_tails) {
       // Cases that end in a jump to another function: that is a call, not more of this function.
       for (size_t i = direct_tails; i < tails.size(); ++i) end_in_call(tails[i]);
@@ -2648,6 +2883,13 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       arch->clearAnalysis(fd);
       act->reset(*fd);
       act->perform(*fd);
+    } else if (s->unknownExtraPop && addedTable) {
+      agree();
+      if (stackOverrides > prevOverrides) {
+        arch->clearAnalysis(fd);
+        act->reset(*fd);
+        act->perform(*fd);
+      }
     }
 
     // Refine call-site prototypes for printf/scanf-family calls with constant format strings.
@@ -2778,6 +3020,7 @@ int bs_decompile(Session *s, uint64_t addr, uint32_t max_insns, int is_stub, uin
       const char *tag = cm == callModes.end() ? "" : (cm->second ? "T" : "A");
       emit(ctx, K_CALL, s->bytes(t), tag, *tag ? 1 : 0);
     }
+    for (uintb t : leftOut) emit(ctx, K_CALL, s->bytes(Address(spc, t)), "", 0);
     if (indirect) emit(ctx, K_INDIRECT, indirect, "", 0);
     // The function itself also remembers what an earlier attempt came across, before it was known where
     // the calls lead that never return.

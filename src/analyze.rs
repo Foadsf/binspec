@@ -1048,7 +1048,7 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
     }
     drop(t);
     let t = stats::phase("repair signatures");
-    repair_signatures(&mut pool, info, p, d);
+    repair_signatures(&mut pool, info, p, d, !limited && wanted.is_none());
     drop(t);
     if show {
         eprint!("\r                              \r");
@@ -1095,7 +1095,9 @@ fn discover(p: &Program, info: &DebugInfo, o: &Options, d: &mut Discovery, m: &m
 /// The decompiler reads one function at a time. What it could not know then follows from the
 /// other side of the call: a result that callers use is returned, a call passes the parameters
 /// the callee reads, and a function that ends in a jump to another returns what that one returns.
-fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Discovery) {
+///
+/// `follow`: a call that only shows when its function is read again can lead to one that nobody has read.
+fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Discovery, follow: bool) {
     let externals: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
     let extra_types: BTreeSet<String> =
         info.types.iter().filter(|t| crate::debug::is_c_ident(&t.name)).map(|t| t.name.clone()).collect();
@@ -1264,12 +1266,26 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         pool.tell(declare.into_iter());
         let again: Vec<u64> = again.into_iter().collect();
         stats::count("readings to repair signatures", again.len() as u64);
-        for mut out in pool.run(&again, false, &|_| ()) {
-            // More warnings mean that the declarations confused the decompiler.
-            if out.error.is_none() && d.done.get(&out.addr).is_none_or(|f| out.warnings.len() <= f.out.warnings.len()) {
-                let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
-                d.done.insert(out.addr, Found { out, lifted });
+        let mut read = pool.run(&again, false, &|_| ());
+        while !read.is_empty() {
+            let mut fresh: BTreeMap<u64, Option<bool>> = BTreeMap::new();
+            for mut out in read {
+                // More warnings mean that the declarations confused the decompiler.
+                if out.error.is_none() && d.done.get(&out.addr).is_none_or(|f| out.warnings.len() <= f.out.warnings.len()) {
+                    for &(t, thumb) in out.calls.iter().filter(|_| follow) {
+                        let t = p.aliases.get(&t).copied().unwrap_or(t);
+                        if !d.known.contains(&t) && p.is_code(t) {
+                            fresh.entry(t).or_insert(thumb.or(thumb_at(p, t)));
+                        }
+                    }
+                    let lifted = out.lifted.take().or_else(|| clift::lift_with_types(&out.code, &extra_types).ok());
+                    d.done.insert(out.addr, Found { out, lifted });
+                }
             }
+            d.known.extend(fresh.keys());
+            d.mode.extend(fresh.iter().filter_map(|(&a, &on)| Some((a, on?))));
+            pool.tell(fresh.iter().map(|(&addr, &thumb)| Known { addr, noreturn: false, thumb, like: None, declare: None }));
+            read = pool.run(&fresh.into_keys().collect::<Vec<u64>>(), false, &|_| ());
         }
     }
 }
@@ -2079,7 +2095,7 @@ fn tidy(warnings: &mut Vec<String>) {
 }
 
 /// Remarks about the decompiler's own naming and about facts the model states elsewhere.
-const NOISE: &[&str] = &["Globals starting with '_'", "Subroutine does not return", "Switch is manually overridden"];
+const NOISE: &[&str] = &["Globals starting with '_'", "Subroutine does not return", "Switch is manually overridden", "replaced with injection: unknown"];
 
 const PARTIAL: &[&str] = &["Bad instruction", "jumptable", "Unimplemented", "Truncating", "too many", "Unable to", "Heritage"];
 
