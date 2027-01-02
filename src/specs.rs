@@ -129,7 +129,7 @@ impl Specs {
         Ok(&c.context("language without compiler specification")?.0)
     }
 
-    pub fn load(&self, lang: &str, compiler: &str) -> Result<Loaded> {
+    pub fn load(&self, lang: &str, compiler: &str, hard_float: bool) -> Result<Loaded> {
         let l = self.languages.get(lang).with_context(|| format!("unknown language {lang}"))?;
         let c = l.compilers.iter().find(|c| c.0 == compiler).context("unknown compiler specification")?;
         let mut cspec = self.file(&c.1)?;
@@ -140,6 +140,18 @@ impl Specs {
             let map = "<size_alignment_map><entry size=\"1\" alignment=\"1\"/><entry size=\"2\" alignment=\"2\"/>\
                        <entry size=\"4\" alignment=\"2\"/><entry size=\"8\" alignment=\"2\"/></size_alignment_map>";
             cspec = String::from_utf8_lossy(&cspec).replacen(at, &format!("{map}{at}"), 1).into_bytes();
+        } else if hard_float && c.1.ends_with("ARM.cspec") {
+            // ARM.cspec lists only 4-byte s0..s15 / s0..s7, so 8-byte double registers d0..d7 are not
+            // recognised as parameters or return values. Add them for confirmed hard-float binaries.
+            let mut text = String::from_utf8_lossy(&cspec).replace("\r\n", "\n");
+            let s15 = "<register name=\"s15\"/>\n        </pentry>";
+            let d_in: String = (0..8).map(|i| format!("\n        <pentry minsize=\"8\" maxsize=\"8\" metatype=\"float\"><register name=\"d{i}\"/></pentry>")).collect();
+            text = text.replacen(s15, &format!("{s15}{d_in}"), 1);
+            let s7 = "<register name=\"s7\"/>\n        </pentry>\n        <pentry minsize=\"1\" maxsize=\"4\" extension=\"inttype\">\n          <register name=\"r0\"/>";
+            let d_out: String = (0..4).map(|i| format!("\n        <pentry minsize=\"8\" maxsize=\"8\" metatype=\"float\"><register name=\"d{i}\"/></pentry>")).collect();
+            let s7_rep = format!("<register name=\"s7\"/>\n        </pentry>{d_out}\n        <pentry minsize=\"1\" maxsize=\"4\" extension=\"inttype\">\n          <register name=\"r0\"/>");
+            text = text.replacen(s7, &s7_rep, 1);
+            cspec = text.into_bytes();
         }
         Ok(Loaded {
             pspec: self.file(&l.pspec)?,

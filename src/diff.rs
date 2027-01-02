@@ -1323,6 +1323,7 @@ mod tests {
             returns: ret.into(),
             parameters: vec![Variable { name: "x".into(), ty: "int32_t".into() }],
             signature_from: "guessed",
+            parameters_may_be_missing: false,
             declared: None,
             locals: Vec::new(),
             globals: Vec::new(),
@@ -1342,6 +1343,9 @@ mod tests {
         assert!(d.identical);
         assert_eq!(d.functions.unchanged, 1);
         assert!(render_markdown(&d).contains("No semantic differences"));
+        let mut m2 = m.clone();
+        m2.functions[0].parameters_may_be_missing = true;
+        assert!(compare(&m, &m2).identical);
     }
 
     #[test]

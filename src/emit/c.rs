@@ -282,6 +282,15 @@ pub fn render(m: &Model) -> String {
         for w in &f.warnings {
             let _ = writeln!(o, "// Warning: {w}");
         }
+        if f.parameters_may_be_missing {
+            // The first call is the one that the note is about.
+            let what = match crate::forward::unknown_call_target(&f.body, &Default::default()) {
+                Some(Some(name)) => format!("the call of {name}"),
+                Some(None) => "the call through a pointer".into(),
+                None => "its first call".into(),
+            };
+            let _ = writeln!(o, "// Parameters may be missing, here and in {what}: nothing in this file shows what it takes.");
+        }
         if f.body.is_empty() {
             let _ = writeln!(o, "{};", signature(f));
             continue;

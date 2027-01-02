@@ -197,6 +197,9 @@ pub fn render_model(m: &Model) -> String {
             if !f.warnings.is_empty() {
                 let _ = writeln!(o, "<p><strong>Warnings:</strong> {}</p>", esc(&f.warnings.join("; ")));
             }
+            if f.parameters_may_be_missing {
+                let _ = writeln!(o, "<p><strong>Note:</strong> Parameters may be missing; nothing in this file shows what the callee takes.</p>");
+            }
             let _ = writeln!(o, "<pre>{}</pre></div>", esc(&c::function_body(f)));
         }
     }

@@ -2492,3 +2492,98 @@ fn itanium_vtables_multiple_virtual_pure_and_diamond() {
         assert!(one.contains("// Near ") && !one.contains("Diamond"), "{file}:\n{one}");
     }
 }
+
+#[test]
+fn wrappers_and_floating_point_signatures() {
+    let fn_block = |c: &str, name: &str| -> String {
+        let marker = format!(" {name}(");
+        let at = c.find(&marker).unwrap_or_else(|| panic!("missing {name} in:\n{c}"));
+        let head = c[..at].rfind("\n// 0x").map_or(0, |i| i + 1);
+        let tail = c[at..].find("\n}\n").map_or(c.len(), |i| at + i + 3);
+        c[head..tail].to_string()
+    };
+
+    for target in ["aarch64-linux-gnu", "x86_64-linux-gnu", "riscv64-linux-gnu", "arm-linux-gnueabihf"] {
+        let file = format!("wrappers.{target}");
+        let f = fixture(&file);
+        let c = text(&f, &["-q", "-f", "c"]);
+        let j = json(&f, &["-q"]);
+        let fns = j["functions"].as_array().unwrap();
+        let find_fn = |name: &str| -> &Value { fns.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{file}: missing {name}")) };
+
+        // Stage 1: indirect call target is never passed as an argument (critical on riscv64).
+        let oz = fn_block(&c, "one_zero");
+        assert!(oz.contains(")();"), "{file} one_zero:\n{oz}");
+        assert!(fn_block(&c, "int_call").contains(")();"), "{file} int_call:\n{}", fn_block(&c, "int_call"));
+        assert!(fn_block(&c, "fp_call").contains(")();"), "{file} fp_call:\n{}", fn_block(&c, "fp_call"));
+
+        // Stage 2: floating-point constants print as numbers; integer hex and non-finite stay hex.
+        assert!(fn_block(&c, "flt_double").contains("ext_d(1.0);"), "{file} flt_double:\n{}", fn_block(&c, "flt_double"));
+        assert!(fn_block(&c, "flt_float").contains("ext_f(1.0);"), "{file} flt_float:\n{}", fn_block(&c, "flt_float"));
+        assert!(fn_block(&c, "flt_two").contains("ext_ff(1.5, -2.0);"), "{file} flt_two:\n{}", fn_block(&c, "flt_two"));
+        assert!(fn_block(&c, "flt_zero").contains("ext_d(0.0);"), "{file} flt_zero:\n{}", fn_block(&c, "flt_zero"));
+        let nh = fn_block(&c, "neg_int_hex");
+        assert!(nh.contains("0x3ff0000000000000") || nh.contains("0x3ff00000"), "{file} neg_int_hex:\n{nh}");
+        assert!(fn_block(&c, "neg_nonfinite").contains("0x7ff0000000000000"), "{file} neg_nonfinite:\n{}", fn_block(&c, "neg_nonfinite"));
+
+        // Stage 3 & 4: double results on aarch64 and double params/backfill on ARM hard-float.
+        assert!(fn_block(&c, "loc_scale").contains("double loc_scale(double param_1, double param_2)"), "{file}:\n{}", fn_block(&c, "loc_scale"));
+        assert!(fn_block(&c, "fwd_scale").contains("double fwd_scale(double param_1, double param_2)"), "{file}:\n{}", fn_block(&c, "fwd_scale"));
+        assert!(fn_block(&c, "loc_mix").contains("loc_mix(double param_1, int32_t param_2)"), "{file}:\n{}", fn_block(&c, "loc_mix"));
+        assert!(fn_block(&c, "fwd_mix").contains("fwd_mix(double param_1, int32_t param_2)"), "{file}:\n{}", fn_block(&c, "fwd_mix"));
+        let fmc = fn_block(&c, "fwd_mix_const");
+        assert!(fmc.contains("fwd_mix_const(int32_t param_1)") && fmc.contains("loc_mix(1.0, param_1);"), "{file} fwd_mix_const:\n{fmc}");
+        assert!(fn_block(&c, "call_backfill").contains("loc_backfill(1.5, "), "{file}:\n{}", fn_block(&c, "call_backfill"));
+
+        // Stage 5: cross-caller import consensus (and negative leftover register control).
+        assert!(fn_block(&c, "fwd_ret").contains("double fwd_ret(") && fn_block(&c, "fwd_ret").contains("ext_rd(param_1);"), "{file} fwd_ret:\n{}", fn_block(&c, "fwd_ret"));
+        let word = if target == "arm-linux-gnueabihf" { "undefined4" } else { "undefined8" };
+        let has = |name: &str, parts: &[&str]| {
+            let b = fn_block(&c, name);
+            assert!(parts.iter().all(|p| b.contains(p)), "{file} {name}:\n{b}");
+        };
+        // Another caller passes an int32_t as it is. RISC-V widens every one of them.
+        let second = if target == "riscv64-linux-gnu" { "undefined8" } else { "undefined4" };
+        has("fwd_ext", &[&format!("fwd_ext(double param_1, {second} param_2)"), "ext_di(param_1, param_2);"]);
+        // The only caller that shows something passes 2.0, which may be a float or a double.
+        has("fwd_fk", &["Parameters may be missing", "fwd_fk(void)", "ext_fk();"]);
+        // One argument here and three there: both calls stay as they are.
+        has("any_one", &[if target == "riscv64-linux-gnu" { "ext_any((int64_t)(param_1 * 3));" } else { "ext_any(param_1 * 3);" }]);
+        has("any_three", &["param_1 * 3", ", 4, 5);"]);
+        // One caller cut the result to 32 bits. That says nothing about 64-bit processors, but two callers do.
+        has("fwd_long", &[if word == "undefined4" { "undefined4 fwd_long(" } else { "void fwd_long(" }, "ext_long(param_1);"]);
+        has("fwd_int", &["undefined4 fwd_int(", "ext_int(param_1);"]);
+        // Parameters that are not used are still passed in floating-point registers.
+        has("loc_unused", &["loc_unused(double param_1, double param_2, int32_t param_3)"]);
+        has("call_unused", &["call_unused(double param_1, int32_t param_2)", "loc_unused(param_1, param_1, param_2);"]);
+        has("loc_gap", &["loc_gap(float param_1, double param_2, double param_3, "]);
+        has("call_gap", &["loc_gap(1.5, param_2, param_1 + param_1, param_3);"]);
+        let nl = fn_block(&c, "neg_left");
+        assert!(nl.contains("ext_z();"), "{file} neg_left:\n{nl}");
+
+        // Stage 6 negative control: plain C object-table call must not invent param_1.
+        let ns = fn_block(&c, "neg_self_without");
+        assert!(ns.contains(")();"), "{file} neg_self_without:\n{ns}");
+
+        // Stage 7: unknown parameter note in C and JSON, absent for known/non-wrapper functions.
+        let ptr_note = "// Parameters may be missing, here and in the call through a pointer: nothing in this file shows what it takes.";
+        let imp_note = "// Parameters may be missing, here and in the call of ext_only: nothing in this file shows what it takes.";
+        for name in ["int_tail", "int_call", "fp_call", "one_zero"] {
+            assert!(fn_block(&c, name).contains(ptr_note), "{file} {name}:\n{}", fn_block(&c, name));
+            assert_eq!(find_fn(name).get("parameters_may_be_missing").and_then(Value::as_bool), Some(true), "{file} {name}");
+        }
+        assert!(fn_block(&c, "ext_only_wrap").contains(imp_note), "{file} ext_only_wrap:\n{}", fn_block(&c, "ext_only_wrap"));
+        assert_eq!(find_fn("ext_only_wrap").get("parameters_may_be_missing").and_then(Value::as_bool), Some(true));
+        for name in ["flt_double", "known_libc", "neg_left", "fwd_mix_const"] {
+            assert!(!fn_block(&c, name).contains("Parameters may be missing"), "{file} {name}:\n{}", fn_block(&c, name));
+            assert!(find_fn(name).get("parameters_may_be_missing").is_none(), "{file} {name} JSON should omit field");
+        }
+    }
+
+    // HTML and SysML include the short note where parameters_may_be_missing is set.
+    let f = fixture("wrappers.x86_64-linux-gnu");
+    let html = text(&f, &["-q", "-f", "html"]);
+    assert!(html.contains("Parameters may be missing"), "html missing note");
+    let sysml = text(&f, &["-q", "-f", "sysml"]);
+    assert!(sysml.contains("Parameters may be missing"), "sysml missing note");
+}

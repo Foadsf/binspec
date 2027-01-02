@@ -137,17 +137,17 @@ pub fn analyze(data: &[u8], o: &Options) -> Result<Model> {
     Ok(m)
 }
 
-struct Found {
-    out: Output,
-    lifted: Option<Lifted>,
+pub(crate) struct Found {
+    pub(crate) out: Output,
+    pub(crate) lifted: Option<Lifted>,
 }
 
 /// Results of decompiling, keyed by function address.
-struct Discovery {
-    done: BTreeMap<u64, Found>,
+pub(crate) struct Discovery {
+    pub(crate) done: BTreeMap<u64, Found>,
     /// Forwarding stubs and what they lead to.
-    thunks: BTreeMap<u64, u64>,
-    noreturn: BTreeSet<u64>,
+    pub(crate) thunks: BTreeMap<u64, u64>,
+    pub(crate) noreturn: BTreeSet<u64>,
     known: BTreeSet<u64>,
     /// On ARM: functions whose instruction set was only assumed.
     guessed: BTreeSet<u64>,
@@ -155,6 +155,8 @@ struct Discovery {
     mode: BTreeMap<u64, bool>,
     /// The guessed functions were tried in the other instruction set too; what they say now holds.
     settled: bool,
+    /// Import addresses that gained a cross-caller declaration during `repair_signatures`.
+    import_declared: BTreeSet<u64>,
 }
 
 impl Discovery {
@@ -351,6 +353,7 @@ fn program(
         guessed: p.guessed.clone(),
         mode: p.thumb.clone(),
         settled: false,
+        import_declared: BTreeSet::new(),
     };
     if p.format == "WebAssembly" {
         crate::wasm::lift_module(data, &p, o, m)?;
@@ -587,7 +590,7 @@ fn refine_callgraph_signatures(m: &mut Model) {
 }
 
 /// Follow forwarding stubs (PLT entries, ARM/Thumb veneers) to their final target.
-fn resolve_thunk(thunks: &BTreeMap<u64, u64>, mut a: u64) -> u64 {
+pub(crate) fn resolve_thunk(thunks: &BTreeMap<u64, u64>, mut a: u64) -> u64 {
     for _ in 0..16 {
         match thunks.get(&a) {
             Some(&t) if t != a => a = t,
@@ -1091,6 +1094,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
     // The very large functions wait until nothing changes among the rest, and are then read once
     // with everything that was learned.
     let mut postponed: BTreeSet<u64> = BTreeSet::new();
+    let mut imp_state = crate::forward::ImportState::new();
     // From the bottom of the call graph upwards, one level per round.
     for round in 0..16 {
         // By callee: caller, address called, arguments, and how many come before the leftover ones.
@@ -1137,6 +1141,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         let registers = match p.arch.as_str() {
             "x86_64" if p.format != "PE" && p.format != "COFF" => 6,
             "aarch64" => 8,
+            "arm" if p.hard_float => 8,
             _ => usize::MAX,
         };
         let saves_registers = |callee: u64| {
@@ -1146,8 +1151,14 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                     || l.parameters.len() >= registers && sites.get(&callee).is_some_and(|calls| calls.iter().all(|c| c.3 < registers))
             })
         };
+        // A whole vector register that is a parameter, or that only looks like one because some
+        // instruction sets half of it. A declaration has no type for that: as an array it would be an
+        // address in an integer register, and callers would pass what they never had.
+        let vector = |callee: u64| {
+            d.done.get(&callee).and_then(|f| f.lifted.as_ref()).is_some_and(|l| l.parameters.iter().any(|p| p.ty.contains('[')))
+        };
         let short = |callee: u64| -> Vec<u64> {
-            if saves_registers(callee) {
+            if saves_registers(callee) || vector(callee) {
                 return Vec::new();
             }
             let Some(l) = d.done.get(&callee).and_then(|f| f.lifted.as_ref()).filter(|_| !info.functions.contains_key(&callee)) else { return Vec::new() };
@@ -1156,6 +1167,9 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
         };
         // Calls that pass on registers which the callee, whose code is completely known, never reads.
         let long = |callee: u64| -> Vec<u64> {
+            if vector(callee) {
+                return Vec::new();
+            }
             let Some(f) = d.done.get(&callee).filter(|f| f.out.error.is_none() && !info.functions.contains_key(&callee) && !f.out.warnings.iter().any(|w| PARTIAL.iter().any(|p| w.contains(p)))) else {
                 return Vec::new();
             };
@@ -1168,7 +1182,12 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             if f.out.tails.is_empty() && f.out.thunk { f.out.calls.iter().map(|c| c.0).collect() } else { f.out.tails.clone() }
         };
         // The parameters of these are not final: arguments they only pass on are still missing.
-        let open: BTreeSet<u64> = d.done.keys().flat_map(|&a| short(a).into_iter().chain(long(a))).collect();
+        let mut open: BTreeSet<u64> = d.done.keys().flat_map(|&a| short(a).into_iter().chain(long(a))).collect();
+        let (mut asked, mut cut) = (Vec::new(), Vec::new());
+        let mut declare = Vec::new();
+        let mut again: BTreeSet<u64> = BTreeSet::new();
+        imp_state.step(p, info, d, &mut declare, &mut again);
+        open.extend(again.iter().copied());
         let result = |f: &Found| -> Option<String> {
             let types: BTreeSet<String> = ends(f)
                 .iter()
@@ -1176,7 +1195,8 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                     let t = p.aliases.get(t).copied().unwrap_or(*t);
                     let t = resolve_thunk(&d.thunks, t);
                     let text = match externals.get(&t) {
-                        Some(n) => crate::libc::prototype(crate::libc::bare(n), t, p.bits, p.format == "PE" || p.format == "COFF"),
+                        Some(n) => crate::libc::prototype(crate::libc::bare(n), t, p.bits, p.format == "PE" || p.format == "COFF")
+                            .or_else(|| imp_state.returns.get(&t).map(|r| format!("extern {r} fn_{t:x}();"))),
                         None => d.done.get(&t).and_then(|g| header(&g.out.code, t)),
                     };
                     text.and_then(|h| result_type(&h)).unwrap_or_default()
@@ -1184,10 +1204,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
                 .collect();
             (types.len() == 1).then(|| types.into_iter().next()).flatten().filter(|t| !t.is_empty())
         };
-        let (mut asked, mut cut) = (Vec::new(), Vec::new());
-        let mut declare = Vec::new();
-        let mut again: BTreeSet<u64> = BTreeSet::new();
-        for (callee, f) in d.done.iter().filter(|(a, _)| !info.functions.contains_key(a) && !open.contains(a) && !saves_registers(**a)) {
+        for (callee, f) in d.done.iter().filter(|(a, _)| !info.functions.contains_key(a) && !open.contains(a) && !saves_registers(**a) && !vector(**a)) {
             let calls: &[(u64, u64, usize, usize)] = sites.get(callee).map_or(&[], |v| v);
             let (Some(l), Some(header)) = (&f.lifted, header(&f.out.code, *callee)) else { continue };
             let returns = (l.returns == "void" && !f.out.noreturn)
@@ -1227,6 +1244,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
             again.append(&mut postponed);
         }
         if again.is_empty() {
+            d.import_declared = imp_state.declared_set();
             return;
         }
         tried.extend(asked);
@@ -1245,7 +1263,7 @@ fn repair_signatures(pool: &mut Pool, info: &DebugInfo, p: &Program, d: &mut Dis
 }
 
 /// Variables that some statement gives a new value, or whose address is taken.
-fn assigned<'a>(body: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
+pub(crate) fn assigned<'a>(body: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
     for s in body {
         match s {
             Stmt::Assign { target: Expr::Var(n), .. } => _ = out.insert(n),
@@ -1326,7 +1344,7 @@ fn code_pointers(f: Option<&Found>, p: &Program) -> Vec<(u64, Option<bool>)> {
     v
 }
 
-fn function_address(name: &str) -> Option<u64> {
+pub(crate) fn function_address(name: &str) -> Option<u64> {
     let name = name.trim_start_matches('_');
     let h = name.strip_prefix("fn_").or(name.strip_prefix("func_0x"))?;
     u64::from_str_radix(h, 16).ok()
@@ -1334,7 +1352,7 @@ fn function_address(name: &str) -> Option<u64> {
 
 /// The decompiler names a global after its type and address: `uRam00404028`. The descriptions of some
 /// small processors write the name of their memory in capitals: `uRAM0308`.
-fn ram_address(name: &str) -> Option<u64> {
+pub(crate) fn ram_address(name: &str) -> Option<u64> {
     let i = name.find("Ram").or_else(|| name.find("RAM"))?;
     let (prefix, digits) = (&name[..i], &name[i + 3..]);
     let ok = prefix.len() <= 8 && prefix.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && digits.len() >= 4;
@@ -2313,6 +2331,13 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
     for (&addr, g) in &info.globals {
         addresses.entry(g.name.clone()).or_insert(addr);
     }
+    let known_imports: BTreeSet<&str> = p
+        .imports
+        .iter()
+        .filter(|i| signature(p, &i.name).is_some() || info.functions.contains_key(&i.addr) || d.import_declared.contains(&i.addr))
+        .map(|i| i.name.as_str())
+        .collect();
+    let virtual_calls = crate::forward::has_virtual_calls(p);
     struct AssembledFn {
         func: Function,
         arity: BTreeMap<String, usize>,
@@ -2443,6 +2468,9 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
                 &mut |_| {},
             );
         }
+        if virtual_calls {
+            crate::forward::recover_vcall_this(&parameters, &mut body);
+        }
         // By name: whether it is used in parts, and how often with which type.
         let mut local_obs: BTreeMap<String, (bool, BTreeMap<String, usize>)> = touched_set.iter().map(|n| (n.clone(), Default::default())).collect();
         for (n, off, ty) in local_accesses {
@@ -2492,6 +2520,11 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             .filter(|from| *from != "guessed")
             .or_else(|| signature_from_symbol(sym_name))
             .unwrap_or("guessed");
+        let parameters_may_be_missing = signature_from == "guessed"
+            && parameters.is_empty()
+            && recovery != "failed"
+            && !body.is_empty()
+            && crate::forward::unknown_call_target(&body, &known_imports).is_some();
         let mut func = Function {
             demangled: demangle_at(&name, a),
             source: info.functions.get(&a).and_then(|f| f.source.clone()),
@@ -2510,6 +2543,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             returns,
             parameters,
             signature_from,
+            parameters_may_be_missing,
             declared: info.functions.get(&a).filter(|f| f.signature_from != "guessed").map(|f| f.declared.clone()),
             locals: if o.interface_only { Vec::new() } else { locals },
             globals: if o.interface_only { Vec::new() } else { touched },
@@ -2781,6 +2815,7 @@ mod tests {
             returns: l_strlen.returns,
             parameters: l_strlen.parameters,
             signature_from: "guessed",
+            parameters_may_be_missing: false,
             declared: None,
             locals: l_strlen.locals,
             globals: Vec::new(),
@@ -2811,6 +2846,7 @@ mod tests {
             returns: l_memset.returns,
             parameters: l_memset.parameters,
             signature_from: "guessed",
+            parameters_may_be_missing: false,
             declared: None,
             locals: l_memset.locals,
             globals: Vec::new(),

@@ -2301,7 +2301,13 @@ int bs_declare(Session *s, const char *text)
     std::lock_guard<std::mutex> lock(parseCMutex);
     istringstream in(t);
     parse_C(s->arch.get(), in);
-    if (at != string::npos) s->declared[a.getOffset()] = t;
+    if (at != string::npos) {
+      // Only the parameters are known: what callers do with the result still decides its type.
+      if (t.compare(0, 14, "extern /*out*/") == 0) {
+        if (Funcdata *fd = s->global()->queryFunction(a)) fd->getFuncProto().setOutputLock(false);
+      }
+      s->declared[a.getOffset()] = t;
+    }
   });
 }
 

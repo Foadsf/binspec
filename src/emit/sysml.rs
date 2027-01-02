@@ -1014,6 +1014,9 @@ impl<'a> Emitter<'a> {
             }
         }
         lines.extend(f.warnings.iter().map(|w| format!("Warning: {w}")));
+        if f.parameters_may_be_missing {
+            lines.push("Parameters may be missing: nothing in this file shows what the callee takes.".into());
+        }
         let name = self.names[&f.name].clone();
         let _ = writeln!(o, "        action def {name} {{");
         doc(o, pad, &lines);
@@ -1910,6 +1913,7 @@ mod tests {
             returns: l.returns,
             parameters: l.parameters,
             signature_from: "dwarf",
+            parameters_may_be_missing: false,
             declared: None,
             locals: l.locals,
             globals: Vec::new(),

@@ -68,6 +68,8 @@ pub struct Program {
     pub arch: String,
     pub bits: u32,
     pub big: bool,
+    /// ARM ELF confirmed as hard-float (EF_ARM_ABI_FLOAT_HARD or Tag_ABI_VFP_args == 1).
+    pub hard_float: bool,
     /// Position-independent code: text and data addresses are computed relative to PC or GOT.
     pub pic: bool,
     /// Ghidra language id; `None` when the code cannot be lifted.
@@ -648,6 +650,7 @@ fn header(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) -> Resu
         // An object file for Windows has no header that tells it, only the processor.
         bits: if f.is_64() || format == BinaryFormat::Coff && matches!(arch, "x86_64" | "aarch64") { 64 } else { 32 },
         big,
+        hard_float: arm_hard_float(f, big),
         pic: match f {
             object::File::Elf32(_) | object::File::Elf64(_) => f.kind() == ObjectKind::Dynamic,
             object::File::MachO32(_) | object::File::MachO64(_) => matches!(arch, "x86_64" | "aarch64"),
@@ -673,6 +676,91 @@ fn header(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) -> Resu
         p.compiler = specs.compiler(l, want)?.to_string();
     }
     Ok(p)
+}
+
+/// True only when an ARM ELF file explicitly declares the VFP hard-float ABI.
+fn arm_hard_float(f: &object::File, big: bool) -> bool {
+    if f.format() != BinaryFormat::Elf || f.architecture() != Architecture::Arm {
+        return false;
+    }
+    if let object::FileFlags::Elf { e_flags, .. } = f.flags() {
+        const EF_ARM_ABI_FLOAT_SOFT: u32 = 0x200;
+        const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
+        if e_flags.0 & EF_ARM_ABI_FLOAT_HARD != 0 {
+            return true;
+        }
+        if e_flags.0 & EF_ARM_ABI_FLOAT_SOFT != 0 {
+            return false;
+        }
+    }
+    // Relocatable objects leave e_flags float bits zero; check Tag_ABI_VFP_args in .ARM.attributes.
+    let Some(data) = f.section_by_name(".ARM.attributes").and_then(|s| s.data().ok()) else { return false };
+    arm_attr_vfp_args(data, big) == Some(1)
+}
+
+fn arm_attr_vfp_args(data: &[u8], big: bool) -> Option<u64> {
+    if data.first() != Some(&b'A') {
+        return None;
+    }
+    let u32_at = |b: &[u8]| -> Option<usize> {
+        let a: [u8; 4] = b.get(..4)?.try_into().ok()?;
+        Some(if big { u32::from_be_bytes(a) } else { u32::from_le_bytes(a) } as usize)
+    };
+    let uleb = |b: &[u8], p: &mut usize| -> Option<u64> {
+        let (mut v, mut sh) = (0u64, 0u32);
+        for _ in 0..10 {
+            let x = *b.get(*p)?;
+            *p += 1;
+            v |= u64::from(x & 0x7f) << sh;
+            if x & 0x80 == 0 {
+                return Some(v);
+            }
+            sh += 7;
+        }
+        None
+    };
+    let mut pos = 1usize;
+    while pos + 4 <= data.len() {
+        let len = u32_at(&data[pos..])?;
+        if len < 5 || pos.checked_add(len)? > data.len() {
+            break;
+        }
+        let sub = &data[pos..pos + len];
+        pos += len;
+        let nul = sub[4..].iter().position(|&b| b == 0)?;
+        if &sub[4..4 + nul] != b"aeabi" {
+            continue;
+        }
+        let mut s = 4 + nul + 1;
+        while s + 5 <= sub.len() {
+            let tag = sub[s];
+            let slen = u32_at(&sub[s + 1..])?;
+            if slen < 5 || s.checked_add(slen)? > sub.len() {
+                break;
+            }
+            if tag == 1 {
+                let list = &sub[s + 5..s + slen];
+                let mut i = 0;
+                while i < list.len() {
+                    let attr = uleb(list, &mut i)?;
+                    if attr == 32 {
+                        let _ = uleb(list, &mut i)?;
+                    }
+                    if matches!(attr, 4 | 5 | 32) || (attr > 32 && attr % 2 == 1) {
+                        let z = list[i..].iter().position(|&b| b == 0)?;
+                        i += z + 1;
+                    } else {
+                        let val = uleb(list, &mut i)?;
+                        if attr == 28 {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+            s += slen;
+        }
+    }
+    None
 }
 
 /// Whether an ELF file of the kind for libraries is a program that can be loaded at any address.
@@ -2719,6 +2807,37 @@ pub fn unique_names(names: impl Iterator<Item = (u64, String)>) -> BTreeMap<u64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm_attributes_tell_the_float_abi_and_survive_damage() {
+        // Tag_CPU_name "7-A", Tag_CPU_arch, Tag_compatibility with a text, Tag_ABI_VFP_args = 1
+        let list = [&[5][..], b"7-A\0", &[6, 10, 32, 1], b"gnu\0", &[28, 1]].concat();
+        let file = |list: &[u8]| {
+            let mut sub = b"aeabi\0\x01".to_vec();
+            sub.extend_from_slice(&(list.len() as u32 + 5).to_le_bytes());
+            sub.extend_from_slice(list);
+            let mut all = vec![b'A'];
+            all.extend_from_slice(&(sub.len() as u32 + 4).to_le_bytes());
+            all.extend_from_slice(&sub);
+            all
+        };
+        let good = file(&list);
+        assert_eq!(arm_attr_vfp_args(&good, false), Some(1));
+        assert_eq!(arm_attr_vfp_args(&file(&list[..list.len() - 2]), false), None);
+        // A number that goes on behind the end of its list, before a text.
+        assert_eq!(arm_attr_vfp_args(&[file(&[5, b'x', 0, 0x84]), vec![0; 8]].concat(), false), None);
+        for end in 0..good.len() {
+            arm_attr_vfp_args(&good[..end], false);
+        }
+        for at in 0..good.len() {
+            for value in [0, 1, 4, 5, 0x7f, 0x80, 0xff] {
+                let mut bad = good.clone();
+                bad[at] = value;
+                arm_attr_vfp_args(&bad, false);
+                arm_attr_vfp_args(&bad, true);
+            }
+        }
+    }
 
     #[test]
     fn compact_unwind_info_regular_and_compressed_pages() {

@@ -504,6 +504,7 @@ pub fn lift_if_dotnet(data: &[u8], m: &mut Model, max_functions: usize, interfac
             returns: ret_ty,
             parameters: params,
             signature_from: "dotnet",
+            parameters_may_be_missing: false,
             declared: None,
             locals: Vec::new(),
             globals: Vec::new(),

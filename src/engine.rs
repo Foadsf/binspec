@@ -211,7 +211,7 @@ impl Engine {
 
     fn new(p: &Program, debug: &DebugInfo, specs: &Specs, locate: bool) -> Result<Engine> {
         let lang = p.language.as_deref().context("no processor specification")?;
-        let l = specs.load(lang, &p.compiler)?;
+        let l = specs.load(lang, &p.compiler, p.hard_float)?;
         let id = CString::new(format!("{lang}:{}", p.compiler))?;
         let s = unsafe {
             bs_new(id.as_ptr(), l.pspec.as_ptr(), l.pspec.len(), l.cspec.as_ptr(), l.cspec.len(), l.sla.as_ptr(), l.sla.len())
@@ -559,6 +559,8 @@ struct SnapshotHeader {
     arch: String,
     bits: u32,
     big: bool,
+    #[serde(default)]
+    hard_float: bool,
     language: Option<String>,
     compiler: String,
     segments: Vec<SegMeta>,
@@ -594,6 +596,7 @@ fn write_snapshot(p: &Program, debug: &DebugInfo) -> Result<PathBuf> {
         arch: p.arch.clone(),
         bits: p.bits,
         big: p.big,
+        hard_float: p.hard_float,
         language: p.language.clone(),
         compiler: p.compiler.clone(),
         segments: p.segments.iter().map(|s| SegMeta { addr: s.addr, size: s.size, data_len: s.data.len(), write: s.write, exec: s.exec }).collect(),
@@ -661,6 +664,7 @@ fn read_snapshot(path: &str) -> Result<(Program, DebugInfo)> {
         arch: hdr.arch,
         bits: hdr.bits,
         big: hdr.big,
+        hard_float: hdr.hard_float,
         language: hdr.language,
         compiler: hdr.compiler,
         segments,

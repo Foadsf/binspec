@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// Bump when a new field is added to `ir::Model` under the same `SCHEMA` and `CARGO_PKG_VERSION`
 /// so cached models are not reused with default values for the new field.
-pub const CACHE_VERSION: &str = "4";
+pub const CACHE_VERSION: &str = "5";
 
 pub fn default_dir() -> Option<PathBuf> {
     #[cfg(windows)]

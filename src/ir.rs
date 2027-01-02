@@ -409,6 +409,9 @@ pub struct Function {
     /// Where the signature comes from: dwarf, pdb, wasm, jvm, dotnet, symbol, symbol_parameters or guessed.
     #[serde(default = "default_signature_from", deserialize_with = "de_static")]
     pub signature_from: StaticStr,
+    /// True when this function looks like a wrapper around a call whose parameters cannot be known from this file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parameters_may_be_missing: bool,
     /// Signature according to debug information.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<Declared>,

@@ -173,6 +173,7 @@ mod tests {
             returns: "int32_t".into(),
             parameters: Vec::new(),
             signature_from: "guessed",
+            parameters_may_be_missing: false,
             declared: None,
             locals: Vec::new(),
             globals: Vec::new(),
