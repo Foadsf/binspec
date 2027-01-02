@@ -2587,3 +2587,155 @@ fn wrappers_and_floating_point_signatures() {
     let sysml = text(&f, &["-q", "-f", "sysml"]);
     assert!(sysml.contains("Parameters may be missing"), "sysml missing note");
 }
+
+#[test]
+fn ioctl_decoding_and_devices() {
+    // 1. x86_64 Linux: issue example, all directions/sizes/types, negatives, JSON ioctls & devices.
+    let linux = fixture("ioctl.x86_64-linux-gnu");
+    let c = text(&linux, &["-f", "c"]);
+    assert!(c.contains("ioctl(param_1, 0xc0105603 /* _IOWR('V', 3, 16 bytes) */, param_2)"), "linux start:\n{c}");
+    assert!(c.contains("0x80005601 /* _IOR('V', 1, 0 bytes) */"), "size 0:\n{c}");
+    assert!(c.contains("0x80015602 /* _IOR('V', 2, 1 byte) */"), "size 1:\n{c}");
+    assert!(c.contains("0x40105604 /* _IOW('V', 4, 16 bytes) */"), "write 16:\n{c}");
+    assert!(c.contains("0xffff5605 /* _IOWR('V', 5, 16383 bytes) */"), "size 16383:\n{c}");
+    assert!(c.contains("0x80012706 /* _IOR('\\'', 6, 1 byte) */"), "quote type:\n{c}");
+    assert!(c.contains("0x40015c07 /* _IOW('\\\\', 7, 1 byte) */"), "backslash type:\n{c}");
+    assert!(c.contains("0xc010b708 /* _IOWR(0xb7, 8, 16 bytes) */"), "hex type:\n{c}");
+    // Negatives on Linux: _IO('V', 3) (0x5603), TCGETS (0x5401), TIOCGWINSZ (0x5413), variable, fcntl.
+    assert!(c.contains("0x5603,") && !c.contains("0x5603 /*"), "_IO without dir stays bare:\n{c}");
+    assert!(c.contains("0x5401,") && !c.contains("0x5401 /*"), "TCGETS stays bare:\n{c}");
+    assert!(c.contains("0x5413,") && !c.contains("0x5413 /*"), "TIOCGWINSZ stays bare:\n{c}");
+    assert!(!c.contains("fcntl(param_1, -0x3fefa9fd /*") && !c.contains("fcntl(param_1, 0xc0105603 /*"), "fcntl must not be commented:\n{c}");
+
+    let m = json(&linux, &[]);
+    let ioctls = m["ioctls"].as_array().unwrap_or_else(|| panic!("missing ioctls:\n{m}"));
+    let r = ioctls.iter().find(|x| x["request"] == "0xc0105603").unwrap_or_else(|| panic!("missing 0xc0105603: {ioctls:?}"));
+    assert_eq!((r["direction"].as_str(), r["type"].as_str(), r["number"].as_u64(), r["size"].as_u64()), (Some("read_write"), Some("V"), Some(3), Some(16)));
+    let fns = names_of(&r["functions"]);
+    assert!(fns.contains(&"start") && fns.contains(&"start_again"), "shared request functions: {fns:?}");
+    assert!(!fns.contains(&"not_ioctl"), "fcntl leaked into ioctls: {fns:?}");
+    assert!(ioctls.iter().all(|x| !matches!(x["request"].as_str(), Some("0x5603" | "0x5401" | "0x5413"))), "bare requests in JSON: {ioctls:?}");
+    let devs = m["devices"].as_array().unwrap_or_else(|| panic!("missing devices:\n{m}"));
+    let v0 = devs.iter().find(|d| d["path"] == "/dev/video0").unwrap_or_else(|| panic!("missing /dev/video0: {devs:?}"));
+    assert_eq!(names_of(&v0["functions"]), ["open_dev_a", "open_dev_b"]);
+    assert!(devs.iter().any(|d| d["path"] == "/dev/dri/card0" && names_of(&d["functions"]) == ["open_dev_a"]), "openat device: {devs:?}");
+    assert!(devs.iter().all(|d| d["path"] != "/etc/hostname"), "non-device leaked: {devs:?}");
+
+    // Without function bodies the lists are the same.
+    let short = json(&linux, &["--detail", "interface"]);
+    assert_eq!((&short["ioctls"], &short["devices"]), (&m["ioctls"], &m["devices"]));
+
+    // 2. aarch64 Android: exact issue example + /dev/video0.
+    let android = fixture("ioctl.aarch64-linux-android");
+    let ac = text(&android, &["-f", "c"]);
+    assert!(ac.contains("ioctl(param_1, 0xc0105603 /* _IOWR('V', 3, 16 bytes) */, param_2)"), "android:\n{ac}");
+    let am = json(&android, &[]);
+    assert_eq!(am["os"], "android");
+    assert_eq!(am["ioctls"][0]["request"], "0xc0105603");
+    assert_eq!(am["devices"][0]["path"], "/dev/video0");
+
+    // 3. PowerPC64LE Linux and x86_64 macOS: 13-bit size, 3-bit dir (0x80000000 = write, 0x40000000 = read, 0x20000000 = none).
+    for (name, expect_os) in [("ioctl.powerpc64le-linux-gnu", "linux"), ("ioctl.x86_64-macos", "darwin")] {
+        let f = fixture(name);
+        let c = text(&f, &["-f", "c"]);
+        assert!(c.contains("0x20005603 /* _IO('V', 3) */"), "{name} _IO:\n{c}");
+        assert!(c.contains("0x40005601 /* _IOR('V', 1, 0 bytes) */"), "{name} _IOR 0:\n{c}");
+        assert!(c.contains("0x40015602 /* _IOR('V', 2, 1 byte) */"), "{name} _IOR 1:\n{c}");
+        assert!(c.contains("0x80105604 /* _IOW('V', 4, 16 bytes) */"), "{name} _IOW 16:\n{c}");
+        assert!(c.contains("0xdfff5605 /* _IOWR('V', 5, 8191 bytes) */"), "{name} _IOWR 8191:\n{c}");
+        assert!(c.contains("0xc0105603 /* _IOWR('V', 3, 16 bytes) */"), "{name} _IOWR 16:\n{c}");
+        let m = json(&f, &[]);
+        assert_eq!(m["os"], expect_os, "{name}");
+        let ioctls = m["ioctls"].as_array().unwrap();
+        let io = ioctls.iter().find(|x| x["request"] == "0x20005603").unwrap();
+        assert_eq!((io["direction"].as_str(), io["size"].as_u64()), (Some("none"), Some(0)), "{name}");
+        let wr = ioctls.iter().find(|x| x["request"] == "0x80105604").unwrap();
+        assert_eq!((wr["direction"].as_str(), wr["size"].as_u64()), (Some("write"), Some(16)), "{name}");
+        let rd = ioctls.iter().find(|x| x["request"] == "0x40015602").unwrap();
+        assert_eq!((rd["direction"].as_str(), rd["size"].as_u64()), (Some("read"), Some(1)), "{name}");
+    }
+
+    // 4. Local function named `ioctl` inside the program must not be decoded.
+    let local = fixture("ioctl-local.x86_64-linux-gnu");
+    let lc = text(&local, &["-f", "c"]);
+    assert!(!lc.contains("/* _IO"), "local ioctl must not be commented:\n{lc}");
+    let lm = json(&local, &[]);
+    assert!(lm.get("ioctls").is_none(), "local ioctl must not appear in JSON: {lm}");
+
+    // 5. Other formats stay clean and SysML has no C comment inside expressions.
+    let sysml = text(&linux, &["-f", "sysml"]);
+    assert!(!sysml.contains("_IOWR('V'"), "SysML must not inject C comment into expressions");
+    let html = text(&linux, &["-f", "html"]);
+    assert!(html.contains("_IOWR(&#39;V&#39;, 3, 16 bytes)"), "HTML should escape comment safely");
+    assert_eq!(text(&linux, &["-f", "c", "-j", "1"]), text(&linux, &["-f", "c", "-j", "7"]));
+}
+
+#[test]
+fn ioctl_forms_and_layouts() {
+    use binspec::{emit::c, ioctl::{self, Layout}, ir::*};
+
+    let call = |target: Target, req: Expr| Stmt::Call(Call { target, arguments: vec![Expr::Var("fd".into()), req, Expr::Var("arg".into())] });
+    let mut m = binspec::analyze::empty_model();
+    (m.format, m.os, m.architecture) = ("ELF".into(), "linux".into(), "x86_64".into());
+
+    // Sign-extended 64-bit, negative 32-bit, wide cast, conditional, and __ioctl / __ioctl_time64 aliases.
+    let mut f = Function {
+        name: "f".into(), demangled: None, source: None, recognized: None, address: 0x1000, size: 16, instructions: 4,
+        cyclomatic_complexity: 1, found_by: "symbol", entry_point: false, exported: false, never_returns: false,
+        recovery: "complete", warnings: Vec::new(), parameters_may_be_missing: false, returns: "int32_t".into(), parameters: Vec::new(), signature_from: "guessed",
+        declared: None, locals: Vec::new(), globals: Vec::new(), calls: Vec::new(), uses: Vec::new(),
+        calls_through_pointers: false, strings: Vec::new(),
+        body: vec![
+            call(Target::Import("ioctl".into()), Expr::Int(0xffff_ffff_c010_5603u64.to_string())),
+            call(Target::Import("__ioctl".into()), Expr::Unary { op: "-", value: Box::new(Expr::Int(0x3fef_a9fdu64.to_string())) }),
+            call(Target::Import("__ioctl_time64".into()), Expr::Choose {
+                condition: Box::new(Expr::Var("c".into())),
+                then: Box::new(Expr::Int(0xc010_5603u64.to_string())),
+                otherwise: Box::new(Expr::Int(0x4004_5604u64.to_string())),
+            }),
+            call(Target::Import("ioctl".into()), Expr::Cast { to: "uint8_t".into(), value: Box::new(Expr::Int(0xc010_5603u64.to_string())) }),
+            call(Target::Import("ioctl".into()), Expr::Int(0x1_c010_5603u64.to_string())),
+            call(Target::Function("ioctl".into()), Expr::Int(0xc010_5603u64.to_string())),
+            call(Target::Import("DeviceIoControl".into()), Expr::Int(0xc010_5603u64.to_string())),
+        ],
+    };
+    let rendered = c::function_body_for(&m, &f);
+    assert!(rendered.contains("ioctl(fd, 0xffffffffc0105603 /* _IOWR('V', 3, 16 bytes) */, arg)"), "{rendered}");
+    assert!(rendered.contains("__ioctl(fd, -0x3fefa9fd /* _IOWR('V', 3, 16 bytes) */, arg)"), "{rendered}");
+    assert!(rendered.contains("__ioctl_time64(fd, c ? 0xc0105603 /* _IOWR('V', 3, 16 bytes) */ : 0x40045604 /* _IOW('V', 4, 4 bytes) */, arg)"), "{rendered}");
+    assert!(rendered.contains("(uint8_t)0xc0105603, arg)"), "{rendered}");
+    assert!(rendered.contains("0x1c0105603, arg)"), "{rendered}");
+    assert!(rendered.contains("DeviceIoControl(fd, 0xc0105603, arg)"), "{rendered}");
+    m.functions.push(f.clone());
+    let (ioctls, _) = ioctl::collect(&m, &[(f.address, ioctl::seen(&f.body))].into());
+    assert_eq!(ioctls.len(), 2, "{ioctls:?}");
+    assert_eq!(ioctls[0].request, 0x40045604);
+    assert_eq!(ioctls[1].request, 0xc0105603);
+
+    // FreeBSD/NetBSD/OpenBSD shared libraries with EI_OSABI=0 still get BSD layout via libc soname.
+    (m.os, m.architecture, m.libraries) = ("linux".into(), "x86_64".into(), vec!["libc.so.7".into()]);
+    assert_eq!(Layout::for_model(&m), Some(Layout::Bsd));
+    m.libraries = vec!["libc.so.6.1".into()];
+    assert_eq!(Layout::for_model(&m), Some(Layout::Linux));
+    m.libraries.clear();
+
+    // Unknown/unspecified OS and unsupported arches return None (never guess direction).
+    for (os, arch) in [("unspecified", "x86_64"), ("windows", "x86_64"), ("linux", "sparc64"), ("linux", "hppa"), ("linux", "alpha")] {
+        (m.os, m.architecture) = (os.into(), arch.into());
+        assert_eq!(Layout::for_model(&m), None, "{os}/{arch}");
+        assert!(!c::function_body_for(&m, &f).contains("/* _IO"), "{os}/{arch}");
+    }
+    // Every possible 8-bit type byte produces a comment that cannot close `*/`.
+    for ty in 0u8..=255 {
+        for l in [Layout::Linux, Layout::Bsd] {
+            let req = 0xc010_0003 | ((ty as u32) << 8);
+            let txt = ioctl::decode(req, l).unwrap().comment();
+            assert!(!txt.contains("*/"), "ty={ty:#x}: {txt}");
+        }
+    }
+    // BSD/MIPS/PPC rejects 14-bit sizes that spill into bit 29 (dir = 7) and non-zero size with IOC_VOID (dir = 1).
+    assert_eq!(ioctl::decode(0xffff_5605, Layout::Bsd), None);
+    assert_eq!(ioctl::decode(0x2004_745f, Layout::Bsd), None);
+    assert_eq!(ioctl::decode(0x5401, Layout::Bsd), None);
+    f.body.clear();
+}

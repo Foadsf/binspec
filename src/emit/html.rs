@@ -200,7 +200,7 @@ pub fn render_model(m: &Model) -> String {
             if f.parameters_may_be_missing {
                 let _ = writeln!(o, "<p><strong>Note:</strong> Parameters may be missing; nothing in this file shows what the callee takes.</p>");
             }
-            let _ = writeln!(o, "<pre>{}</pre></div>", esc(&c::function_body(f)));
+            let _ = writeln!(o, "<pre>{}</pre></div>", esc(&c::function_body_for(m, f)));
         }
     }
     let _ = writeln!(o, "</div></div></section>");

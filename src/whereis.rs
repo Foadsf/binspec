@@ -4,7 +4,7 @@
 //! is the distance from a name that the file knows as well: its own, or that of a function.
 
 use crate::debug;
-use crate::emit::c::simple;
+use crate::emit::c::simple_for;
 use crate::image::LoadOptions;
 use crate::ir::{self, walk_ref, Expr, Function, Model};
 use anyhow::{bail, Result};
@@ -434,7 +434,7 @@ impl<'a> Finder<'a> {
 
     fn statement(&self, f: &Function, a: u64) -> Option<Statement> {
         let (at, n) = self.position(f, a)?;
-        Some(Statement { address: format!("{at:#x}"), text: simple(ir::statement(&f.body, n)?) })
+        Some(Statement { address: format!("{at:#x}"), text: simple_for(self.m, ir::statement(&f.body, n)?) })
     }
 
     /// The nearest instruction at or before `a` that belongs to a statement, and which one that is.

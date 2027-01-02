@@ -20,6 +20,7 @@ pub mod firmware;
 pub mod forward;
 pub mod guard;
 pub mod image;
+pub mod ioctl;
 pub mod ir;
 pub mod jvm;
 pub mod libc;

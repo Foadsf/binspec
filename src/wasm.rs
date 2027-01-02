@@ -1641,6 +1641,8 @@ mod tests {
             globals: Vec::new(),
             functions: Vec::new(),
             vtables: Vec::new(),
+            ioctls: Vec::new(),
+            devices: Vec::new(),
             members: Vec::new(),
             ui: None,
             surfaces: None,

@@ -58,6 +58,8 @@ pub fn empty_model() -> Model {
         strings: Vec::new(),
         functions: Vec::new(),
         vtables: Vec::new(),
+        ioctls: Vec::new(),
+        devices: Vec::new(),
         members: Vec::new(),
         ui: None,
         surfaces: None,
@@ -379,11 +381,12 @@ fn program(
     }
     let _ = specs;
     let t = stats::phase("assemble model");
-    assemble(&p, &info, o, d, m, &vtables);
+    let seen = assemble(&p, &info, o, d, m, &vtables);
     if o.skip_runtime {
         filter_runtime_functions(m);
     }
     refine_callgraph_signatures(m);
+    (m.ioctls, m.devices) = crate::ioctl::collect(m, &seen);
     drop(t);
     let t = stats::phase("user interface");
     m.ui = crate::ui::extract_with_bundle(data, m, bundle);
@@ -2240,7 +2243,7 @@ fn filter_runtime_functions(m: &mut Model) {
     }
 }
 
-fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model, vtables: &[crate::vtables::Table]) {
+fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mut Model, vtables: &[crate::vtables::Table]) -> BTreeMap<u64, crate::ioctl::Seen> {
     // `main` as handed to the C runtime.
     let mut main = None;
     let ext: BTreeMap<u64, &str> = p.imports.iter().map(|i| (i.addr, i.name.as_str())).collect();
@@ -2346,6 +2349,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
         addresses: BTreeMap<String, u64>,
         places: Vec<(String, u64)>,
         map: Option<CodeMap>,
+        seen: crate::ioctl::Seen,
     }
     let build_one = |a: u64, f: Found| -> AssembledFn {
         let mut out = f.out;
@@ -2525,6 +2529,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             && recovery != "failed"
             && !body.is_empty()
             && crate::forward::unknown_call_target(&body, &known_imports).is_some();
+        let seen = crate::ioctl::seen(&body);
         let mut func = Function {
             demangled: demangle_at(&name, a),
             source: info.functions.get(&a).and_then(|f| f.source.clone()),
@@ -2554,7 +2559,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             body: if o.interface_only { Vec::new() } else { body },
         };
         func.recognized = classify_static_pattern(&func).map(String::from);
-        AssembledFn { func, arity: local_arity, obs: local_obs, tables: local_tables, addresses: local_addresses, places: out.places.clone(), map }
+        AssembledFn { func, arity: local_arity, obs: local_obs, tables: local_tables, addresses: local_addresses, places: out.places.clone(), map, seen }
     };
 
     let items: Vec<(u64, Found)> = addrs.into_iter().map(|a| (a, d.done.remove(&a).unwrap())).collect();
@@ -2580,7 +2585,9 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             all
         })
     };
+    let mut seen = BTreeMap::new();
     for part in assembled {
+        seen.insert(part.func.address, part.seen);
         m.functions.push(part.func);
         m.code_map.extend(part.map);
         for (k, v) in part.arity {
@@ -2700,6 +2707,7 @@ fn assemble(p: &Program, info: &DebugInfo, o: &Options, mut d: Discovery, m: &mu
             Vtable { class: t.class.clone(), address: t.address, bases: t.bases.clone(), methods, parts }
         })
         .collect();
+    seen
 }
 
 #[cfg(test)]

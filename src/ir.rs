@@ -95,6 +95,10 @@ pub(crate) fn de_static<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str,
         "pdb" => "pdb",
         "symbol_parameters" => "symbol_parameters",
         "guessed" => "guessed",
+        "none" => "none",
+        "read" => "read",
+        "write" => "write",
+        "read_write" => "read_write",
         "-" => "-",
         "+" => "+",
         "!" => "!",
@@ -174,6 +178,12 @@ pub struct Model {
     /// Recovered C++ virtual method tables (Itanium `_ZTV*` / MSVC `??_7*`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vtables: Vec<Vtable>,
+    /// Decoded `ioctl` requests sent by the program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ioctls: Vec<Ioctl>,
+    /// Device files (`/dev/...`) opened with a constant path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<Device>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Member>,
     /// Extracted TUI/GUI user interface and UX interaction model, when UI evidence is present.
@@ -322,6 +332,25 @@ pub struct Vtable {
     pub methods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<VtablePart>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Ioctl {
+    #[serde(serialize_with = "hex", deserialize_with = "de_hex")]
+    pub request: u64,
+    #[serde(deserialize_with = "de_static")]
+    pub direction: StaticStr,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub number: u8,
+    pub size: u32,
+    pub functions: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub path: String,
+    pub functions: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

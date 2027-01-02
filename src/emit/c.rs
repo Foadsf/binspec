@@ -45,43 +45,76 @@ fn number(n: &str) -> String {
     }
 }
 
+fn ioctl_arg(e: &Expr, min: u8, layout: crate::ioctl::Layout) -> String {
+    match e {
+        Expr::Choose { condition, then, otherwise } => {
+            let t = format!("{} ? {} : {}", expr_at(condition, 1, Some(layout)), ioctl_arg(then, 0, layout), ioctl_arg(otherwise, 0, layout));
+            if min > 0 { format!("({t})") } else { t }
+        }
+        Expr::Cast { to, value } if crate::ioctl::wide_cast(to) && crate::ioctl::request_value(e).is_none() => {
+            let t = format!("({to}){}", ioctl_arg(value, 11, layout));
+            if min > 11 { format!("({t})") } else { t }
+        }
+        _ => match crate::ioctl::request_value(e).and_then(|r| crate::ioctl::decode(r, layout)) {
+            Some(d) => format!("{} /* {} */", expr_at(e, min, Some(layout)), d.comment()),
+            None => expr_at(e, min, Some(layout)),
+        },
+    }
+}
+
 pub fn call(c: &Call) -> String {
+    call_with(c, None)
+}
+
+fn call_with(c: &Call, layout: Option<crate::ioctl::Layout>) -> String {
     let target = match &c.target {
         Target::Function(n) | Target::Import(n) | Target::Primitive(n) => n.clone(),
-        Target::Pointer(p) => format!("(*{})", expr_at(p, 11)),
+        Target::Pointer(p) => format!("(*{})", expr_at(p, 11, layout)),
     };
-    let args: Vec<String> = c.arguments.iter().map(expr).collect();
+    let decode = match &c.target {
+        Target::Import(n) if crate::ioctl::is_ioctl(n) => layout,
+        _ => None,
+    };
+    let args: Vec<String> = c
+        .arguments
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match decode {
+            Some(l) if i == 1 => ioctl_arg(a, 0, l),
+            _ => expr_at(a, 0, layout),
+        })
+        .collect();
     format!("{target}({})", args.join(", "))
 }
 
 pub fn expr(e: &Expr) -> String {
-    expr_at(e, 0)
+    expr_at(e, 0, None)
 }
 
-fn expr_at(e: &Expr, min: u8) -> String {
+fn expr_at(e: &Expr, min: u8, layout: Option<crate::ioctl::Layout>) -> String {
     let (level, text) = match e {
         Expr::Var(n) | Expr::Global(n) | Expr::Function(n) | Expr::Real(n) => (20, n.clone()),
         Expr::Int(n) => (20, number(n)),
         Expr::Text(t) => (20, quote(t)),
         Expr::Bool(b) => (20, b.to_string()),
-        Expr::Unary { op, value } => (11, format!("{op}{}", expr_at(value, 12))),
-        Expr::Deref(v) => (11, format!("*{}", expr_at(v, 11))),
-        Expr::AddressOf(v) => (11, format!("&{}", expr_at(v, 11))),
-        Expr::Cast { to, value } => (11, format!("({to}){}", expr_at(value, 11))),
+        Expr::Unary { op, value } => (11, format!("{op}{}", expr_at(value, 12, layout))),
+        Expr::Deref(v) => (11, format!("*{}", expr_at(v, 11, layout))),
+        Expr::AddressOf(v) => (11, format!("&{}", expr_at(v, 11, layout))),
+        Expr::Cast { to, value } => (11, format!("({to}){}", expr_at(value, 11, layout))),
         Expr::Binary { op, left, right } => {
             let p = precedence(op);
-            (p, format!("{} {op} {}", expr_at(left, p), expr_at(right, p + 1)))
+            (p, format!("{} {op} {}", expr_at(left, p, layout), expr_at(right, p + 1, layout)))
         }
-        Expr::Call(c) => (20, call(c)),
-        Expr::Index { base, index } => (20, format!("{}[{}]", expr_at(base, 12), expr(index))),
-        Expr::Field { base, field, arrow } => (20, format!("{}{}{field}", expr_at(base, 12), if *arrow { "->" } else { "." })),
-        Expr::Part { base, offset, size } => (20, format!("bytes({}, {offset}, {size})", expr(base))),
+        Expr::Call(c) => (20, call_with(c, layout)),
+        Expr::Index { base, index } => (20, format!("{}[{}]", expr_at(base, 12, layout), expr_at(index, 0, layout))),
+        Expr::Field { base, field, arrow } => (20, format!("{}{}{field}", expr_at(base, 12, layout), if *arrow { "->" } else { "." })),
+        Expr::Part { base, offset, size } => (20, format!("bytes({}, {offset}, {size})", expr_at(base, 0, layout))),
         Expr::Choose { condition, then, otherwise } => {
-            (0, format!("{} ? {} : {}", expr_at(condition, 1), expr(then), expr(otherwise)))
+            (0, format!("{} ? {} : {}", expr_at(condition, 1, layout), expr_at(then, 0, layout), expr_at(otherwise, 0, layout)))
         }
         Expr::After { first, value } => {
-            let mut s: Vec<String> = first.iter().map(simple).collect();
-            s.push(expr(value));
+            let mut s: Vec<String> = first.iter().map(|st| simple_with(st, layout)).collect();
+            s.push(expr_at(value, 0, layout));
             (20, format!("({})", s.join(", ")))
         }
         Expr::Raw(t) => (20, t.clone()),
@@ -91,55 +124,63 @@ fn expr_at(e: &Expr, min: u8) -> String {
 
 /// A statement without nested blocks, on one line and without a semicolon.
 pub fn simple(s: &Stmt) -> String {
+    simple_with(s, None)
+}
+
+pub fn simple_for(m: &Model, s: &Stmt) -> String {
+    simple_with(s, crate::ioctl::Layout::for_model(m))
+}
+
+fn simple_with(s: &Stmt, layout: Option<crate::ioctl::Layout>) -> String {
     match s {
-        Stmt::Assign { target, value } => format!("{} = {}", expr(target), expr(value)),
-        Stmt::Call(c) => call(c),
-        Stmt::Return(Some(e)) => format!("return {}", expr(e)),
+        Stmt::Assign { target, value } => format!("{} = {}", expr_at(target, 0, layout), expr_at(value, 0, layout)),
+        Stmt::Call(c) => call_with(c, layout),
+        Stmt::Return(Some(e)) => format!("return {}", expr_at(e, 0, layout)),
         Stmt::Return(None) => "return".into(),
         Stmt::Break => "break".into(),
         Stmt::Continue => "continue".into(),
         Stmt::Goto(l) => format!("goto {l}"),
         Stmt::Label(l) => format!("{l}:"),
         Stmt::Raw(t) => t.clone(),
-        Stmt::If { condition, .. } => format!("if ({})", expr(condition)),
-        Stmt::While { condition, .. } | Stmt::DoWhile { condition, .. } => format!("while ({})", expr(condition)),
-        Stmt::Switch { value, .. } => format!("switch ({})", expr(value)),
+        Stmt::If { condition, .. } => format!("if ({})", expr_at(condition, 0, layout)),
+        Stmt::While { condition, .. } | Stmt::DoWhile { condition, .. } => format!("while ({})", expr_at(condition, 0, layout)),
+        Stmt::Switch { value, .. } => format!("switch ({})", expr_at(value, 0, layout)),
     }
 }
 
-fn block(body: &[Stmt], depth: usize, o: &mut String) {
+fn block(body: &[Stmt], depth: usize, layout: Option<crate::ioctl::Layout>, o: &mut String) {
     let pad = "    ".repeat(depth);
     for s in body {
         match s {
             Stmt::If { condition, then, otherwise } => {
-                let _ = writeln!(o, "{pad}if ({}) {{", expr(condition));
-                block(then, depth + 1, o);
+                let _ = writeln!(o, "{pad}if ({}) {{", expr_at(condition, 0, layout));
+                block(then, depth + 1, layout, o);
                 if !otherwise.is_empty() {
                     let _ = writeln!(o, "{pad}}} else {{");
-                    block(otherwise, depth + 1, o);
+                    block(otherwise, depth + 1, layout, o);
                 }
                 let _ = writeln!(o, "{pad}}}");
             }
             Stmt::While { condition, body } => {
-                let _ = writeln!(o, "{pad}while ({}) {{", expr(condition));
-                block(body, depth + 1, o);
+                let _ = writeln!(o, "{pad}while ({}) {{", expr_at(condition, 0, layout));
+                block(body, depth + 1, layout, o);
                 let _ = writeln!(o, "{pad}}}");
             }
             Stmt::DoWhile { body, condition } => {
                 let _ = writeln!(o, "{pad}do {{");
-                block(body, depth + 1, o);
-                let _ = writeln!(o, "{pad}}} while ({});", expr(condition));
+                block(body, depth + 1, layout, o);
+                let _ = writeln!(o, "{pad}}} while ({});", expr_at(condition, 0, layout));
             }
             Stmt::Switch { value, cases } => {
-                let _ = writeln!(o, "{pad}switch ({}) {{", expr(value));
+                let _ = writeln!(o, "{pad}switch ({}) {{", expr_at(value, 0, layout));
                 for c in cases {
                     if c.values.is_empty() {
                         let _ = writeln!(o, "{pad}default:");
                     }
                     for v in &c.values {
-                        let _ = writeln!(o, "{pad}case {}:", expr(v));
+                        let _ = writeln!(o, "{pad}case {}:", expr_at(v, 0, layout));
                     }
-                    block(&c.body, depth + 1, o);
+                    block(&c.body, depth + 1, layout, o);
                     if !c.falls_through && !crate::clift::diverges(&c.body) {
                         let _ = writeln!(o, "{pad}    break;");
                     }
@@ -150,7 +191,7 @@ fn block(body: &[Stmt], depth: usize, o: &mut String) {
                 let _ = writeln!(o, "{l}:;");
             }
             s => {
-                let _ = writeln!(o, "{pad}{};", simple(s));
+                let _ = writeln!(o, "{pad}{};", simple_with(s, layout));
             }
         }
     }
@@ -176,6 +217,14 @@ pub fn signature(f: &Function) -> String {
 }
 
 pub fn function_body(f: &Function) -> String {
+    function_body_with(f, None)
+}
+
+pub fn function_body_for(m: &Model, f: &Function) -> String {
+    function_body_with(f, crate::ioctl::Layout::for_model(m))
+}
+
+fn function_body_with(f: &Function, layout: Option<crate::ioctl::Layout>) -> String {
     let mut o = String::new();
     if f.body.is_empty() {
         let _ = writeln!(o, "{};", signature(f));
@@ -185,7 +234,7 @@ pub fn function_body(f: &Function) -> String {
     for l in &f.locals {
         let _ = writeln!(o, "    {};", declare(l));
     }
-    block(&f.body, 1, &mut o);
+    block(&f.body, 1, layout, &mut o);
     let _ = writeln!(o, "}}");
     o
 }
@@ -246,7 +295,7 @@ fn virtual_tables(m: &Model) -> String {
 pub fn render_function(m: &Model, f: &Function) -> String {
     let globals = declare_globals(m, std::slice::from_ref(f));
     let gap = if globals.is_empty() { "" } else { "\n" };
-    format!("{globals}{gap}{}", function_body(f))
+    format!("{globals}{gap}{}", function_body_for(m, f))
 }
 
 pub fn render(m: &Model) -> String {
@@ -274,6 +323,7 @@ pub fn render(m: &Model) -> String {
         let _ = write!(o, "\n{globals}");
     }
     o += &virtual_tables(m);
+    let layout = crate::ioctl::Layout::for_model(m);
     for f in &m.functions {
         let _ = writeln!(o, "\n// {:#x}, {} bytes, recovery: {}", f.address, f.size, f.recovery);
         if let Some(d) = &f.demangled {
@@ -299,7 +349,7 @@ pub fn render(m: &Model) -> String {
         for l in &f.locals {
             let _ = writeln!(o, "    {};", declare(l));
         }
-        block(&f.body, 1, &mut o);
+        block(&f.body, 1, layout, &mut o);
         let _ = writeln!(o, "}}");
     }
     o

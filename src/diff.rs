@@ -710,8 +710,8 @@ pub fn compare(a: &Model, b: &Model) -> Diff {
         let (fa, fb) = (&a.functions[i], &b.functions[j]);
         let sig_a = c::signature(fa);
         let sig_b = c::signature(fb);
-        let code_a = c::function_body(fa);
-        let code_b = c::function_body(fb);
+        let code_a = c::function_body_for(a, fa);
+        let code_b = c::function_body_for(b, fb);
         let calls_a: BTreeSet<String> = fa.calls.iter().cloned().collect();
         let calls_b: BTreeSet<String> = fb.calls.iter().cloned().collect();
         let (calls_added, calls_removed) = diff_sets(&calls_a, &calls_b);
