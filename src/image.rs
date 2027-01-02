@@ -916,7 +916,7 @@ const DEBUGDATA_LIMIT: usize = 64 << 20;
 
 /// The most memory that a block of an xz file asks for. The reader reserves it before it looks at the data.
 /// This follows only the sizes in the file from block to block and leaves every other check to the reader.
-fn xz_memory(data: &[u8]) -> Option<u64> {
+pub(crate) fn xz_memory(data: &[u8]) -> Option<u64> {
     fn number(b: &[u8], at: &mut usize) -> Option<u64> {
         let mut v = 0;
         for i in 0..9 {

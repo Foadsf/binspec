@@ -251,6 +251,10 @@ fn lib_matches_interpreter(lib_base_low: &str) -> Option<&'static str> {
 /// Returns `None` for minimal non-UI CLI binaries that expose no notable surface metadata
 /// (preserving compact output for simple C fixtures).
 pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Option<AppSurfaces> {
+    discover_with(data, m, bundle, None)
+}
+
+pub(crate) fn discover_with(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>, hidden: Option<&str>) -> Option<AppSurfaces> {
     let subsys = pe_subsystem(data);
     let syms = all_symbols(m);
     let strings = all_strings(m);
@@ -465,9 +469,13 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
     // 5. Three-valued UI observability (never conflate opaque GUI with "no UI")
     let is_packed = m.sections.iter().any(|s| s.executable && s.size >= 4096 && s.entropy > 7.2)
         || m.diagnostics.iter().any(|d| d.contains("packed with UPX") || d.contains("may be packed"));
+    let has_ui = m.ui.as_ref().is_some_and(|u| !u.views.is_empty() || !u.menus.is_empty() || !u.shortcuts.is_empty());
     let mut obs_reasons = Vec::new();
     if is_packed {
         obs_reasons.push("packed_high_entropy: executable section entropy > 7.2 or UPX packer detected".into());
+    }
+    if let Some(reason) = hidden.filter(|_| !has_ui) {
+        obs_reasons.push(format!("packed_high_entropy: {reason}"));
     }
     if has_webview2_marker {
         obs_reasons.push("webview2_host: UI rendered inside Chromium child window; use CDP or --ui-capture".into());
@@ -491,7 +499,7 @@ pub fn discover(data: &[u8], m: &Model, bundle: Option<&BundleScanResult>) -> Op
         }
         Some(_) => "partial",
         None => {
-            if fabric == "gui" || is_packed || has_webview2_marker || matches!(app_model.as_deref(), Some("chromium" | "electron" | "winui3" | "uwp")) {
+            if fabric == "gui" || is_packed || hidden.is_some() || has_webview2_marker || matches!(app_model.as_deref(), Some("chromium" | "electron" | "winui3" | "uwp")) {
                 if obs_reasons.is_empty() && fabric == "gui" {
                     obs_reasons.push("gui_subsystem_no_static_ui: GUI binary has no statically recovered widgets (runtime/GPU-drawn or packed)".into());
                 }

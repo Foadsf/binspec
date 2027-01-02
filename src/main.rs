@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use binspec::{analyze, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, profile, pyinstaller, redact, resources, sha256, specs, stats, system, unpack, whereis};
+use binspec::{analyze, archive, cache, capture, diff, emit, engine, image, ir, mcp, parse_number, profile, pyinstaller, redact, resources, sha256, specs, stats, system, unpack, whereis};
 use clap::{Parser, ValueEnum};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ struct Cli {
     #[arg(long, value_name = "ARCH")]
     slice: Option<String>,
 
-    /// Object file to pick from a static library, or file to pick from a program packed by PyInstaller
+    /// Object file to pick from a static library, or file to pick from a program packed by PyInstaller or with an archive inside
     #[arg(long, value_name = "NAME")]
     member: Option<String>,
 
@@ -151,8 +151,8 @@ struct Cli {
     #[arg(long)]
     mcp: bool,
 
-    /// Only write what a compressed setup file (CALC.EX_) contains to a file, or what PyInstaller packed
-    /// into a program to a directory
+    /// Only write what a compressed setup file (CALC.EX_) contains to a file, or the files that
+    /// PyInstaller packed into a program, or that are in an archive inside of it, to a directory
     #[arg(long, value_name = "PATH", conflicts_with_all = ["output", "output_dir", "diff", "links", "places", "data", "bottlenecks", "profile"])]
     unpack: Option<PathBuf>,
 
@@ -307,7 +307,17 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
-        let u = unpack::unpack(&data)?.with_context(|| format!("'{}' is neither a compressed setup file nor packed by PyInstaller", from.display()))?;
+        if !unpack::is_appimage(&data) {
+            if let Some(a) = archive::find(&data) {
+                let done = a.write(to)?;
+                if !cli.quiet {
+                    eprintln!("{done}");
+                }
+                return Ok(());
+            }
+        }
+        let u = unpack::unpack(&data)?
+            .with_context(|| format!("'{}' is neither a compressed setup file nor a program packed by PyInstaller or with an archive inside", from.display()))?;
         return std::fs::write(to, &u.data).with_context(|| format!("cannot write '{}'", to.display()));
     }
     if let (Some(to), Some(from)) = (&cli.resources, &cli.binary) {

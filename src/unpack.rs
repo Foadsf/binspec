@@ -19,6 +19,10 @@ pub struct Unpacked {
     pub name: Option<String>,
 }
 
+pub fn is_appimage(data: &[u8]) -> bool {
+    data.starts_with(b"\x7fELF") && data.get(8..11).is_some_and(|m| matches!(m, b"AI\x01" | b"AI\x02"))
+}
+
 /// The file itself, or what is packed in it, together with a remark for the reader. `member`: which of
 /// several packed files.
 pub fn open<'a>(data: &'a [u8], member: Option<&str>) -> Result<(Cow<'a, [u8]>, Option<String>)> {
@@ -26,9 +30,13 @@ pub fn open<'a>(data: &'a [u8], member: Option<&str>) -> Result<(Cow<'a, [u8]>, 
         return Ok(match (crate::pyinstaller::find(data), member) {
             (Some(p), Some(name)) => (Cow::Owned(p.member(name)?), Some(format!("'{name}' from a program packed by PyInstaller"))),
             (Some(p), None) => (Cow::Borrowed(data), Some(p.note())),
-            (None, _) if data.starts_with(b"\x7fELF") && data.get(8..11).is_some_and(|m| matches!(m, b"AI\x01" | b"AI\x02")) => {
+            (None, _) if is_appimage(data) => {
                 (Cow::Borrowed(data), Some("an AppImage: this describes the part that starts it; run it with --appimage-extract to get the program inside".into()))
             }
+            (None, Some(name)) => match crate::archive::find(data) {
+                Some(a) => (Cow::Owned(a.member(name)?), Some(format!("'{name}' from the {} archive in the program", a.format))),
+                None => (Cow::Borrowed(data), None),
+            },
             _ => (Cow::Borrowed(data), None),
         });
     };

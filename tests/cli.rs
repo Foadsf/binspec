@@ -2739,3 +2739,404 @@ fn ioctl_forms_and_layouts() {
     assert_eq!(ioctl::decode(0x5401, Layout::Bsd), None);
     f.body.clear();
 }
+
+#[test]
+fn embedded_archives_and_large_compressed_blocks() {
+    fn crc32(d: &[u8]) -> u32 {
+        d.iter().fold(!0u32, |c, &b| (0..8).fold(c ^ u32::from(b), |c, _| if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 })) ^ !0
+    }
+    fn pseudo_random(n: usize) -> Vec<u8> {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        (0..n).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s >> 56) as u8 }).collect()
+    }
+    fn make_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let (mut body, mut cd) = (Vec::new(), Vec::new());
+        for &(name, raw, deflate) in entries {
+            let off = body.len() as u32;
+            let packed = if deflate { miniz_oxide::deflate::compress_to_vec(raw, 6) } else { raw.to_vec() };
+            let method = if deflate { 8u16 } else { 0u16 };
+            let crc = crc32(raw);
+            body.extend_from_slice(b"PK\x03\x04");
+            body.extend_from_slice(&20u16.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&method.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&crc.to_le_bytes());
+            body.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&packed);
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&[20, 3, 20, 0, 0, 0]);
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0; 12]);
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = body.len() as u32;
+        let cd_len = cd.len() as u32;
+        body.extend_from_slice(&cd);
+        body.extend_from_slice(b"PK\x05\x06");
+        body.extend_from_slice(&[0; 4]);
+        body.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        body.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        body.extend_from_slice(&cd_len.to_le_bytes());
+        body.extend_from_slice(&cd_off.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body
+    }
+
+    let base = std::fs::read(fixture("texts.x86_64-linux-gnu")).unwrap();
+    let blob = pseudo_random(40_960);
+    let inner = std::fs::read(fixture("texts.aarch64-linux-gnu")).unwrap();
+    let zip = make_zip(&[("app/config.json", b"{\"ok\":true}\n", false), ("app/inner.so", &inner, true), ("app/blob.bin", &blob, true)]);
+    let mut sfx = base.clone();
+    sfx.extend_from_slice(&zip);
+    let sfx_path = temporary("sfx-zip.elf", &sfx);
+
+    let m = json(&sfx_path, &["--detail", "structure"]);
+    assert_eq!(m["surfaces"]["ui_observability"], "opaque_runtime", "{m:#}");
+    assert!(m["surfaces"]["ui_observability_reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("packed_high_entropy")), "{m:#}");
+    assert!(m["diagnostics"].as_array().unwrap().iter().any(|d| { let s = d.as_str().unwrap(); s.contains("holds a zip archive") && s.contains("behind the last section") && s.contains("with 3 files") }), "{m:#}");
+    assert_eq!(names(&m["members"]), ["app/config.json", "app/inner.so", "app/blob.bin"]);
+
+    let one = json(&sfx_path, &["--member", "inner.so", "--detail", "structure"]);
+    assert_eq!(one["architecture"], "aarch64", "{one:#}");
+
+    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sfx-zip-unpacked");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let o = run(&sfx_path, &["--unpack", out_dir.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read(out_dir.join("app/config.json")).unwrap(), b"{\"ok\":true}\n");
+    assert_eq!(std::fs::read(out_dir.join("app/inner.so")).unwrap(), inner);
+    assert_eq!(std::fs::read(out_dir.join("app/blob.bin")).unwrap(), blob);
+
+    // Same model across --detail interface, --function, --skip-runtime, and worker counts -j 1 vs -j 4.
+    let iface = json(&sfx_path, &["--detail", "interface"]);
+    assert_eq!(iface["members"], m["members"]);
+    assert_eq!(iface["surfaces"]["ui_observability"], "opaque_runtime");
+    let one_fn = json(&sfx_path, &["--function", "s1", "--skip-runtime"]);
+    assert_eq!(one_fn["members"], m["members"]);
+    assert_eq!(one_fn["surfaces"]["ui_observability"], "opaque_runtime");
+    assert_eq!(text(&sfx_path, &["--detail", "structure", "-f", "json", "-j", "1"]), text(&sfx_path, &["--detail", "structure", "-f", "json", "-j", "4"]));
+
+    // Tar helper (ustar) and gzip helper for tar.gz and raw tar.
+    let tar_entry = |name: &str, kind: u8, body: &[u8]| -> Vec<u8> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[124..136].copy_from_slice(format!("{:011o}\0", body.len()).as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut out = h.to_vec();
+        out.extend_from_slice(body);
+        out.resize(out.len() + (512 - body.len() % 512) % 512, 0);
+        out
+    };
+    let gzip_wrap = |raw: &[u8]| -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3];
+        out.extend(miniz_oxide::deflate::compress_to_vec(raw, 6));
+        out.extend_from_slice(&crc32(raw).to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out
+    };
+
+    // Embedded tar.gz in PE overlay, including symlink/hardlink entries that must be skipped.
+    let mut tar = Vec::new();
+    tar.extend(tar_entry("pkg/link", b'2', b""));
+    tar.extend(tar_entry("pkg/hard", b'1', b""));
+    tar.extend(tar_entry("pkg/meta.txt", b'0', b"version=2\n"));
+    tar.extend(tar_entry("pkg/inner.so", b'0', &inner));
+    tar.extend(tar_entry("pkg/blob.bin", b'0', &pseudo_random(90_000)));
+    tar.resize(tar.len() + 1024, 0);
+    let targz = gzip_wrap(&tar);
+    let mut pe_sfx = std::fs::read(fixture("sample.x86_64-windows-gnu")).unwrap();
+    pe_sfx.extend_from_slice(&targz);
+    let pe_sfx_path = temporary("sfx-targz.exe", &pe_sfx);
+    let pm = json(&pe_sfx_path, &["--detail", "structure"]);
+    assert_eq!(pm["surfaces"]["ui_observability"], "opaque_runtime", "{pm:#}");
+    assert_eq!(names(&pm["members"]), ["pkg/meta.txt", "pkg/inner.so", "pkg/blob.bin"]);
+    let pe_unpacked = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sfx-targz-unpacked");
+    let _ = std::fs::remove_dir_all(&pe_unpacked);
+    assert!(run(&pe_sfx_path, &["--unpack", pe_unpacked.to_str().unwrap()]).status.success());
+    assert_eq!(std::fs::read(pe_unpacked.join("pkg/meta.txt")).unwrap(), b"version=2\n");
+    assert!(!pe_unpacked.join("pkg/link").exists() && !pe_unpacked.join("pkg/hard").exists());
+    assert_eq!(json(&pe_sfx_path, &["--member", "inner.so", "--detail", "structure"])["architecture"], "aarch64");
+
+    // Uncompressed tar embedded behind an ELF: listed, --member and --unpack work.
+    let mut small_tar = tar_entry("raw/hello.txt", b'0', b"plain tar body");
+    small_tar.resize(small_tar.len() + 1024, 0);
+    let mut raw_sfx = base.clone();
+    raw_sfx.extend_from_slice(&small_tar);
+    let raw_path = temporary("sfx-raw-tar.elf", &raw_sfx);
+    let rm = json(&raw_path, &["--detail", "structure"]);
+    assert_eq!(names(&rm["members"]), ["raw/hello.txt"]);
+    let raw_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sfx-raw-tar-unpacked");
+    let _ = std::fs::remove_dir_all(&raw_dir);
+    assert!(run(&raw_path, &["--unpack", raw_dir.to_str().unwrap()]).status.success());
+    assert_eq!(std::fs::read(raw_dir.join("raw/hello.txt")).unwrap(), b"plain tar body");
+
+    // Real xz-compressed tar (made with `xz`) embedded with trailing bytes behind it.
+    let tiny_tar_xz: &[u8] = &[
+        0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04, 0xe6, 0xd6, 0xb4, 0x46, 0x02, 0x00, 0x21, 0x01,
+        0x16, 0x00, 0x00, 0x00, 0x74, 0x2f, 0xe5, 0xa3, 0xe0, 0x27, 0xff, 0x00, 0x6d, 0x5d, 0x00, 0x3c,
+        0x1e, 0x81, 0xe5, 0x09, 0xcd, 0x21, 0x63, 0x10, 0x11, 0x01, 0x10, 0x2e, 0x96, 0x93, 0x6d, 0xde,
+        0xd6, 0xd4, 0xbd, 0xd4, 0xd9, 0xcd, 0x04, 0x77, 0x17, 0x41, 0x73, 0x0d, 0xe6, 0x16, 0x04, 0x40,
+        0x32, 0xf9, 0x4f, 0x27, 0xbb, 0x39, 0x5d, 0x51, 0xe8, 0x5b, 0xd2, 0xcd, 0x03, 0x79, 0xce, 0x83,
+        0xef, 0xa1, 0x7d, 0xfc, 0x6c, 0x0e, 0xdb, 0x06, 0x70, 0x4d, 0x41, 0x22, 0xf1, 0x91, 0x73, 0x18,
+        0x67, 0xd6, 0x0e, 0x35, 0xfe, 0x12, 0x00, 0x3e, 0xcb, 0x4d, 0x69, 0x97, 0xdb, 0x0a, 0xda, 0x52,
+        0x94, 0xf7, 0x8c, 0x1c, 0xda, 0x26, 0x99, 0x23, 0x0e, 0x22, 0x8e, 0x8f, 0x88, 0x4b, 0x81, 0x02,
+        0x51, 0xf3, 0xf2, 0xb2, 0xe8, 0x1b, 0xda, 0xda, 0xff, 0x9a, 0xfb, 0xc0, 0x00, 0x00, 0x00, 0x00,
+        0x55, 0x1f, 0xa2, 0x15, 0xc4, 0x69, 0xa6, 0xe6, 0x00, 0x01, 0x89, 0x01, 0x80, 0x50, 0x00, 0x00,
+        0xf6, 0x20, 0x6f, 0x46, 0xb1, 0xc4, 0x67, 0xfb, 0x02, 0x00, 0x00, 0x00, 0x00, 0x04, 0x59, 0x5a,
+    ];
+    let mut xz_sfx = base.clone();
+    xz_sfx.extend_from_slice(tiny_tar_xz);
+    xz_sfx.extend_from_slice(b"trailing bytes");
+    let xz_path = temporary("sfx-tarxz.elf", &xz_sfx);
+    let xm = json(&xz_path, &["--detail", "structure"]);
+    assert_eq!(names(&xm["members"]), ["xz/hello.txt"]);
+    let xz_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sfx-tarxz-unpacked");
+    let _ = std::fs::remove_dir_all(&xz_dir);
+    assert!(run(&xz_path, &["--unpack", xz_dir.to_str().unwrap()]).status.success());
+    assert_eq!(std::fs::read(xz_dir.join("xz/hello.txt")).unwrap(), b"hello from tar.xz\n");
+
+    // Name-only compressed formats (zstd, bzip2, 7z, cab, rar) and unlabelled high-entropy block.
+    let mut s7z = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    let s7z_body = [0x33u8; 20];
+    s7z.extend_from_slice(&s7z_body);
+    s7z[8..12].copy_from_slice(&crc32(&s7z_body).to_le_bytes());
+    let mut cab = vec![0u8; 36];
+    cab[0..8].copy_from_slice(b"MSCF\0\0\0\0");
+    cab[8..12].copy_from_slice(&40_960u32.to_le_bytes());
+    cab[24..26].copy_from_slice(&[3, 1]);
+    cab[28..30].copy_from_slice(&1u16.to_le_bytes());
+    let cases: [(&str, Vec<u8>); 6] = [
+        ("zstd", b"\x28\xb5\x2f\xfd\x20\x00\x00\x00\x00\x00\x00\x00".to_vec()),
+        ("bzip2", b"BZh91AY&SY".to_vec()),
+        ("7z", s7z),
+        ("cab", cab),
+        ("rar", b"Rar!\x1a\x07\x01\x00".to_vec()),
+        ("", Vec::new()),
+    ];
+    for (want_fmt, hdr) in cases {
+        let mut f = base.clone();
+        f.extend_from_slice(&hdr);
+        f.extend_from_slice(&blob);
+        let p = temporary(&format!("opaque-{}.elf", if want_fmt.is_empty() { "raw" } else { want_fmt }), &f);
+        let jm = json(&p, &["--detail", "structure"]);
+        assert_eq!(jm["surfaces"]["ui_observability"], "opaque_runtime", "{want_fmt}: {jm:#}");
+        assert!(jm.get("members").is_none(), "{want_fmt}: should not list members");
+        let diags = jm["diagnostics"].to_string();
+        let what = if want_fmt.is_empty() { "compressed or encrypted" } else { want_fmt };
+        assert!(diags.contains(&format!("holds a large block of {what} data")) && diags.contains("behind the last section"), "{want_fmt}: {diags}");
+    }
+
+    // Threshold boundaries: < 32 KiB stays non-opaque; >= 32 KiB but < 50% stays non-opaque.
+    let mut small_blk = base.clone();
+    small_blk.extend_from_slice(&pseudo_random(20_000));
+    let sm = json(&temporary("below-size.elf", &small_blk), &["--detail", "structure"]);
+    assert_ne!(sm["surfaces"]["ui_observability"], "opaque_runtime", "20 KiB block should not trigger: {sm:#}");
+
+    let mut small_share = std::fs::read(fixture("sample.x86_64-windows-gnu")).unwrap(); // ~75 KB
+    small_share.extend_from_slice(&pseudo_random(40_000)); // 40 / 115 = 35% < 50%
+    let sh = json(&temporary("below-share.exe", &small_share), &["--detail", "structure"]);
+    assert_ne!(sh["surfaces"]["ui_observability"], "opaque_runtime", "35% share should not trigger: {sh:#}");
+}
+
+#[test]
+fn embedded_archive_traps_and_negative_controls() {
+    fn crc32(d: &[u8]) -> u32 {
+        d.iter().fold(!0u32, |c, &b| (0..8).fold(c ^ u32::from(b), |c, _| if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 })) ^ !0
+    }
+    fn pseudo_random(n: usize) -> Vec<u8> {
+        let mut s = 0xd1b5_4a32_d192_ed03u64;
+        (0..n).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s >> 56) as u8 }).collect()
+    }
+    fn tar_entry(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[124..136].copy_from_slice(format!("{:011o}\0", body.len()).as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut out = h.to_vec();
+        out.extend_from_slice(body);
+        out.resize(out.len() + (512 - body.len() % 512) % 512, 0);
+        out
+    }
+    fn gzip_wrap(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3];
+        out.extend(miniz_oxide::deflate::compress_to_vec(raw, 6));
+        out.extend_from_slice(&crc32(raw).to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out
+    }
+    let base = std::fs::read(fixture("texts.x86_64-linux-gnu")).unwrap();
+
+    // 1. Hostile names fail --unpack and leave no files behind. Names that only some systems cannot keep apart
+    // or write are refused there, and unpacked elsewhere.
+    let ignores_case = cfg!(any(windows, target_os = "macos"));
+    for (tag, entries) in [
+        ("dotdot", vec![("ok.txt", b"a".as_slice()), ("../evil.txt", b"b")]),
+        ("abs", vec![("/etc/passwd", b"x")]),
+        ("drive", vec![("C:\\evil.dll", b"x")]),
+        ("device", vec![("dir/CON.txt", b"x")]),
+        ("case", vec![("app/Foo.txt", b"1"), ("app/foo.txt", b"2")]),
+    ] {
+        let mut tar = Vec::new();
+        for (n, b) in entries {
+            tar.extend(tar_entry(n, b));
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut bin = base.clone();
+        bin.extend(gzip_wrap(&tar));
+        let p = temporary(&format!("hostile-{tag}.elf"), &bin);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hostile-out-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let o = run(&p, &["--unpack", dir.to_str().unwrap()]);
+        let harmless = tag == "device" && !cfg!(windows) || tag == "case" && !ignores_case;
+        assert_eq!(o.status.success(), harmless, "{tag}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(dir.exists(), harmless, "{tag}: something was left behind");
+    }
+
+    // 2. Nested archive is listed and unpacked as a single file, never unpacked recursively.
+    let mut inner_tar = tar_entry("deep/secret.txt", b"inside");
+    inner_tar.resize(inner_tar.len() + 1024, 0);
+    let inner_gz = gzip_wrap(&inner_tar);
+    let mut outer_tar = tar_entry("bundle/inner.tar.gz", &inner_gz);
+    outer_tar.resize(outer_tar.len() + 1024, 0);
+    let mut nested = base.clone();
+    nested.extend(gzip_wrap(&outer_tar));
+    let nested_p = temporary("nested.elf", &nested);
+    let nm = json(&nested_p, &["--detail", "structure"]);
+    assert_eq!(names(&nm["members"]), ["bundle/inner.tar.gz"]);
+    let ndir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nested-out");
+    let _ = std::fs::remove_dir_all(&ndir);
+    assert!(run(&nested_p, &["--unpack", ndir.to_str().unwrap()]).status.success());
+    assert_eq!(std::fs::read(ndir.join("bundle/inner.tar.gz")).unwrap(), inner_gz);
+    assert!(!ndir.join("deep/secret.txt").exists());
+
+    // The same in a plain tar, where the header of the inner archive is visible from outside.
+    let mut plain = tar_entry("bundle/big.bin", &pseudo_random(40_000));
+    plain.extend(&outer_tar);
+    let m = json(&temporary("nested-plain.elf", &[&base[..], &plain].concat()), &["--detail", "structure"]);
+    assert_eq!(names(&m["members"]), ["bundle/big.bin", "bundle/inner.tar.gz"]);
+    assert_eq!(m["diagnostics"].as_array().unwrap().iter().filter(|d| d.as_str().unwrap().contains("holds a")).count(), 1, "{m:#}");
+
+    // 3. Chance headers inside a binary produce no members and no opaque_runtime.
+    let mut chance = base.clone();
+    for sig in [
+        &b"\x1f\x8b\x08\0\0\0\0\0\0\0"[..], b"\xfd7zXZ\0\0\0\0\0\0\0", b"PK\x03\x04\0\0\0\0",
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", b"ustar\000", b"7z\xbc\xaf\x27\x1c",
+        b"MSCF\0\0\0\0", b"Rar!\x1a\x07\x00", b"\x28\xb5\x2f\xfd", b"BZh9",
+    ] {
+        chance.extend_from_slice(sig);
+        chance.extend_from_slice(&[0; 32]);
+    }
+    let cm = json(&temporary("chance-headers.elf", &chance), &["--detail", "structure"]);
+    assert!(cm.get("members").is_none(), "chance headers listed members: {cm:#}");
+    assert_ne!(cm["surfaces"]["ui_observability"], "opaque_runtime", "chance headers triggered opaque: {cm:#}");
+
+    // 4. Small and large pictures (PNG) and fonts (WOFF2) do NOT trigger opaque_runtime.
+    let make_png = |body_len: usize| -> Vec<u8> {
+        let mut p = b"\x89PNG\r\n\x1a\n".to_vec();
+        let data = pseudo_random(body_len);
+        p.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        p.extend_from_slice(b"IDAT");
+        p.extend_from_slice(&data);
+        p.extend_from_slice(&[0; 4]);
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(b"IEND");
+        p.extend_from_slice(&[0; 4]);
+        p
+    };
+    for (tag, asset) in [("small-png", make_png(4096)), ("large-png", make_png(48_000)), ("many-png", make_png(20_000).repeat(8)), ("large-woff2", {
+        let mut w = pseudo_random(48_000);
+        w[..4].copy_from_slice(b"wOF2");
+        let n = w.len() as u32;
+        w[8..12].copy_from_slice(&n.to_be_bytes());
+        w
+    })] {
+        let mut bin = base.clone();
+        bin.extend_from_slice(&asset);
+        let am = json(&temporary(&format!("{tag}.elf"), &bin), &["--detail", "structure"]);
+        assert_ne!(am["surfaces"]["ui_observability"], "opaque_runtime", "{tag} triggered opaque: {am:#}");
+    }
+
+    // 5. Compressed debug section (.zdebug_info) occupying >85% of an ELF does NOT trigger opaque_runtime.
+    let mut dbg_elf = base.clone();
+    let e_shoff = u64::from_le_bytes(dbg_elf[40..48].try_into().unwrap()) as usize;
+    let e_shentsize = u16::from_le_bytes(dbg_elf[58..60].try_into().unwrap()) as usize;
+    let e_shnum = u16::from_le_bytes(dbg_elf[60..62].try_into().unwrap()) as usize;
+    let e_shstrndx = u16::from_le_bytes(dbg_elf[62..64].try_into().unwrap()) as usize;
+    let shstr_hdr = e_shoff + e_shstrndx * e_shentsize;
+    let shstr_off = u64::from_le_bytes(dbg_elf[shstr_hdr + 24..shstr_hdr + 32].try_into().unwrap()) as usize;
+    let shstr_sz = u64::from_le_bytes(dbg_elf[shstr_hdr + 32..shstr_hdr + 40].try_into().unwrap()) as usize;
+    let mut new_shstr = dbg_elf[shstr_off..shstr_off + shstr_sz].to_vec();
+    let name_idx = new_shstr.len() as u32;
+    new_shstr.extend_from_slice(b".zdebug_info\0");
+    let mut shdrs = dbg_elf[e_shoff..e_shoff + e_shnum * e_shentsize].to_vec();
+    let payload_off = dbg_elf.len() as u64;
+    let dbg_payload = pseudo_random(48_000);
+    dbg_elf.extend_from_slice(&dbg_payload);
+    let new_shstr_off = dbg_elf.len() as u64;
+    dbg_elf.extend_from_slice(&new_shstr);
+    // Update .shstrtab shdr to point to expanded string table.
+    let s_off = e_shstrndx * e_shentsize;
+    shdrs[s_off + 24..s_off + 32].copy_from_slice(&new_shstr_off.to_le_bytes());
+    shdrs[s_off + 32..s_off + 40].copy_from_slice(&(new_shstr.len() as u64).to_le_bytes());
+    // Append a new SHT_PROGBITS section header for `.zdebug_info`.
+    let mut zhdr = vec![0u8; e_shentsize];
+    zhdr[0..4].copy_from_slice(&name_idx.to_le_bytes());
+    zhdr[4..8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+    zhdr[24..32].copy_from_slice(&payload_off.to_le_bytes());
+    zhdr[32..40].copy_from_slice(&(dbg_payload.len() as u64).to_le_bytes());
+    shdrs.extend_from_slice(&zhdr);
+    let new_shoff = dbg_elf.len() as u64;
+    dbg_elf.extend_from_slice(&shdrs);
+    dbg_elf[40..48].copy_from_slice(&new_shoff.to_le_bytes());
+    dbg_elf[60..62].copy_from_slice(&((e_shnum + 1) as u16).to_le_bytes());
+    let dm = json(&temporary("compressed-debug.elf", &dbg_elf), &["--detail", "structure"]);
+    assert!(dm["sections"].as_array().unwrap().iter().any(|s| s["name"] == ".zdebug_info"), "{dm:#}");
+    assert_ne!(dm["surfaces"]["ui_observability"], "opaque_runtime", "compressed debug triggered opaque: {dm:#}");
+
+    // 6. Signed PE (Authenticode certificate table in DataDirectory[4]) does NOT trigger opaque_runtime.
+    let mut signed = std::fs::read(fixture("sample.x86_64-windows-gnu")).unwrap();
+    let cert_off = signed.len() as u32;
+    let cert_blob = pseudo_random(96_000);
+    signed.extend_from_slice(&cert_blob);
+    let pe_off = u32::from_le_bytes(signed[0x3c..0x40].try_into().unwrap()) as usize;
+    let dd4 = pe_off + 24 + 112 + 4 * 8; // PE32+ IMAGE_DIRECTORY_ENTRY_SECURITY
+    signed[dd4..dd4 + 4].copy_from_slice(&cert_off.to_le_bytes());
+    signed[dd4 + 4..dd4 + 8].copy_from_slice(&(cert_blob.len() as u32).to_le_bytes());
+    let sm = json(&temporary("signed-pe.exe", &signed), &["--detail", "structure"]);
+    assert_ne!(sm["surfaces"]["ui_observability"], "opaque_runtime", "signed PE triggered opaque: {sm:#}");
+
+    // 7. A program that shows a window in its own code stays `observed`, even with a huge embedded archive.
+    let mut gui = std::fs::read(fixture("qt-labels.x86_64-linux-gnu")).unwrap();
+    let mut gui_tar = tar_entry("assets/data.bin", &pseudo_random(48_000));
+    gui_tar.resize(gui_tar.len() + 1024, 0);
+    gui.extend(gzip_wrap(&gui_tar));
+    let gm = json(&temporary("gui-with-archive.elf", &gui), &[]);
+    assert_eq!(gm["surfaces"]["ui_observability"], "observed", "GUI program was downgraded: {gm:#}");
+    assert_eq!(names(&gm["members"]), ["assets/data.bin"]);
+}

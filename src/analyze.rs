@@ -333,11 +333,20 @@ fn program(
         m.diagnostics.push("packed with UPX; unpack it (upx -d) before relying on this specification".into());
     }
 
+    let mut hidden = None;
+    if m.kind != "archive" && !crate::unpack::is_appimage(data) && crate::pyinstaller::find(data).is_none() {
+        let found = crate::archive::inspect(data);
+        m.diagnostics.extend(found.notes);
+        m.members.extend(found.members.into_iter().map(|(name, size)| Member { name, size }));
+        hidden = found.opaque;
+    }
+    let hidden = hidden.as_deref();
+
     // Native .NET PE/CLR (ECMA-335 BSJB) lifter
     if p.format == "PE" && crate::dotnet::is_dotnet_pe(data) {
         if crate::dotnet::lift_if_dotnet(data, m, o.max_functions, o.interface_only) {
             m.ui = crate::ui::extract_with_bundle(data, m, bundle);
-            m.surfaces = crate::surfaces::discover(data, m, bundle);
+            m.surfaces = crate::surfaces::discover_with(data, m, bundle, hidden);
             m.security = crate::security::audit(data, m);
             m.protocols = crate::protocols::extract(data);
             return Ok(());
@@ -364,7 +373,7 @@ fn program(
         }
         refine_callgraph_signatures(m);
         m.ui = crate::ui::extract_with_bundle(data, m, bundle);
-        m.surfaces = crate::surfaces::discover(data, m, bundle);
+        m.surfaces = crate::surfaces::discover_with(data, m, bundle, hidden);
         m.security = crate::security::audit(data, m);
         m.protocols = crate::protocols::extract(data);
         return Ok(());
@@ -392,7 +401,7 @@ fn program(
     m.ui = crate::ui::extract_with_bundle(data, m, bundle);
     drop(t);
     let t = stats::phase("surfaces");
-    m.surfaces = crate::surfaces::discover(data, m, bundle);
+    m.surfaces = crate::surfaces::discover_with(data, m, bundle, hidden);
     drop(t);
     let t = stats::phase("security");
     m.security = crate::security::audit(image::object_bytes(data, &o.job.options()).unwrap_or(data), m);

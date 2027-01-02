@@ -5,6 +5,7 @@
 //! C pseudocode, JSON, and semantic binary diffs.
 
 pub mod analyze;
+pub mod archive;
 pub mod blob;
 pub mod bottlenecks;
 pub mod cache;
