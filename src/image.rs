@@ -106,6 +106,8 @@ pub struct Program {
     pub constant: Vec<(u64, u64)>,
     /// Import slots that need no name of their own: their contents, the import's address, say the same.
     pub plain_slots: BTreeSet<u64>,
+    /// 32-bit Windows: the pointer to the function that checks the target of an indirect call (control flow guard).
+    pub guard_check: Option<u64>,
     /// Import stubs outside of the usual sections.
     pub stubs: Vec<u64>,
     /// Second entry points of functions, for callers that already share the callee's globals.
@@ -1055,6 +1057,7 @@ fn load_object(f: &object::File, data: &[u8], specs: &Specs, o: &LoadOptions) ->
         object::File::Pe32(x) => {
             pe_imports(x, &mut p);
             pe_relocations(x, &mut p);
+            p.guard_check = pe_guard_check(x);
         }
         object::File::Pe64(x) => {
             pe_imports(x, &mut p);
@@ -2665,6 +2668,16 @@ fn pe_has_relocs<Pe: ImageNtHeaders>(f: &PeFile<Pe>) -> bool {
     false
 }
 
+/// `GuardCFCheckFunctionPointer` of the load configuration of a 32-bit program.
+fn pe_guard_check<Pe: ImageNtHeaders>(f: &PeFile<Pe>) -> Option<u64> {
+    const AT: usize = 72;
+    let dir = f.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)?;
+    let (config, _) = pe_rva_bytes(f, dir.virtual_address.get(object::LittleEndian))?;
+    let word = |at: usize| Some(u32::from_le_bytes(config.get(at..at + 4)?.try_into().ok()?));
+    // The structure begins with its own size, and older ones are shorter.
+    (word(0)? as usize >= AT + 4).then(|| word(AT)).flatten().filter(|a| *a != 0).map(u64::from)
+}
+
 /// The places that hold an address, which the loader adjusts when it moves the program.
 fn pe_relocations<Pe: ImageNtHeaders>(f: &PeFile<Pe>, p: &mut Program) {
     use object::pe::{IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW};
@@ -3017,6 +3030,31 @@ mod tests {
         assert!(p.seeds.contains_key(&0x1000));
         assert!(p.seeds.contains_key(&0x1006));
         assert!(p.seeds.contains_key(&0x100c));
+    }
+
+    #[test]
+    fn pe_guard_check_of_32_bit_programs() {
+        let read = |name: &str| std::fs::read(format!("{}/tests/bin/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let orig = read("guard.x86-windows-msvc");
+        let p = load_pe(&orig);
+        let slot = p.guard_check.expect("no check found");
+        assert!(p.read(slot, 4).is_some_and(|f| p.is_code(f)), "{slot:#x} holds no function");
+        assert_eq!(load_pe(&read("guard.x86_64-windows-msvc")).guard_check, None);
+        // No load configuration, one of an older and shorter kind, and one that leads nowhere.
+        let pe = u32::from_le_bytes(orig[0x3c..0x40].try_into().unwrap()) as usize;
+        let dir = pe + 24 + 96 + 10 * 8;
+        let rva = u32::from_le_bytes(orig[dir..dir + 4].try_into().unwrap());
+        for (to, size) in [(0, 0), (0x00ff_f000, 64)] {
+            let mut b = orig.clone();
+            pe_set_dir(&mut b, false, 10, to, size);
+            assert_eq!(load_pe(&b).guard_check, None);
+        }
+        let (_, va, _, raw, _) = pe_sec(&orig, ".rdata");
+        let config = (rva - va + raw) as usize;
+        assert_eq!(orig[config + 72..config + 76], (slot as u32).to_le_bytes());
+        let mut short = orig.clone();
+        short[config..config + 4].copy_from_slice(&72u32.to_le_bytes());
+        assert_eq!(load_pe(&short).guard_check, None);
     }
 
     #[test]

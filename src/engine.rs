@@ -45,6 +45,7 @@ extern "C" {
     fn bs_set_ending(s: *mut c_void, addr: u64, is_far: c_int, removes: c_int) -> c_int;
     fn bs_set_context(s: *mut c_void, var: *const c_char, addr: u64, value: u32) -> c_int;
     fn bs_keep_mode(s: *mut c_void);
+    fn bs_set_guard_check(s: *mut c_void, slot: u64) -> c_int;
     fn bs_get_context(s: *mut c_void, var: *const c_char, addr: u64, value: *mut u32) -> c_int;
     fn bs_set_entry_register(s: *mut c_void, addr: u64, reg: *const c_char, value: u64) -> c_int;
     fn bs_add_format_fn(s: *mut c_void, addr: u64, sig: *const c_char, fmt_index: usize, is_scanf: c_int, is_windows: c_int, bits: c_int) -> c_int;
@@ -280,6 +281,9 @@ impl Engine {
                 }
             }
         }
+        if let Some(slot) = p.guard_check.filter(|a| unsafe { bs_address_ok(s, *a) } != 0) {
+            e.check(unsafe { bs_set_guard_check(s, slot) })?;
+        }
         for i in &p.imports {
             if unsafe { bs_address_ok(s, i.addr) } == 0 {
                 continue;
@@ -297,6 +301,12 @@ impl Engine {
             if !i.is_data && p.format == "NE" {
                 let bytes = crate::win16::parameter_bytes(i.library.as_deref().unwrap_or(""), &i.name);
                 e.check(unsafe { bs_set_ending(s, i.addr, 1, bytes.map_or(0, |n| 4 + n as c_int)) })?;
+            } else if !i.is_data && e.windows && e.bits == 32 && p.arch == "x86" {
+                // `_name@12`: __stdcall with 12 bytes of parameters
+                let bytes = i.name.rsplit_once('@').filter(|_| !i.name.starts_with(['?', '@'])).and_then(|n| n.1.parse::<u8>().ok());
+                if let Some(n) = bytes.filter(|n| n % 4 == 0) {
+                    e.check(unsafe { bs_set_ending(s, i.addr, 0, 4 + n as c_int) })?;
+                }
             }
             if !i.is_data {
                 if let Some(d) = prototype(p, &i.name, i.addr) {
@@ -567,6 +577,7 @@ struct SnapshotHeader {
     constant: Vec<(u64, u64)>,
     reloc_slots: Vec<(u64, u64)>,
     plain_slots: BTreeSet<u64>,
+    guard_check: Option<u64>,
     imports: Vec<crate::image::Import>,
     seeds: BTreeMap<u64, crate::image::Seed>,
     thumb: BTreeMap<u64, bool>,
@@ -603,6 +614,7 @@ fn write_snapshot(p: &Program, debug: &DebugInfo) -> Result<PathBuf> {
         constant: p.constant.clone(),
         reloc_slots: p.reloc_slots.clone(),
         plain_slots: p.plain_slots.clone(),
+        guard_check: p.guard_check,
         imports: p
             .imports
             .iter()
@@ -671,6 +683,7 @@ fn read_snapshot(path: &str) -> Result<(Program, DebugInfo)> {
         constant: hdr.constant,
         reloc_slots: hdr.reloc_slots,
         plain_slots: hdr.plain_slots,
+        guard_check: hdr.guard_check,
         imports: hdr.imports,
         seeds: hdr.seeds,
         thumb: hdr.thumb,

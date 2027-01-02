@@ -132,8 +132,18 @@ pub fn prototype(name: &str, addr: u64, bits: u32, windows: bool) -> Option<Stri
             a => format!("{} a{i}", ctype(a, bits, windows)),
         })
         .collect();
-    let cc = if is_stdcall { "__stdcall " } else { "" };
-    Some(format!("extern {ret} {cc}fn_{addr:x}({});", args.join(",")))
+    let (base, ptr) = match ret.split_once(" *") {
+        Some((b, _)) => (b, "* "),
+        None => (ret, ""),
+    };
+    let cc = if is_stdcall {
+        "__stdcall "
+    } else if windows && bits == 32 {
+        "__cdecl "
+    } else {
+        ""
+    };
+    Some(format!("extern {base} {cc}{ptr}fn_{addr:x}({});", args.join(",")))
 }
 
 #[cfg(test)]
@@ -156,6 +166,8 @@ mod tests {
         assert!(prototype("print", 0x10, 64, false).is_none());
         assert_eq!(prototype("ReadFile", 0x10, 32, true).as_deref(), Some("extern int4 __stdcall fn_10(void * a0,void * a1,uint4 a2,void * a3,void * a4);"));
         assert_eq!(prototype("ReadFile", 0x10, 64, true).as_deref(), Some("extern int4 fn_10(void * a0,void * a1,uint4 a2,void * a3,void * a4);"));
+        assert_eq!(prototype("malloc", 0x10, 32, true).as_deref(), Some("extern void __cdecl * fn_10(uint4 a0);"));
+        assert_eq!(prototype("GetModuleHandleA", 0x10, 32, true).as_deref(), Some("extern void __stdcall * fn_10(char * a0);"));
         assert_eq!(format_spec("wprintf"), Some(("i(w.)", 0, false)));
         assert_eq!(format_spec("swprintf"), Some(("i(wzw.)", 2, false)));
         assert_eq!(bare("__isoc99_sscanf"), "sscanf");
